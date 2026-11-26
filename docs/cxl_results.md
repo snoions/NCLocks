@@ -1421,3 +1421,27 @@ Every node, ratio to g1 and min/max fairness:
   (design.md §4g).
 - Single cells below 0.93: one at 2a 32x2 think 0 (0.90 / 0.92), g1 itself is 1.22x the
   tournament there and varies 1460-1563 between reps; far2 k4 at 2a 16x1 think 0 (0.91).
+
+## Hot-slot subtree, eviction without postponement (`g2`, 2026-11-26 18:43)
+
+`results/cxl_20261126_1843/`: same sweep with commit d11be57 (evict at once while a slot
+is free). cf + clwb, 2 reps, 1044 runs, no failures.
+
+**Ratio to g1, median (min) over 18 cells:** near2 k2 1.67 (0.96), k4 **1.71** (1.00);
+near4 k2 0.99 (0.95), k4 **1.38** (0.99); one 0.99 (0.94 / 0.96); far4 0.99 (0.93-0.96);
+far2 0.99 (**0.77** k2, 0.86 k4). Fairness 1.00 at every subset.
+
+**Every node, ratio to g1 (10:34 in parentheses):** L=1 0.95-1.02 (0.97-1.01); L=16
+**0.94-1.01** (0.90-0.99; 32x2 0.94-0.95, was 0.90-0.92); L=256 0.99-1.01 (0.99-1.00).
+Fairness 0.88-1.00, as g1. L=16: cold-via-R 2-5% of acquisitions (was 5-9%), hot path
+0.2-0.3%, p99 at 32x2 51-62 us (10:34: g1 39 us, g2 67-74 us).
+
+- **The fix worked:** the L=16 loss halved, and the target gains held.
+- **far2 at 2a 16x1 think 0** (two far-apart nodes on one lock): bimodal for every variant,
+  g1 included (427 vs 576 k/s within one run). Over the three g2 runs (6 reps each), g1
+  averages 533 k/s, g2_k2 0.92x, g2_k4 0.90x. g2 is never admitted there (no claim, no R),
+  so this is the root-bypass read: with g1's retention each node keeps every level below
+  the top and its every acquisition is the top-level handoff, so the third line in the
+  top's ordered entry batch weighs more than on the plain tournament where `g2bypass`
+  measured it (far2 0.948-1.060). The other far2 cells (think > 0, or T > 1) are
+  0.96-1.05.
