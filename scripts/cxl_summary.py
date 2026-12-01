@@ -3,7 +3,7 @@
 
 Usage: scripts/cxl_summary.py results/cxl_<date>/ [phase ...]
 Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso kvg2
-kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust (default: those whose CSV exists).
+kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup (default: those whose CSV exists).
 Closed loop: throughput in k acq/s (median over reps), node fairness (min/max
 completions, median) and the rep spread (max-min)/min in %. Open loop: achieved
 rate, unserved fraction and sojourn p50/p99 in us.
@@ -625,6 +625,69 @@ def kvrobust(d):
     return "\n\n".join(out)
 
 
+def rup_table(t, refs, key):
+    """Each reactive threshold's ratio to the best reference, per cell and summarized."""
+    best = t[refs].max(axis=1)
+    rel = t[[c for c in t.columns if c not in refs]].div(best, axis=0)
+    rel["best_ref"] = t[refs].idxmax(axis=1)
+    s = rel.drop(columns="best_ref").agg(["min", "median", "max"]).T
+    s["cells<0.9"] = (rel.drop(columns="best_ref") < 0.9).sum()
+    return rel, s
+
+
+def reactup(d):
+    """Phase reactup: reactive's up rule (bit count vs cost-weighted) at each threshold,
+    against Lamport and the tournament (robust's locks cells)."""
+    d = d.copy()
+    d["variant"] = d.apply(lambda r: "react " + str(r.react) if r.alg == "reactive"
+                           else {"tournament": "tour"}.get(r.alg, r.alg), axis=1)
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["mode"] = d["mode"].replace({"phase1": "P1", "local": "2a"})
+    key = ["NT", "mode", "locks"]
+    t = d.pivot_table(index=key, columns="variant", values="achieved_rps", aggfunc="median")
+    out = ["k acq/s, median over reps\n" + (t / 1e3).round(0).to_string()]
+    rel, s = rup_table(t, ["lamport", "tour"], key)
+    out.append("ratio to the best of Lamport / tournament\n" + rel.round(2).to_string())
+    out.append("summary over cells\n" + s.round(2).to_string())
+    f = d.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")
+    out.append("node fairness (min/max, median)\n" + f.round(2).to_string())
+    r = d[d.alg == "reactive"]
+    sw = r.pivot_table(index=key, columns="variant", values="react_switches", aggfunc="median")
+    out.append("mode switches per run (median)\n" + sw.round(0).to_string())
+    ff = r.pivot_table(index=key, columns="variant", values="fast_frac", aggfunc="median")
+    out.append("Lamport fast-path share of acquisitions (~ time in Lamport mode)\n" + ff.round(2).to_string())
+    return "\n\n".join(out)
+
+
+def kvreactup(d):
+    """Phase kvreactup: the same in the KV store, against the Lamport and 16-hottest maps."""
+    d = d.copy()
+    d["variant"] = d.apply(lambda r: "react " + str(r.react) if r.alg == "reactive"
+                           else ("lamport" if r.tournament_locks == 0 else "top%d" % r.tournament_locks), axis=1)
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["keys"] = d.apply(lambda r: ("uniform" if r.dist == "uniform" else "zipf")
+                        + ("+aff%.1f" % r.affinity if r.affinity > 0 else "")
+                        + ("+share" + str(r.share) if str(r.share) not in ("1:adj", "nan") else ""),
+                        axis=1)
+    key = ["NT", "keys", "locks"]
+    t = d.pivot_table(index=key, columns="variant", values="achieved_rps", aggfunc="median")
+    out = ["k ops/s, median over reps\n" + (t / 1e3).round(0).to_string()]
+    refs = [c for c in ("lamport", "top16") if c in t.columns]
+    rel, s = rup_table(t, refs, key)
+    out.append("ratio to the best of the Lamport map / 16-hottest map\n" + rel.round(2).to_string())
+    out.append("summary over cells\n" + s.round(2).to_string())
+    f = d.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")
+    out.append("node fairness (min/max, median)\n" + f.round(2).to_string())
+    r = d[d.alg == "reactive"]
+    out.append("tournament share of global acquisitions (median)\n" + r.pivot_table(
+        index=key, columns="variant", values="tournament_acq_frac", aggfunc="median").round(2).to_string())
+    out.append("mode switches per run (median)\n" + r.pivot_table(
+        index=key, columns="variant", values="mode_switches", aggfunc="median").round(0).to_string())
+    if d.errors.max() > 0:
+        out.append("!!! %d runs with KV check errors" % (d.errors > 0).sum())
+    return "\n\n".join(out)
+
+
 def kv(d):
     """Phase kv: one table per part (config column <cfg>:<part>)."""
     d = d.copy()
@@ -685,7 +748,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     phases = sys.argv[2:] or ["p1", "abl", "2a", "2b", "own", "ho", "locks", "base", "open", "dram",
-                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust"]
+                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup"]
     for ph in phases:
         f = os.path.join(root, ph + ".csv")
         if not os.path.exists(f):
@@ -712,6 +775,10 @@ def main():
             print(g2grp(d))
         elif ph == "kvg2":
             print(kvg2(d))
+        elif ph == "reactup":
+            print(reactup(d))
+        elif ph == "kvreactup":
+            print(kvreactup(d))
         elif ph == "robust":
             print(robust(d))
         elif ph == "kvrobust":

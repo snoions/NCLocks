@@ -1186,6 +1186,7 @@ static uint64_t tournament_lock_mode(struct ncl_base *b, int i, struct ncl_base_
 unsigned ncl_react_up = 8, ncl_react_down = 4, ncl_react_dwell = 64;
 int ncl_react_layout = 1; /* [x][y][mode]: measured faster (docs/cxl_results.md) */
 int ncl_react_off = 0;
+int ncl_react_cost = 0;
 
 int ncl_react_parse(const char *s)
 {
@@ -1193,15 +1194,35 @@ int ncl_react_parse(const char *s)
         ncl_react_off = 1;
         return 0;
     }
+    int cost = s[0] == 'c';
     unsigned u, d, w = 64;
-    int k = sscanf(s, "%u:%u:%u", &u, &d, &w);
-    if (k < 2 || u > 16 || d > 64 || w < 64 || w > 1000000)
+    int k = sscanf(s + cost, "%u:%u:%u", &u, &d, &w);
+    if (k < 2 || u > (cost ? 240u : 16u) || (cost && u == 0) || d > 64 || w < 64 || w > 1000000)
         return -1;
     ncl_react_up = u;
     ncl_react_down = d;
     ncl_react_dwell = w;
+    ncl_react_cost = cost;
     ncl_react_off = 0;
     return 0;
+}
+
+const char *ncl_react_describe(char *buf, size_t n)
+{
+    if (ncl_react_off)
+        snprintf(buf, n, "off");
+    else
+        snprintf(buf, n, "%s%u:%u:%u", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
+                 ncl_react_dwell);
+    return buf;
+}
+
+/* Sum of the 16 4-bit fields of x (<= 240). */
+static unsigned nibble_sum(uint64_t x)
+{
+    const uint64_t m = 0x0f0f0f0f0f0f0f0fULL;
+    x = (x & m) + ((x >> 4) & m);                       /* 8 bytes, each <= 30 */
+    return (unsigned)((x * 0x0101010101010101ULL) >> 56); /* <= 240: no carry out */
 }
 
 /* With g1/g2 (ncl_retain), reactive's tournament mode is g1's tournament (with g2:
@@ -1250,10 +1271,13 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         /* Another node switched since our last acquisition: our history and
          * dwell count describe the other mode. */
         b->rx_hist = 0;
+        b->rx_cost = 0;
         b->rx_n = 0;
         b->rx_lastm = m;
     }
     b->rx_hist = (b->rx_hist << 1) | (st->contended != c0);
+    uint64_t ev = st->contended - c0;
+    b->rx_cost = (b->rx_cost << 4) | (ev > 15 ? 15 : ev);
     if (b->rx_n < 1000000)
         b->rx_n++;
     int to = m;
@@ -1261,7 +1285,8 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         ;
     else if (ncl_debug_react & 8)
         to = 1 - m;
-    else if (m == 0 && __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)
+    else if (m == 0 && (ncl_react_cost ? nibble_sum(b->rx_cost) >= ncl_react_up
+                                       : __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up))
         to = 1;
     else if (m == 1 && b->rx_n >= ncl_react_dwell &&
              __builtin_popcountll(b->rx_hist) <= (int)ncl_react_down)
@@ -1295,6 +1320,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_guess = to;
         b->rx_lastm = to;
         b->rx_hist = 0;
+        b->rx_cost = 0;
         b->rx_n = 0;
     }
     return path;

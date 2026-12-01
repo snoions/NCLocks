@@ -137,6 +137,12 @@
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive, the bakery, the 16-hottest
 #              map on g1+g2 and the candidate; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
+#   reactup    reactive's switch-up rule: bit count (U:D:W, 12:4:64 so far) vs cost-weighted
+#              (cU:D:W: each Lamport acquisition counts its retries + slow path) at each
+#              RUP_THR, with Lamport and the tournament; robust's locks cells. CSV columns
+#              react, react_switches
+#   kvreactup  the same in the KV store (2a, ROB_KV_NT, ROB_KV_KEYS, L = 64 and 1024, workload
+#              A) with the Lamport map and the 16-hottest map as references
 #   g2bypass   cost of g2's root bypass (design §4g g2 (a)): the tournament with --hot-probe
 #              (one more line, hot_mode, never set, read in the root's entry-check batch) vs
 #              the plain tournament, back to back, at G2_NT, Phase 1 and 2a, think
@@ -212,6 +218,7 @@ ROB_LOCKS=${ROB_LOCKS:-"1 4 16 64 256"}          # phase robust, part locks
 ROB_T1_NT=${ROB_T1_NT:-"16x1 32x1"}              # phase robust, part t1 (Phase 1)
 ROB_THINK=${ROB_THINK:-"0 2000"}                 # phase robust, part sub
 ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
+RUP_THR=${RUP_THR:-"12:4:64 c3:4:64 c4:4:64 c6:4:64 c4:4:256"} # phases reactup, kvreactup
 ROB_KV_KEYS=${ROB_KV_KEYS:-"-d@uniform -z@0.99 -z@0.99@-F@0.9 -z@0.99@-F@0.9@--share@2:adj"}
 G2GRP_NT=${G2GRP_NT:-"16x3 32x2"}                # phase g2grp
 G2GRP_GROUPS=${G2GRP_GROUPS:-"1:adj 2:adj 2:far 2:ring 4:adj 4:far 8:adj all"} # phase g2grp
@@ -1096,6 +1103,48 @@ kvrobust() {
   done; done
 }
 
+# Reactive's switch-up rule: the bit-count rule (U:D:W) against the cost-weighted one
+# (cU:D:W) at each RUP_THR, with Lamport and the tournament as references. Same cells as
+# robust's part locks (ROB_NT x ROB_LOCKS, Phase 1 and 2a). CSV columns react,
+# react_switches.
+reactup() {
+  local csv=$OUT/reactup.csv; header "$csv"
+  local MODES=("-M phase1" "-M local -K 64")
+  local m v l t
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $ROB_NT; do nt_split "$nt"; for l in $ROB_LOCKS; do for m in "${MODES[@]}"; do
+      for v in "-a lamport" "-a tournament"; do
+        run "$csv" "$rep" "$c:locks" $v $m -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
+      done
+      for t in $RUP_THR; do
+        run "$csv" "$rep" "$c:locks" -a reactive --react "$t" $m -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
+      done
+    done; done; done
+  done; done
+}
+
+# The same in the KV store, 2a, at ROB_KV_NT: ROB_KV_KEYS x L = 64, 1024, workload A,
+# against the Lamport map and the 16-hottest map.
+kvreactup() {
+  [ -x "$KV" ] || die "$KV not built"
+  local csv=$OUT/kvreactup.csv
+  [ -s "$csv" ] || echo "rep,config,$("$KV" -H)" >"$csv"
+  local RUNBIN=$KV N T c nt v m l t
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $ROB_KV_NT; do N=${nt%x*}; T=${nt#*x}
+      local KC=(-n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local)
+      for v in $ROB_KV_KEYS; do for l in 64 1024; do
+        for m in "--algmap top:0" "--algmap top:16"; do
+          run "$csv" "$rep" "$c:$nt" ${v//@/ } -l "$l" $m ${CFG[$c]} "${KC[@]}"
+        done
+        for t in $RUP_THR; do
+          run "$csv" "$rep" "$c:$nt" ${v//@/ } -l "$l" -a reactive --react "$t" ${CFG[$c]} "${KC[@]}"
+        done
+      done; done
+    done
+  done; done
+}
+
 g2bypass() {
   local csv=$OUT/g2bypass.csv; header "$csv"
   local MODES=("-M phase1" "-M local -K 64")
@@ -1149,6 +1198,8 @@ for ph in $PHASES; do
     g2bound) g2bound ;;
     g2bypass) g2bypass ;;
     robust) robust ;;
+    reactup) reactup ;;
+    kvreactup) kvreactup ;;
     kvrobust) kvrobust ;;
     g2) g2 ;;
     g2grp) g2grp ;;

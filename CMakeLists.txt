@@ -384,6 +384,19 @@ foreach(m phase1 local handoff)
   add_test(NAME stress_reactive_cf_${m}_fast_mode
     COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b cached-flush -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 0:64 --mode-delay 3000 --timeout 90)
 endforeach()
+# Cost-weighted switch-up (--react cU:D:W): a low threshold switches often under
+# contention; safe in every mode, on emu and cached-flush. Bad syntax is rejected.
+foreach(be emu cached-flush)
+  foreach(m phase1 local handoff)
+    add_test(NAME stress_reactive_cost_${be}_${m}
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react c2:8:64 --timeout 90)
+  endforeach()
+endforeach()
+add_test(NAME bench_rejects_react_cost_zero
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react c0:4)
+add_test(NAME bench_rejects_react_cost_over
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react c241:4)
+set_tests_properties(bench_rejects_react_cost_zero bench_rejects_react_cost_over PROPERTIES WILL_FAIL TRUE)
 # The xy-first block layout ([x][y][mode][tree]): safe variants and two unsafe ones.
 foreach(be emu cached-flush)
   foreach(m phase1 local)

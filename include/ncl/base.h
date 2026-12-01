@@ -111,6 +111,8 @@ struct ncl_base {
     int rx_guess;      /* REACTIVE, node-local: mode last seen */
     int rx_held;       /* REACTIVE, holder: bit 0 = Lamport held, bit 1 = tournament */
     uint64_t rx_hist;  /* REACTIVE, holder: contended? per global acquisition (bit 0 = last) */
+    uint64_t rx_cost;  /* REACTIVE, holder, ncl_react_cost: contention events (Lamport retries +
+                          slow paths, capped at 15) per global acquisition, 4 bits each, last 16 */
     unsigned rx_n;     /* REACTIVE, holder: global acquisitions in the current mode */
     uint64_t rx_seen;  /* REACTIVE with g1/g2 (ncl_retain): `mode` as read in the entry check
                           that admitted this tournament acquisition (C's top, or R) */
@@ -313,15 +315,26 @@ int ncl_alg_parse(const char *s, ncl_alg_t *out);
  * this node's global acquisitions of the lock: to the tournament when at least
  * ncl_react_up of the last 16 met another node (<= 16); back to Lamport when
  * at most ncl_react_down of the last 64 did (<= 64), after at least
- * ncl_react_dwell acquisitions in tournament mode (>= 64). Default 8:4:64. */
+ * ncl_react_dwell acquisitions in tournament mode (>= 64). Default 8:4:64.
+ * ncl_react_cost (prefix "c", e.g. "c4:4:64"): the up rule weighs each Lamport-mode
+ * acquisition by its contention events instead (retries after seeing y taken, plus
+ * the slow path; each capped at 15) and switches when their sum over the last 16 is
+ * >= ncl_react_up (<= 240). A contended Lamport acquisition costs more as N grows
+ * (waiters herd on y, the slow path waits on all N b[]), and so does the number of
+ * events per contended acquisition; a bit per acquisition misses it (32x2, L=16-64:
+ * ~25% of acquisitions contended, below 12/16, while Lamport runs at 0.1-0.4x of the
+ * tournament). The down rule is unchanged. */
 extern unsigned ncl_react_up, ncl_react_down, ncl_react_dwell;
+extern int ncl_react_cost;
 extern int ncl_react_off; /* 1: never switch (modes stay as initialized) */
 /* REACTIVE metadata block layout (set before ncl_sys_create): 1 (default) =
  * [x][y][mode][tree] (Lamport's x, y at the offsets of a plain Lamport block),
  * 0 = [mode][x][y][tree]. */
 extern int ncl_react_layout;
-/* "U:D[:W]" -> ncl_react_up/down/dwell (W default 64), or "off"; 0 or -1 (bad). */
+/* "[c]U:D[:W]" -> ncl_react_cost/up/down/dwell (W default 64), or "off"; 0 or -1 (bad). */
 int ncl_react_parse(const char *s);
+/* The current setting in ncl_react_parse's syntax ("off", "12:4:64", "c4:4:64"). */
+const char *ncl_react_describe(char *buf, size_t n);
 /* DEBUG bits (ncl_stress --debug-react): 1 = switch to the tournament without
  * taking it, 2 = no `mode` re-read after a tournament acquisition, 4 = release
  * the Lamport lock normally (not INVALID) on a switch to the tournament: each
