@@ -2,7 +2,7 @@
 """Median tables for a scripts/cxl_sweep.sh result directory (needs pandas).
 
 Usage: scripts/cxl_summary.py results/cxl_<date>/ [phase ...]
-Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso
+Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso kvg2
 kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 (default: those whose CSV exists).
 Closed loop: throughput in k acq/s (median over reps), node fairness (min/max
 completions, median) and the rep spread (max-min)/min in %. Open loop: achieved
@@ -429,6 +429,59 @@ def kvreact(d):
     return "\n\n".join(out)
 
 
+def kvg2_variant(r):
+    """Label a kvg2 row: lock map plus g1 (retain) and g2 (hot slots)."""
+    if r.alg == "reactive":
+        return "reactive"
+    base = ("lamport" if r.tournament_locks == 0 else "tour" if r.tournament_locks == r.locks
+            else "top%d" % r.tournament_locks)
+    ret, hot = str(r.retain), str(r.hot)
+    if hot not in ("-", "nan"):
+        return base + "+g2_" + hot.split("/")[0]
+    if ret not in ("-", "nan"):
+        return base + "+g1"
+    return base
+
+
+def kvg2(d):
+    """Phase kvg2: g1 / g1+g2 in the KV store vs the Lamport map, the 16-hottest map and
+    reactive, per key distribution and N x T (k ops/s, median over reps)."""
+    d = d.copy()
+    d["variant"] = d.apply(kvg2_variant, axis=1)
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["keys"] = d.apply(lambda r: ("uniform" if r.dist == "uniform" else "zipf")
+                        + ("+aff%.1f" % r.affinity if r.affinity > 0 else "")
+                        + ("+share" + str(r.share) if str(r.share) not in ("1:adj", "nan") else ""),
+                        axis=1)
+    key = ["NT", "keys"]
+    t = d.pivot_table(index=key, columns="variant", values="achieved_rps", aggfunc="median") / 1e3
+    out = ["k ops/s, median over reps\n" + t.round(0).to_string()]
+    base = [c for c in ("lamport", "top16", "reactive") if c in t.columns]
+    rel = pd.DataFrame(index=t.index)
+    for c in t.columns:
+        if "+g" in c:
+            ref = c.split("+")[0]
+            if ref in t.columns:
+                rel[c + "/" + ref] = t[c] / t[ref]
+            rel[c + "/best"] = t[c] / t[base].max(axis=1)
+    if len(rel.columns):
+        out.append("ratios (/best = best of " + ", ".join(base) + ")\n" + rel.round(2).to_string())
+    f = d.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")
+    out.append("node fairness (min/max, median)\n" + f.round(2).to_string())
+    cnt = [c for c in ("ret_hits_per_tacq", "ret_skipped_per_tacq", "hot_path_frac", "hot_r_frac",
+                       "hot_claims_per_tacq") if c in d.columns]
+    g = d[d.variant.str.contains(r"\+g")]
+    if len(g):
+        c = g.groupby(["NT", "keys", "variant"])[cnt].median()
+        c.columns = [x.replace("_per_tacq", "") for x in cnt]
+        out.append("g1/g2 counters per tournament acquisition (median)\n" + c.round(4).to_string())
+    p99 = d.pivot_table(index=key, columns="variant", values="lock_p99", aggfunc="median") / 1e3
+    out.append("lock p99 us (median)\n" + p99.round(1).to_string())
+    if d.errors.max() > 0:
+        out.append("!!! %d runs with KV check errors" % (d.errors > 0).sum())
+    return "\n\n".join(out)
+
+
 def kv(d):
     """Phase kv: one table per part (config column <cfg>:<part>)."""
     d = d.copy()
@@ -489,7 +542,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     phases = sys.argv[2:] or ["p1", "abl", "2a", "2b", "own", "ho", "locks", "base", "open", "dram",
-                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2"]
+                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "kvg2"]
     for ph in phases:
         f = os.path.join(root, ph + ".csv")
         if not os.path.exists(f):
@@ -512,6 +565,8 @@ def main():
             print(kv(d))
         elif ph == "kvreact":
             print(kvreact(d))
+        elif ph == "kvg2":
+            print(kvg2(d))
         elif ph == "kviso":
             print(kviso(d))
         elif ph == "kvbase":

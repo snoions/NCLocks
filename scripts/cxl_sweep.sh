@@ -112,6 +112,13 @@
 #              far4: tournament, reactive (REACT_BEST), g1 (--retain) and g1+g2 for each K in
 #              G2_SLOTS; part all (think 0): every node at L = 1, 16, 256 (tournament, g1,
 #              g1+g2). CSV columns hot, hot_path_frac, hot_r_frac, hot_*_per_acq.
+#   kvg2       KV store (ncl_kv) with g1 and g2 at KVG2_NT, cf, 2a, L=1024, workload A: the
+#              Lamport map (top:0), the 16-hottest tournament map, reactive (REACT_BEST), all
+#              tournament, all g1 (--retain), all g1+g2 per G2_SLOTS, and the 16-hottest map
+#              on g1 and on g1+g2 (rest Lamport). Keys (KVG2_KEYS): uniform, Zipf 0.99, Zipf
+#              0.99 + affinity 0.9 per node, and shared stripes (--share G:adj|far|rand:
+#              affinity 0.9 to the partition of the node's group of G). CSV columns share,
+#              retain, hot, ret_*_per_tacq, hot_*.
 #   g2bypass   cost of g2's root bypass (design §4g g2 (a)): the tournament with --hot-probe
 #              (one more line, hot_mode, never set, read in the root's entry-check batch) vs
 #              the plain tournament, back to back, at G2_NT, Phase 1 and 2a, think
@@ -179,7 +186,10 @@ G1_NT=${G1_NT:-"16x1 16x3 32x2"}                 # phase g1bound
 G1_THINK=${G1_THINK:-"0 2000 10000"}             # phases g1bound, g1: closed-loop think time, ns
 G2_NT=${G2_NT:-"16x1 16x3 32x2"}                 # phases g2bound, g2bypass
 G2BYPASS_THINK=${G2BYPASS_THINK:-"0 2000"}       # phase g2bypass
-G2_SLOTS=${G2_SLOTS:-"2 4"}                      # phase g2: hot slots K
+G2_SLOTS=${G2_SLOTS:-"2 4"}                      # phases g2, kvg2: hot slots K
+KVG2_NT=${KVG2_NT:-"16x3 32x2"}                  # phase kvg2
+# phase kvg2: key distributions (@ = space)
+KVG2_KEYS=${KVG2_KEYS:-"-d@uniform -z@0.99 -z@0.99@-F@0.9 -z@0.99@-F@0.9@--share@2:adj -z@0.99@-F@0.9@--share@2:far -z@0.99@-F@0.9@--share@2:rand -z@0.99@-F@0.9@--share@4:adj"}
 G1_VARIANTS=${G1_VARIANTS:-"retain retain_both retain_always"} # phase g1: retention variants (g1_variant)
 KV=${KV:-$ROOT/build/ncl_kv}
 KV_NT=${KV_NT:-16x3}
@@ -943,6 +953,26 @@ g2() {
   done; done
 }
 
+kvg2() {
+  [ -x "$KV" ] || die "$KV not built"
+  local csv=$OUT/kvg2.csv
+  [ -s "$csv" ] || echo "rep,config,$("$KV" -H)" >"$csv"
+  local RUNBIN=$KV N T c nt v m k
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $KVG2_NT; do N=${nt%x*}; T=${nt#*x}
+      local KC=(-n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C)
+      for v in $KVG2_KEYS; do
+        for m in "--algmap@top:0" "--algmap@top:16" "-a@reactive@--react@$REACT_BEST" \
+                 "-a@tournament" "-a@tournament@--retain" "--algmap@top:16@--retain" \
+                 $(for k in $G2_SLOTS; do echo "-a@tournament@--retain@--hot@$k"; done) \
+                 $(for k in $G2_SLOTS; do echo "--algmap@top:16@--retain@--hot@$k"; done); do
+          run "$csv" "$rep" "$c:$nt" ${v//@/ } -l 1024 ${m//@/ } -M local ${CFG[$c]} "${KC[@]}"
+        done
+      done
+    done
+  done; done
+}
+
 g2bypass() {
   local csv=$OUT/g2bypass.csv; header "$csv"
   local MODES=("-M phase1" "-M local -K 64")
@@ -996,6 +1026,7 @@ for ph in $PHASES; do
     g2bound) g2bound ;;
     g2bypass) g2bypass ;;
     g2) g2 ;;
+    kvg2) kvg2 ;;
     g1) g1 ;;
     *) die "unknown phase $ph" ;;
   esac

@@ -255,11 +255,12 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
         fprintf(stderr, "ncl: retain: tournament, phase1 or local mode, with the submutex\n");
         return -1;
     }
-    if (c->hot_slots && (!c->retain || c->alg != NCL_ALG_TOURNAMENT || c->alg_per_lock ||
+    /* With per-lock algorithms, g2 runs on the tournament locks (cfg.retain covers them). */
+    if (c->hot_slots && (!c->retain || (c->alg != NCL_ALG_TOURNAMENT && !c->alg_per_lock) ||
                          ncl_tour_hot_probe || c->hot_slots < 2 || c->hot_slots > 32 ||
                          (c->hot_slots & (c->hot_slots - 1)))) {
-        fprintf(stderr, "ncl: --hot K: -a tournament --retain, K a power of 2 in 2..32, "
-                        "not with --hot-probe or per-lock algorithms\n");
+        fprintf(stderr, "ncl: --hot K: -a tournament --retain (or per-lock algorithms with "
+                        "--retain), K a power of 2 in 2..32, not with --hot-probe\n");
         return -1;
     }
     int server = c->alg == NCL_ALG_SERVER || ncl_alg_fastsrv_like(c->alg);

@@ -114,6 +114,9 @@ void ncl_base_bind(struct ncl_base *b, ncl_alg_t alg, int P, ncl_line_t *lines, 
     b->P = P;
     b->leaves = pow2ceil(P);
     b->reset_hint = -1;
+    /* g2: no slot. Set for every algorithm: with per-lock algorithms the detach and
+     * the lease scan look at every lock's my_slot. */
+    atomic_store_explicit(&b->my_slot, -1, memory_order_relaxed);
     switch (alg) {
     case NCL_ALG_LAMPORT:
         b->lam = lines;
@@ -123,7 +126,6 @@ void ncl_base_bind(struct ncl_base *b, ncl_alg_t alg, int P, ncl_line_t *lines, 
                                 [hot_mode][hot_owner[k]][R][H][tree] */
         b->mode = NULL;
         b->hot_mode = NULL;
-        atomic_store_explicit(&b->my_slot, -1, memory_order_relaxed);
         if (ncl_tour_hot_probe) {
             b->mode = lines;
             b->tree = lines + 1;

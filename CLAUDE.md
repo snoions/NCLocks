@@ -77,7 +77,8 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   turn and cold flag; lease piggybacked on global releases under `ncl_sub_trylock`;
   detach), with admission backoff and a crowd mark. `--hot-window`, `--hot-lease`, `--hot-admit cap|always`;
   `--debug-hot 1|2|4|8|16` must FAIL (ctests `hot_detects_*`). Sweep phases `g2bound`,
-  `g2bypass` (`--hot-probe`: the bypass's cost alone), `g2`.
+  `g2bypass` (`--hot-probe`: the bypass's cost alone), `g2`, `kvg2` (KV store). With
+  per-lock algorithms (`--algmap`, `--mix-algs`), g1/g2 run on the tournament locks.
 - `-a tournament --retain` (design §4g g1, not model-checked): prefix retention. A global
   release keeps the levels below the lowest one with a waiter (`kept_levels`, node-local); the
   next acquisition starts above them. Waiters on kept levels are found by the acquire check (default;
@@ -168,7 +169,8 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   hottest stripes on the tournament, the rest Lamport; library: `cfg.alg_per_lock`,
   `ncl_lock_set_alg`), precise data maintenance (`cfg.precise_data`,
   `ncl_acquire_ranges`: only the named ranges are invalidated; release hints mandatory)
-  or `--full`. Every read and the final state are verified; `--debug ...` knobs must FAIL
+  or `--full`. g1/g2 via `--retain`, `--hot K`; shared stripes `--share G[:adj|far|rand]`
+  (affinity to the partition of a group of G nodes). Every read and the final state are verified; `--debug ...` knobs must FAIL
   on emu (ctests `kv_*`). Sweep phase `kv`.
 - Not yet implemented: home migration/NACK (2c), partial-write
   stress test (§5), skewed/phased access in `ncl_bench`, LiTL interposition.

@@ -298,6 +298,14 @@ endforeach()
 add_test(NAME kv_emu_server_handoff COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a server -M handoff ${KV_ARGS})
 add_test(NAME kv_emu_full_local COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu --full -M local -d uniform ${KV_ARGS})
 add_test(NAME kv_cf_local_uniform COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b cached-flush -M local -d uniform ${KV_ARGS})
+# g1/g2 in the KV store (phase kvg2), with churn (every cold release may claim, unused
+# slots freed at once), on all locks and on the map's tournament locks; shared stripes.
+set(KV_HOT_CHURN --retain --retain-probe 0 --hot 2 --hot-admit always --hot-lease 0)
+add_test(NAME kv_emu_retain_hot_local COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a tournament ${KV_HOT_CHURN} -M local -F 0.9 --share 2:adj ${KV_ARGS})
+add_test(NAME kv_emu_algmap_retain_hot_phase1 COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu --algmap top:4 ${KV_HOT_CHURN} -M phase1 -F 0.9 --share 2:far ${KV_ARGS})
+add_test(NAME kv_emu_algmap_retain_local COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu --algmap top:4 --retain -M local -w F -F 0.8 --share 2:rand ${KV_ARGS})
+add_test(NAME kv_rejects_share_indivisible COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -F 0.9 --share 3 ${KV_ARGS})
+set_tests_properties(kv_rejects_share_indivisible PROPERTIES WILL_FAIL TRUE)
 # Coherent baselines (sweep phase kvbase): pthread mutex per stripe with and without the
 # submutex; -m with a non-coherent algorithm (every thread a participant) on emu.
 add_test(NAME kv_coherent_pthread_nosub COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b coherent -a pthread -m ${KV_ARGS})
@@ -669,6 +677,8 @@ set_tests_properties(retain_detects_sweeper_without_submutex retain_detects_nonc
 set(HOT_ARGS -a tournament --retain --retain-probe 0 --hot 2 --hot-admit always --hot-lease 0 --hot-window 100000 -b emu -n 8 -t 2 -d 2000)
 add_test(NAME stress_hot_emu
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${HOT_ARGS} -l 4 -i 30000 --timeout 200)
+add_test(NAME stress_hot_emu_mix_algs
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${HOT_ARGS} -l 4 -i 30000 --mix-algs --timeout 200)
 add_test(NAME stress_hot_emu_one_lock
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${HOT_ARGS} -l 1 -i 30000 --timeout 200)
 add_test(NAME stress_hot_emu_local

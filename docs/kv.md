@@ -18,12 +18,22 @@ DIR kv`.
   so hot keys spread over the stripes. Affinity `-F f`: with probability f a request
   picks a key from its node's own partition (keys whose stripe s has s mod N == node),
   with the same distribution inside it. Zipf makes some locks hot but shared by all
-  nodes; affinity makes locks owned by one node.
+  nodes; affinity makes locks owned by one node. **Shared stripes** `--share G[:LAYOUT]`:
+  the partitions belong to groups of G nodes instead (N/G partitions; keys whose stripe s
+  has s mod (N/G) == group), so each lock is used mostly by G nodes. LAYOUT: `adj` (node
+  ids adjacent, {0,1}, {2,3}, ...: their tournament leaves meet low, design §4g g2's
+  case), `far` (ids N/G apart, {0, N/2}, ...: they meet at the top, g1's case), `rand` (a
+  fixed random grouping). G must divide N.
 - **Locks.** Any algorithm and mode of the library (`-a`, `-M`, `-K`). `--algmap top:H`
   gives the H stripes with the highest expected load (computed from the key
   distribution) the tournament and the rest Lamport (`cfg.alg_per_lock`,
   `ncl_lock_set_alg`). H=0 is all Lamport, H=L all tournament; the best H bounds what
-  any per-lock choice, including a reactive lock, can gain.
+  any per-lock choice, including a reactive lock, can gain. `--retain` (g1) and `--hot K`
+  (g2, with `--retain`) apply to the tournament locks: all of them with `-a tournament`,
+  the map's H otherwise (options as `ncl_bench`; CSV columns `share`, `retain`, `hot`,
+  `ret_hits_per_tacq`, `ret_skipped_per_tacq`, `hot_path_frac`, `hot_r_frac`,
+  `hot_claims_per_tacq`, `hot_frees_per_tacq`, all per global tournament acquisition).
+  Sweep phase `kvg2`.
 - **Open or closed loop** (`-r RATE`: Poisson, latency from the scheduled time).
 
 ## Precise data maintenance (`cfg.precise_data`, data layer `include/ncl/data.h`)
@@ -105,6 +115,21 @@ After folding the tournament's `mode` read into the root's entry check (one batc
 trip with the root's flag and turn on cached-flush), same dev-box setup: pinned
 all-tournament 3-5% below the fixed one (was 8-9%), pinned to the 16-hottest map 0.5%
 below the fixed map (was 2-6%).
+
+## g1 / g2 in the KV store (dev box, before `kvg2` on CXL)
+
+8x2, cf on DRAM (`--wb clflushopt`), 2a unless noted, 2 s, single runs, M ops/s.
+- **g1 rarely keeps levels here.** 64 locks, Zipf 0.99, affinity 0.9, Phase 1: hits 0.001
+  per tournament acquisition. About 10% of a stripe's acquisitions come from other nodes,
+  and a visitor from the sibling leaf lowers the cap to 0; the cap follows the lowest
+  level a waiter was ever seen on, however rare. g1 is 2-4% below the plain tournament
+  (9.7-10.4 vs 10.1-10.8).
+- **g2 is admitted for every layout** (adj, far, per node: hot path 85-87%), since the
+  caps sit at 0: +12-17% over the tournament (11.8-12.2), 3-6% below Lamport (12.1-12.9).
+- **All 1024 locks on g1 cost 8%** (uniform, 2a: 9.7 vs 10.5). A longer sweeper poll makes
+  it worse (100 us: 8.9; 1 ms: 0.3), so the cost is nodes waiting on levels kept on locks
+  their owner rarely reuses, not the sweeper's CPU. Restricted to the 16 hottest stripes
+  (`--algmap top:16 --retain`): 0.98 of the same map.
 
 ## Coherent baselines (`kvbase`)
 

@@ -16,7 +16,12 @@
  * F 50/50 read/RMW. Keys: uniform or YCSB's scrambled Zipfian (theta 0.99 by
  * default). Affinity -F f: with probability f a request picks a key from its
  * own node's partition (keys whose stripe s has s mod N == node), with the
- * same distribution inside the partition.
+ * same distribution inside the partition. Shared stripes --share G[:LAYOUT]: the
+ * partitions belong to groups of G nodes instead (N/G partitions; keys whose stripe
+ * s has s mod (N/G) == group), so each group's stripes are used mostly by its G
+ * nodes. LAYOUT picks the groups: adj (node ids adjacent: {0,1}, {2,3}, ...: their
+ * tournament leaves meet low, g2's case), far (ids N/G apart: {0, N/2}, ...: they meet
+ * at the root, g1's case), rand (a fixed random grouping).
  *
  * Data maintenance: precise by default (cfg.precise_data: acquire names the
  * record's lines, release names them as dirty if written); --full uses the
@@ -26,7 +31,8 @@
  * Per-lock algorithms (--algmap top:H): the H stripes with the highest
  * expected load (from the key distribution) use the tournament, the rest
  * Lamport. H=0 is all Lamport, H=L all tournament; sweeping H bounds what a
- * per-lock choice (or a reactive lock) can gain.
+ * per-lock choice (or a reactive lock) can gain. --retain (g1) and --hot K (g2) apply
+ * to the tournament locks (all of them with -a tournament, the map's otherwise).
  *
  * Verification: a record's value words are a function of (key, version), so
  * every read checks for stale or torn data (errors); at the end node 0
@@ -64,12 +70,16 @@ static unsigned cs_ns = 0;
 static uint64_t cs_cycles;
 static double cyc_per_ns;
 static int algmap_top = -1; /* --algmap top:H; -1 = every lock uses -a */
+static int share_g = 1;      /* --share G: partitions belong to groups of G nodes */
+static char share_layout = 'a'; /* a(dj) | f(ar) | r(and) */
+static int node_part[NCL_MAX_NODES]; /* partition (group) of each node */
+static int npart;
 
 /* Static index, built identically by every process from the command line. */
 static int32_t *key_stripe;   /* [K] */
 static uint64_t *key_off;     /* [K] data-region offset of the record */
 static uint64_t *stripe_off, *stripe_len; /* [L] */
-static long *part_keys[NCL_MAX_NODES], part_n[NCL_MAX_NODES]; /* keys owned by node n */
+static long *part_keys[NCL_MAX_NODES], part_n[NCL_MAX_NODES]; /* keys of partition p */
 static double *stripe_load;   /* [L] expected share of requests (for --algmap) */
 
 struct record {
@@ -84,6 +94,7 @@ struct result {
     uint64_t local_handoffs, acquires;
     uint64_t global_acq, tour_acq, switches; /* REACTIVE: mode mix and switches */
     uint64_t slow_mode_reads, lamport_slow;
+    uint64_t ret_hits, ret_skipped, hot_acqs, hot_r_acqs, hot_claims, hot_frees; /* g1, g2 */
     struct hist h[H__N];
 };
 
@@ -173,10 +184,11 @@ static struct zipf zall, zpart[NCL_MAX_NODES];
 
 static long pick_key(int node, uint64_t *rng)
 {
-    if (affinity > 0 && unif01(rng) <= affinity && part_n[node] > 0) {
-        long n = part_n[node];
-        long r = zipf ? scramble(zipf_next(&zpart[node], rng), n) : (long)(xorshift(rng) % (uint64_t)n);
-        return part_keys[node][r];
+    const int p = node_part[node];
+    if (affinity > 0 && unif01(rng) <= affinity && part_n[p] > 0) {
+        long n = part_n[p];
+        long r = zipf ? scramble(zipf_next(&zpart[p], rng), n) : (long)(xorshift(rng) % (uint64_t)n);
+        return part_keys[p][r];
     }
     return zipf ? scramble(zipf_next(&zall, rng), nkeys) : (long)(xorshift(rng) % (uint64_t)nkeys);
 }
@@ -323,6 +335,12 @@ static int node_main(int node)
     tot->switches = st.base.react_up + st.base.react_down;
     tot->slow_mode_reads = st.base.react_slow_mode_reads;
     tot->lamport_slow = st.path[NCL_PATH_LAMPORT_SLOW];
+    tot->ret_hits = st.base.ret_hits;
+    tot->ret_skipped = st.base.ret_levels_skipped;
+    tot->hot_acqs = st.base.hot_acqs;
+    tot->hot_r_acqs = st.base.hot_r_acqs;
+    tot->hot_claims = st.base.hot_claims;
+    tot->hot_frees = st.base.hot_free_fair + st.base.hot_free_lease;
     harness_put_result(tot);
     free(tot);
     free(ws);
@@ -351,13 +369,13 @@ static void expected_load(void)
     }
     for (long k = 0; k < nkeys; k++)
         stripe_load[key_stripe[k]] += (1.0 - affinity) * pk[k];
-    if (affinity > 0) {
-        for (int n = 0; n < nnodes; n++) {
+    if (affinity > 0) { /* each partition gets the affine requests of its share_g nodes */
+        for (int n = 0; n < npart; n++) {
             long m = part_n[n];
             for (long r = 0; r < m; r++) {
                 double p = zipf ? 1.0 / pow((double)(r + 1), theta) / zpart[n].zetan : 1.0 / (double)m;
                 long k = part_keys[n][zipf ? scramble(r, m) : r];
-                stripe_load[key_stripe[k]] += affinity * p / (double)nnodes;
+                stripe_load[key_stripe[k]] += affinity * p * share_g / (double)nnodes;
             }
         }
     }
@@ -373,9 +391,16 @@ static void usage(const char *a0)
             "  -V B          value bytes (100; records are 64-byte aligned)\n"
             "  -w A|B|C|F    YCSB workload (A)          -d uniform|zipf (zipf)\n"
             "  -z THETA      Zipfian skew (0.99)        -F FRAC key-to-node affinity (0)\n"
+            "  --share G[:adj|far|rand]  -F picks from the partition of the node's group of G\n"
+            "                nodes (G divides N; adj: ids adjacent, far: N/G apart, rand: a fixed\n"
+            "                random grouping; default 1 = per node)\n"
             "  -a ALG        lock algorithm (tournament); --algmap top:H: the H stripes with\n"
             "                the highest expected load use the tournament, the rest Lamport\n"
             "                (-a reactive: they start in tournament mode; --react off pins them)\n"
+            "  --retain [--retain-check|-poll|-lease|-max|-probe ...]  tournament locks: prefix\n"
+            "                retention (design.md §4g g1; options as ncl_bench)\n"
+            "  --hot K [--hot-window US --hot-lease US --hot-admit cap|always]  with --retain:\n"
+            "                hot-slot subtree on the tournament locks (§4g g2; as ncl_bench)\n"
             "  --bakery-arity K  -a bakery: tree of K-way nodes (0 = flat, default)\n"
             "  --bakery-wait classic|strict  -a bakery wait rule (as ncl_bench; classic default)\n"
             "  -M MODE -K CAP -b BACKEND -U LAYOUT --wb clwb --mem-node N --cpus LIST: as ncl_bench\n"
@@ -403,7 +428,9 @@ static void usage(const char *a0)
     "unserved_frac,lock_p50,lock_p99,lock_p999,op_p50,op_p99,op_p999,node_min_max_ratio,"      \
     "local_handoff_frac,hot_stripe_share,errors,tournament_acq_frac,mode_switches,react,"   \
     "no_submutex,react_layout,pad_lines,lamport_slow_frac,slow_mode_reads_per_acq,"          \
-    "lines_per_lock,raw_layout,bakery_arity,bakery_wait"
+    "lines_per_lock,raw_layout,bakery_arity,bakery_wait,share,retain,hot,"                 \
+    "ret_hits_per_tacq,ret_skipped_per_tacq,hot_path_frac,hot_r_frac,hot_claims_per_tacq,"   \
+    "hot_frees_per_tacq"
 
 int main(int argc, char **argv)
 {
@@ -425,6 +452,17 @@ int main(int argc, char **argv)
                                  {"raw-layout", no_argument, 0, 1010},
                                  {"bakery-arity", required_argument, 0, 1011},
                                  {"bakery-wait", required_argument, 0, 1012},
+                                 {"share", required_argument, 0, 1013},
+                                 {"retain", no_argument, 0, 1014},
+                                 {"retain-check", required_argument, 0, 1015},
+                                 {"retain-poll", required_argument, 0, 1016},
+                                 {"retain-lease", required_argument, 0, 1017},
+                                 {"retain-max", required_argument, 0, 1018},
+                                 {"retain-probe", required_argument, 0, 1019},
+                                 {"hot", required_argument, 0, 1020},
+                                 {"hot-window", required_argument, 0, 1021},
+                                 {"hot-lease", required_argument, 0, 1022},
+                                 {"hot-admit", required_argument, 0, 1023},
                                  HARNESS_LONGOPTS,
                                  {0, 0, 0, 0}};
     int c;
@@ -482,7 +520,30 @@ int main(int argc, char **argv)
             else if (!strcmp(optarg, "strict")) ncl_bakery_wait_classic = 0;
             else { fprintf(stderr, "--bakery-wait: strict|classic\n"); return 2; }
             break;
-
+        case 1013: {
+            char *e;
+            share_g = (int)strtol(optarg, &e, 10);
+            if (*e == ':') {
+                if (!strcmp(e + 1, "adj")) share_layout = 'a';
+                else if (!strcmp(e + 1, "far")) share_layout = 'f';
+                else if (!strcmp(e + 1, "rand")) share_layout = 'r';
+                else { usage(argv[0]); return 2; }
+            } else if (*e) {
+                usage(argv[0]);
+                return 2;
+            }
+            break;
+        }
+        case 1014: cfg.retain = 1; break;
+        case 1015: if (ncl_retain_opt("check", optarg) < 0) return 2; break;
+        case 1016: if (ncl_retain_opt("poll", optarg) < 0) return 2; break;
+        case 1017: if (ncl_retain_opt("lease", optarg) < 0) return 2; break;
+        case 1018: if (ncl_retain_opt("max", optarg) < 0) return 2; break;
+        case 1019: if (ncl_retain_opt("probe", optarg) < 0) return 2; break;
+        case 1020: if (ncl_hot_opt(&cfg, "slots", optarg) < 0) return 2; break;
+        case 1021: if (ncl_hot_opt(&cfg, "window", optarg) < 0) return 2; break;
+        case 1022: if (ncl_hot_opt(&cfg, "lease", optarg) < 0) return 2; break;
+        case 1023: if (ncl_hot_opt(&cfg, "admit", optarg) < 0) return 2; break;
         case 1007:
             if (ncl_react_parse(optarg) < 0) { usage(argv[0]); return 2; }
             break;
@@ -513,7 +574,7 @@ int main(int argc, char **argv)
         return 2;
     if (nnodes < 1 || nnodes > NCL_MAX_NODES || nthreads < 1 || nlocks < 1 || nkeys < 1 ||
         !strchr("ABCF", workload) || theta <= 0 || theta >= 1 || affinity < 0 || affinity > 1 ||
-        warmup >= secs || algmap_top > nlocks) {
+        warmup >= secs || algmap_top > nlocks || share_g < 1 || nnodes % share_g) {
         usage(argv[0]);
         return 2;
     }
@@ -548,16 +609,33 @@ int main(int argc, char **argv)
         fill[s] += rec_size;
     }
     free(fill);
-    for (int n = 0; n < nnodes; n++)
+    /* Partitions: one per group of share_g nodes (one per node by default). */
+    npart = nnodes / share_g;
+    {
+        int perm[NCL_MAX_NODES];
+        for (int n = 0; n < nnodes; n++)
+            perm[n] = n;
+        if (share_layout == 'r') { /* fixed seed: every process builds the same */
+            uint64_t sd = 0x5eed5eedull | 1;
+            for (int n = nnodes - 1; n > 0; n--) {
+                int j = (int)(xorshift(&sd) % (uint64_t)(n + 1)), t = perm[n];
+                perm[n] = perm[j];
+                perm[j] = t;
+            }
+        }
+        for (int n = 0; n < nnodes; n++)
+            node_part[n] = share_layout == 'f' ? n % npart : perm[n] / share_g;
+    }
+    for (int n = 0; n < npart; n++)
         part_keys[n] = malloc((size_t)nkeys * sizeof(long));
     for (long k = 0; k < nkeys; k++) {
-        int n = key_stripe[k] % nnodes;
+        int n = key_stripe[k] % npart;
         part_keys[n][part_n[n]++] = k;
     }
     if (zipf) {
         zipf_init(&zall, nkeys, theta);
         if (affinity > 0)
-            for (int n = 0; n < nnodes; n++)
+            for (int n = 0; n < npart; n++)
                 if (part_n[n] > 1)
                     zipf_init(&zpart[n], part_n[n], theta);
     }
@@ -641,6 +719,12 @@ int main(int argc, char **argv)
         tot->switches += nr->switches;
         tot->slow_mode_reads += nr->slow_mode_reads;
         tot->lamport_slow += nr->lamport_slow;
+        tot->ret_hits += nr->ret_hits;
+        tot->ret_skipped += nr->ret_skipped;
+        tot->hot_acqs += nr->hot_acqs;
+        tot->hot_r_acqs += nr->hot_r_acqs;
+        tot->hot_claims += nr->hot_claims;
+        tot->hot_frees += nr->hot_frees;
         for (int h = 0; h < H__N; h++)
             hist_merge(&tot->h[h], &nr->h[h]);
     }
@@ -677,9 +761,17 @@ int main(int argc, char **argv)
     char bak_arity[16] = "-"; /* BAKERY: 0 = flat */
     if (cfg.alg == NCL_ALG_BAKERY)
         snprintf(bak_arity, sizeof bak_arity, "%d", ncl_bakery_arity);
+    char share[24], ret_buf[64], hot_buf[64];
+    snprintf(share, sizeof share, "%d:%s", share_g,
+             share_layout == 'f' ? "far" : share_layout == 'r' ? "rand" : "adj");
+    ncl_retain_describe(ret_buf, sizeof ret_buf);
+    ncl_hot_describe(hot_buf, sizeof hot_buf);
+    /* g1/g2 counters per global tournament acquisition. */
+#define PER_T(x) (tot->tour_acq ? (double)(x) / (double)tot->tour_acq : 0.0)
     if (csv) {
         printf("%c,%s,%.2f,%.2f,%ld,%zu,%d,%s,%d,%d,%s,%s,%d,%s,%s,%d,%d,%.0f,%.0f,%.5f,%lu,%lu,"
-               "%lu,%lu,%lu,%lu,%.3f,%.4f,%.4f,%lu,%.4f,%lu,%s,%d,%s,%d,%.4f,%.4f,%zu,%d,%s,%s\n",
+               "%lu,%lu,%lu,%lu,%.3f,%.4f,%.4f,%lu,%.4f,%lu,%s,%d,%s,%d,%.4f,%.4f,%zu,%d,%s,%s,"
+               "%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.5f,%.5f\n",
                workload, zipf ? "zipf" : "uniform", zipf ? theta : 0.0, affinity, nkeys, vbytes,
                nlocks, algmap_top >= 0 && !react_map ? "map" : ncl_alg_name(cfg.alg), algmap_top, ntour,
                ncl_backend_name(cfg.backend), modebuf,
@@ -694,7 +786,10 @@ int main(int argc, char **argv)
                tot->global_acq ? (double)tot->lamport_slow / (double)tot->global_acq : 0.0,
                tot->global_acq ? (double)tot->slow_mode_reads / (double)tot->global_acq : 0.0,
                lines_per_lock, cfg.raw_layout, bak_arity,
-               cfg.alg != NCL_ALG_BAKERY ? "-" : ncl_bakery_wait_classic ? "classic" : "strict");
+               cfg.alg != NCL_ALG_BAKERY ? "-" : ncl_bakery_wait_classic ? "classic" : "strict",
+               share, ret_buf, hot_buf, PER_T(tot->ret_hits), PER_T(tot->ret_skipped),
+               PER_T(tot->hot_acqs), PER_T(tot->hot_r_acqs), PER_T(tot->hot_claims),
+               PER_T(tot->hot_frees));
     } else {
         printf("kv: workload %c, %s, affinity %.2f, %ld keys x %zu B, %d locks, alg %s "
                "(%d tournament), %s, mode %s, data %s, %dx%d\n",
@@ -709,6 +804,15 @@ int main(int argc, char **argv)
         if (cfg.alg == NCL_ALG_REACTIVE)
             printf("reactive %s: %.3f of global acquisitions on the tournament, %lu mode switches\n",
                    react, tf, (unsigned long)tot->switches);
+        if (cfg.retain)
+            printf("retain %s: hits %.3f, levels skipped %.2f per tournament acquisition\n",
+                   ret_buf, PER_T(tot->ret_hits), PER_T(tot->ret_skipped));
+        if (cfg.hot_slots)
+            printf("hot %s: hot path %.4f, cold via R %.4f, claims %.5f, frees %.5f per "
+                   "tournament acquisition\n", hot_buf, PER_T(tot->hot_acqs),
+                   PER_T(tot->hot_r_acqs), PER_T(tot->hot_claims), PER_T(tot->hot_frees));
+        if (share_g > 1)
+            printf("share: groups of %d (%s), %d partitions\n", share_g, share, npart);
         printf("latency ns   p50 / p99 / p99.9: lock %lu / %lu / %lu, op %lu / %lu / %lu\n",
                (unsigned long)hist_pct(hl, 0.5), (unsigned long)hist_pct(hl, 0.99),
                (unsigned long)hist_pct(hl, 0.999), (unsigned long)hist_pct(ho, 0.5),
