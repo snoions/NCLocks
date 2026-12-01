@@ -127,6 +127,16 @@
 #              all = one group of N. Lamport, reactive (REACT_BEST), tournament, g1
 #              (--retain) and g1+g2 per G2_SLOTS, and reactive with g1 / g1+g2 in its
 #              tournament mode (-a reactive --retain [--hot K]). CSV column groups.
+#   robust     robustness of the candidate default, reactive + g1 + g2 (-a reactive --retain
+#              --hot ROB_K), against Lamport, the tournament, reactive (REACT_BEST), the
+#              flat bakery, the bakery tree K2 and tournament + g2. Parts: locks (ROB_NT x
+#              ROB_LOCKS, Phase 1 and 2a), t1 (ROB_T1_NT, Phase 1, L=1 and 256), the g1/g2
+#              subsets one / near2 / far2 / near4 / far4 (ROB_NT with N >= 8, think
+#              ROB_THINK, Phase 1 and 2a), open (MT_MAIN, 2a, L=1 and 256 at MT_RATES1 /
+#              MT_RATES256)
+#   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
+#              for the Lamport map, the 16-hottest map, reactive, the bakery, the 16-hottest
+#              map on g1+g2 and the candidate; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
 #   g2bypass   cost of g2's root bypass (design §4g g2 (a)): the tournament with --hot-probe
 #              (one more line, hot_mode, never set, read in the root's entry-check batch) vs
 #              the plain tournament, back to back, at G2_NT, Phase 1 and 2a, think
@@ -196,6 +206,13 @@ G2_NT=${G2_NT:-"16x1 16x3 32x2"}                 # phases g2bound, g2bypass
 G2BYPASS_THINK=${G2BYPASS_THINK:-"0 2000"}       # phase g2bypass
 G2_SLOTS=${G2_SLOTS:-"2 4"}                      # phases g2, kvg2: hot slots K
 KVG2_NT=${KVG2_NT:-"16x3 32x2"}                  # phase kvg2
+ROB_K=${ROB_K:-4}                                # phases robust, kvrobust: the candidate's hot slots
+ROB_NT=${ROB_NT:-"4x3 8x3 16x3 32x2"}            # phase robust, parts locks / sub
+ROB_LOCKS=${ROB_LOCKS:-"1 4 16 64 256"}          # phase robust, part locks
+ROB_T1_NT=${ROB_T1_NT:-"16x1 32x1"}              # phase robust, part t1 (Phase 1)
+ROB_THINK=${ROB_THINK:-"0 2000"}                 # phase robust, part sub
+ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
+ROB_KV_KEYS=${ROB_KV_KEYS:-"-d@uniform -z@0.99 -z@0.99@-F@0.9 -z@0.99@-F@0.9@--share@2:adj"}
 G2GRP_NT=${G2GRP_NT:-"16x3 32x2"}                # phase g2grp
 G2GRP_GROUPS=${G2GRP_GROUPS:-"1:adj 2:adj 2:far 2:ring 4:adj 4:far 8:adj all"} # phase g2grp
 G2GRP_LPG=${G2GRP_LPG:-1}                        # phase g2grp: locks per group
@@ -1011,6 +1028,74 @@ kvg2() {
   done; done
 }
 
+# Robustness check of the candidate default, reactive + g1 + g2 (ROB_K slots), against
+# the earlier winners. Variants: Lamport, the tournament, reactive, the flat bakery, the
+# bakery tree K2, tournament + g2 (ROB_K) and the candidate. Config column <cfg>:<part>.
+robust() {
+  local csv=$OUT/robust.csv; header "$csv"
+  local MODES=("-M phase1" "-M local -K 64")
+  local CAND="-a reactive --react $REACT_BEST --retain --hot $ROB_K"
+  local V=("-a lamport" "-a tournament" "-a reactive --react $REACT_BEST" "-a bakery"
+           "-a bakery --bakery-arity 2" "-a tournament --retain --hot $ROB_K" "$CAND")
+  local VO=("-a lamport" "-a tournament" "-a reactive --react $REACT_BEST" "-a bakery" "$CAND")
+  local VS=("-a lamport" "-a tournament" "-a reactive --react $REACT_BEST"
+            "-a tournament --retain --hot $ROB_K" "$CAND")
+  local m v l r th set h q MN MT
+  MN=${MT_MAIN%x*}; MT=${MT_MAIN#*x}
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    # locks: every node busy, L locks chosen uniformly per acquisition
+    for nt in $ROB_NT; do nt_split "$nt"; for l in $ROB_LOCKS; do
+      for m in "${MODES[@]}"; do for v in "${V[@]}"; do
+        run "$csv" "$rep" "$c:locks" $v $m -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
+      done; done
+    done; done
+    # t1: one thread per node (worst case), Phase 1
+    for nt in $ROB_T1_NT; do nt_split "$nt"; for l in 1 256; do for v in "${V[@]}"; do
+      run "$csv" "$rep" "$c:t1" $v -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
+    done; done; done
+    # sub: only a subset of the nodes acquires one lock (the g1/g2 subsets)
+    for nt in $ROB_NT; do nt_split "$nt"; h=$((N / 2)); q=$((N / 4))
+      [ "$N" -ge 8 ] || continue
+      for th in $ROB_THINK; do for m in "${MODES[@]}"; do
+        for set in "one:0" "near2:0,1" "far2:0,$h" "near4:0-3" "far4:0,$q,$h,$((h + q))"; do
+          for v in "${VS[@]}"; do
+            run "$csv" "$rep" "$c:${set%%:*}" $v $m -n "$N" -t "$T" -l 1 -T "$th" --active "${set#*:}" ${CFG[$c]} "${COMMON[@]}"
+          done
+        done
+      done; done
+    done
+    # open: Poisson, MT_MAIN, 2a, L=1 and 256
+    for l in 1 256; do
+      local rates=$MT_RATES1; [ "$l" = 256 ] && rates=$MT_RATES256
+      for r in $rates; do for v in "${VO[@]}"; do
+        run "$csv" "$rep" "$c:open" $v -M local -K 64 -n "$MN" -t "$MT" -l "$l" -r "$r" -A poisson ${CFG[$c]} "${COMMON[@]}"
+      done; done
+    done
+  done; done
+}
+
+kvrobust() {
+  [ -x "$KV" ] || die "$KV not built"
+  local csv=$OUT/kvrobust.csv
+  [ -s "$csv" ] || echo "rep,config,$("$KV" -H)" >"$csv"
+  local RUNBIN=$KV N T c nt v m w l r
+  local CAND="-a@reactive@--react@$REACT_BEST@--retain@--hot@$ROB_K"
+  local VM=("--algmap@top:0" "--algmap@top:16" "-a@reactive@--react@$REACT_BEST" "-a@bakery"
+            "--algmap@top:16@--retain@--hot@$ROB_K" "$CAND")
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $ROB_KV_NT; do N=${nt%x*}; T=${nt#*x}
+      local KC=(-n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local)
+      for w in A B; do for v in $ROB_KV_KEYS; do for l in 64 1024; do for m in "${VM[@]}"; do
+        run "$csv" "$rep" "$c:$nt" -w "$w" ${v//@/ } -l "$l" ${m//@/ } ${CFG[$c]} "${KC[@]}"
+      done; done; done; done
+    done
+    N=${KV_NT%x*}; T=${KV_NT#*x}
+    for r in $KV_RATES; do for m in "--algmap@top:16" "-a@reactive@--react@$REACT_BEST" "$CAND"; do
+      run "$csv" "$rep" "$c:open" -z 0.99 -l 1024 ${m//@/ } -r "$r" -n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local ${CFG[$c]}
+    done; done
+  done; done
+}
+
 g2bypass() {
   local csv=$OUT/g2bypass.csv; header "$csv"
   local MODES=("-M phase1" "-M local -K 64")
@@ -1063,6 +1148,8 @@ for ph in $PHASES; do
     g1bound) g1bound ;;
     g2bound) g2bound ;;
     g2bypass) g2bypass ;;
+    robust) robust ;;
+    kvrobust) kvrobust ;;
     g2) g2 ;;
     g2grp) g2grp ;;
     kvg2) kvg2 ;;

@@ -160,7 +160,8 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   read in the entry check of the acquisition's last level (C's top or R), a stale acquisition
   releases everything at once, and a node drops its kept levels before any Lamport attempt
   (else deadlock: its sweeper cannot take the submutex). `--debug-react 64` (mode read before
-  the climb) must FAIL. In sweeps `g2grp` and `kvg2`. Not model-checked.
+  the climb) must FAIL. In sweeps `g2grp` and `kvg2`; candidate default (k4), checked against
+  the earlier winners in sweep phases `robust` and `kvrobust`. Not model-checked.
 - Lock metadata stride rule (`src/lock.c`, design §2.1): a per-lock line count (meta or scan
   region) that is a multiple of 8 gets 2 more lines; strides that are multiples of 512 B cost
   4-6% on the CXL host. `cfg.raw_layout` / `ncl_kv --raw-layout` turns it off.
