@@ -111,6 +111,8 @@ struct ncl_base {
     int rx_guess;      /* REACTIVE, node-local: mode last seen */
     int rx_held;       /* REACTIVE, holder: bit 0 = Lamport held, bit 1 = tournament */
     uint64_t rx_hist;  /* REACTIVE, holder: contended? per global acquisition (bit 0 = last) */
+    unsigned rx_dwell; /* REACTIVE, holder, ncl_react_backoff: this node's tournament dwell
+                          (0 = ncl_react_dwell) */
     unsigned rx_rn;    /* REACTIVE, holder, rate trigger: Lamport acquisitions in the window */
     unsigned rx_rsum;  /* REACTIVE, holder, rate trigger: their retries (<= 15 each) */
     uint64_t rx_cost;  /* REACTIVE, holder, ncl_react_cost: contention events (Lamport retries +
@@ -342,13 +344,23 @@ extern unsigned ncl_react_up, ncl_react_down, ncl_react_dwell;
 extern int ncl_react_cost;
 extern unsigned ncl_react_rate_win, ncl_react_rate_milli; /* 0: no rate trigger */
 extern int ncl_react_rate_scale;
+/* Down-switch backoff (suffix "+b[K]", K default 16): per lock, each node keeps its own
+ * tournament dwell. When it sees a Lamport epoch end in a switch up after fewer than
+ * K x ncl_react_dwell of its own acquisitions in it, it doubles the dwell (up to
+ * NCL_REACT_DWELL_MAX); after a longer Lamport epoch it resets it. (On the CXL host the
+ * oscillating locks spend ~100-250 of a node's acquisitions per Lamport epoch.) Reason (docs/cxl_results.md,
+ * 2026-12-01 22:48): at 32 nodes, locks that look uncontended on the tournament collapse
+ * on Lamport, and the lock oscillates (300-1500 switches per second); tournament-mode
+ * contention does not predict Lamport's. */
+extern int ncl_react_backoff; /* K; 0 = off */
+#define NCL_REACT_DWELL_MAX 16384u
 extern int ncl_react_off; /* 1: never switch (modes stay as initialized) */
 /* REACTIVE metadata block layout (set before ncl_sys_create): 1 (default) =
  * [x][y][mode][tree] (Lamport's x, y at the offsets of a plain Lamport block),
  * 0 = [mode][x][y][tree]. */
 extern int ncl_react_layout;
-/* "[c]U:D[:W][+rA:T[n]]" -> ncl_react_cost/up/down/dwell (W default 64) and the rate
- * trigger, or "off"; 0 or -1 (bad). */
+/* "[c]U:D[:W][+rA:T[n]][+b[K]]" -> ncl_react_cost/up/down/dwell (W default 64), the rate
+ * trigger and the down-switch backoff, or "off"; 0 or -1 (bad). */
 int ncl_react_parse(const char *s);
 /* The current setting in ncl_react_parse's syntax ("off", "12:4:64", "c4:4:64"). */
 const char *ncl_react_describe(char *buf, size_t n);

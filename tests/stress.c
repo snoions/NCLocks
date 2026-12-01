@@ -277,6 +277,8 @@ static void usage(const char *argv0)
             "                (<= 15 each); up when their sum over the last 16 >= U\n"
             "                +rA:T[n] (suffix): also up when, over A Lamport acquisitions, retries\n"
             "                reach T/1000 per acquisition (n: T at 32 nodes, scaled by levels/N)\n"
+            "                +b[K] (suffix): double a node's tournament dwell when a Lamport epoch\n"
+            "                ends in a switch up within K*W of its acquisitions (K 16, cap 16384)\n"
             "  --debug-react BITS  reactive: 8 = switch on every acquisition (safe); with 8, UNSAFE\n"
             "                (must FAIL): 1 no new lock, 2 no mode re-check, 4 no INVALID release,\n"
             "                16 no slow-path re-check (with --lamport-delay)\n"

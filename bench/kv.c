@@ -411,6 +411,8 @@ static void usage(const char *a0)
             "                (<= 15 each); up when their sum over the last 16 >= U\n"
             "                +rA:T[n] (suffix): also up when, over A Lamport acquisitions, retries\n"
             "                reach T/1000 per acquisition (n: T at 32 nodes, scaled by levels/N)\n"
+            "                +b[K] (suffix): double a node's tournament dwell when a Lamport epoch\n"
+            "                ends in a switch up within K*W of its acquisitions (K 16, cap 16384)\n"
             "  --full        conservative data maintenance (whole stripe) instead of precise\n"
             "  -c NS         extra critical-section time    -s SECS -W SECS (2, 0.2)\n"
             "  -r RATE       open loop, Poisson, aggregate req/s (k/M ok); default closed loop\n"

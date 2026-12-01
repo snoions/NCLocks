@@ -155,8 +155,10 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   is >= U, since a contended Lamport acquisition costs more at large N: fixes 32x2 L=16-64 but
   over-promotes cold locks, not the default; suffix `+rA:T[n]`: a second up trigger next to
   the bit count, retries per Lamport acquisition >= T/1000 over windows of A, n = T at 32 nodes
-  scaled by levels/N; sweep phases `reactup`, `kvreactup`; default still 8:4:64 in the
-  library, 12:4:64 in sweeps). Lamport's `y`
+  scaled by levels/N (neither fixed the 32x2 cells: they oscillate, the down rule sends
+  them back to Lamport); suffix `+b[K]`: down-switch backoff, a node doubles its tournament
+  dwell when a Lamport epoch ends in a switch up within K x W of its acquisitions; sweep
+  phases `reactup`, `kvreactup`; default still 8:4:64 in the library, 12:4:64 in sweeps). Lamport's `y`
   holds INVALID while the tournament is active, so a Lamport fast-path acquisition needs no
   `mode` read; a slow-path success re-reads `mode`, and a tournament acquisition reads it
   in the root's entry check, ordered after the root's flag and turn (`ncl_fence_ll`;

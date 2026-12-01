@@ -1620,3 +1620,31 @@ the tournament (microbench) or of the Lamport map and the 16-hottest map (KV):
   `12:4:64`. Next: keep the bit-count rule and add the cost trigger over a longer window
   (64-256 acquisitions) with a per-acquisition rate threshold around 0.2-0.25, possibly
   depending on N.
+
+## Reactive rate trigger (`reactup`, `kvreactup`, 2026-12-01 22:48)
+
+`results/cxl_20261201_2248/`: commit 56af6a7, cf + clwb, CXL node 2, 2 reps (1 s), 640 +
+256 runs, no errors, KV checks clean; rep spread median 0.9% / 0.7% (7 microbench cells
+above 10%). `12:4:64` alone and with the rate trigger `+rA:T[n]` (A = 128 or 256, T =
+170-220 per 1000 acquisitions, n = scaled with N).
+
+| | 12:4:64 | +r128:170n | +r128:190n | +r128:220n | +r256:190n | +r128:190 |
+|---|---|---|---|---|---|---|
+| microbench min / median, cells < 0.9 of 40 | 0.33 / 0.98, 4 | 0.17 / 0.98, 7 | 0.17 / 0.98, 7 | 0.33 / 0.98, 5 | 0.33 / 0.98, 5 | 0.17 / 0.98, 6 |
+| KV min / median, cells < 0.9 of 16 | 0.81 / 0.99, 2 | 0.75 / 0.99, 2 | 0.78 / 0.99, 2 | 0.79 / 0.99, 2 | 0.79 / 1.00, 2 | 0.75 / 0.99, 2 |
+
+- **The rate trigger does not fix the target cells.** 32x2 L=64 stays at 0.48 (2a) / 0.33
+  (P1) with every setting, although the time on Lamport falls from 79% to 55-69%; 16x3 P1
+  L=64 improves only from 0.76 to 0.82-0.87; 32x2 2a L=16 gets worse (0.44 -> 0.17-0.41).
+  At 32x2 L=256 it over-promotes (0.80-0.91, Lamport share 0.90 -> 0.64-0.77).
+- **The failing cells oscillate.** Every cell where 12:4:64 falls below 0.9 switches modes
+  300-1500 times per run (32x2 L=16 / 64, 16x3 P1 L=64); with the rate trigger, 800-1100.
+  In tournament mode these locks see few contended acquisitions (at most 4 of 64), so the
+  down rule returns them to Lamport after the 64-acquisition dwell, where they collapse
+  again until the up rule fires. The cost-rule run (22:18) fixed them because it switched
+  back up within a few acquisitions (Lamport share 0.00), not because it measured better.
+- **So the down rule is the lever:** tournament-mode contention does not predict how
+  Lamport will do at 32 nodes. Next: back off the down switch per lock when a Lamport
+  epoch ends quickly in an up switch (double the dwell, reset after a long Lamport epoch),
+  with the old up rule. Control: a fixed long dwell (12:4:256).
+- Default unchanged (12:4:64).

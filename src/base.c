@@ -1192,6 +1192,8 @@ int ncl_react_cost = 0;
 unsigned ncl_react_rate_win = 0, ncl_react_rate_milli = 0;
 int ncl_react_rate_scale = 0;
 
+int ncl_react_backoff = 0;
+
 int ncl_react_parse(const char *s)
 {
     if (!strcmp(s, "off")) {
@@ -1200,15 +1202,34 @@ int ncl_react_parse(const char *s)
     }
     int cost = s[0] == 'c';
     unsigned u, d, w = 64, ra = 0, rt = 0;
-    int rs = 0;
+    int rs = 0, bo = 0;
     const char *plus = strchr(s, '+');
-    if (plus) {
-        char flag = 0, extra = 0;
-        int kr = sscanf(plus, "+r%u:%u%c%c", &ra, &rt, &flag, &extra);
-        if (kr < 2 || kr > 3 || (kr == 3 && flag != 'n') || ra < 16 || ra > 4096 || rt == 0 ||
-            rt > 15000)
+    for (const char *p = plus; p; p = strchr(p + 1, '+')) {
+        const char *q = strchr(p + 1, '+');
+        size_t len = q ? (size_t)(q - p) : strlen(p);
+        if (p[1] == 'b' && !bo) {
+            char *end;
+            bo = 16;
+            if (len > 2) {
+                unsigned long kb = strtoul(p + 2, &end, 10);
+                if ((size_t)(end - p) != len || kb < 1 || kb > 1024)
+                    return -1;
+                bo = (int)kb;
+            }
+        } else if (p[1] == 'r' && !ra) {
+            char tok[32], flag = 0, extra = 0;
+            if (len >= sizeof tok)
+                return -1;
+            memcpy(tok, p, len);
+            tok[len] = 0;
+            int kr = sscanf(tok, "+r%u:%u%c%c", &ra, &rt, &flag, &extra);
+            if (kr < 2 || kr > 3 || (kr == 3 && flag != 'n') || ra < 16 || ra > 4096 || rt == 0 ||
+                rt > 15000)
+                return -1;
+            rs = kr == 3;
+        } else {
             return -1;
-        rs = kr == 3;
+        }
     }
     char head[32];
     size_t hl = plus ? (size_t)(plus - s) : strlen(s);
@@ -1226,24 +1247,28 @@ int ncl_react_parse(const char *s)
     ncl_react_rate_win = ra;
     ncl_react_rate_milli = rt;
     ncl_react_rate_scale = rs;
+    ncl_react_backoff = bo;
     ncl_react_off = 0;
     return 0;
 }
 
 const char *ncl_react_describe(char *buf, size_t n)
 {
-    if (ncl_react_off)
+    if (ncl_react_off) {
         snprintf(buf, n, "off");
-    else if (ncl_react_rate_win)
-        snprintf(buf, n, "%s%u:%u:%u+r%u:%u%s", ncl_react_cost ? "c" : "", ncl_react_up,
-                 ncl_react_down, ncl_react_dwell, ncl_react_rate_win, ncl_react_rate_milli,
+        return buf;
+    }
+    char rate[32] = "";
+    if (ncl_react_rate_win)
+        snprintf(rate, sizeof rate, "+r%u:%u%s", ncl_react_rate_win, ncl_react_rate_milli,
                  ncl_react_rate_scale ? "n" : "");
-    else
-        snprintf(buf, n, "%s%u:%u:%u", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
-                 ncl_react_dwell);
+    char bo[16] = "";
+    if (ncl_react_backoff)
+        snprintf(bo, sizeof bo, "+b%d", ncl_react_backoff);
+    snprintf(buf, n, "%s%u:%u:%u%s%s", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
+             ncl_react_dwell, rate, bo);
     return buf;
 }
-
 /* Rate trigger: retries per window of ncl_react_rate_win Lamport acquisitions that
  * switch up, x1000 (threshold x window), for P participants. */
 static uint64_t rate_limit_x1000(int P)
@@ -1271,6 +1296,21 @@ static unsigned nibble_sum(uint64_t x)
 static void rx_tour_lock(struct ncl_base *b, int i, struct ncl_base_stats *st);
 static void rx_tour_unlock(struct ncl_base *b, int i, struct ncl_base_stats *st);
 static void rx_tour_abort(struct ncl_base *b, int i);
+
+/* Down-switch backoff: a Lamport epoch ended in a switch up, after b->rx_n of this
+ * node's acquisitions in it. */
+static void rx_lamport_epoch_end(struct ncl_base *b)
+{
+    if (!ncl_react_backoff)
+        return;
+    unsigned cur = b->rx_dwell ? b->rx_dwell : ncl_react_dwell;
+    if (b->rx_n < (unsigned)ncl_react_backoff * ncl_react_dwell) {
+        if (cur < NCL_REACT_DWELL_MAX)
+            b->rx_dwell = cur * 2 > NCL_REACT_DWELL_MAX ? NCL_REACT_DWELL_MAX : cur * 2;
+    } else {
+        b->rx_dwell = 0;
+    }
+}
 
 static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
 {
@@ -1312,6 +1352,8 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
     if (m != b->rx_lastm) {
         /* Another node switched since our last acquisition: our history and
          * dwell count describe the other mode. */
+        if (b->rx_lastm == 0)
+            rx_lamport_epoch_end(b);
         b->rx_hist = 0;
         b->rx_cost = 0;
         b->rx_rn = 0;
@@ -1343,11 +1385,13 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
                         (ncl_react_cost ? nibble_sum(b->rx_cost) >= ncl_react_up
                                         : __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)))
         to = 1;
-    else if (m == 1 && b->rx_n >= ncl_react_dwell &&
+    else if (m == 1 && b->rx_n >= (b->rx_dwell ? b->rx_dwell : ncl_react_dwell) &&
              __builtin_popcountll(b->rx_hist) <= (int)ncl_react_down)
         to = 0;
     if (to != m) {
         struct ncl_base_stats ign = {0};
+        if (to == 1)
+            rx_lamport_epoch_end(b);
         if (to == 1) {
             /* Holding Lamport: take the tournament too, switch, and release
              * Lamport as INVALID (reactive_unlock). */
