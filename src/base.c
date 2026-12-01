@@ -78,13 +78,15 @@ size_t ncl_base_nlines(ncl_alg_t alg, int P)
     case NCL_ALG_TOURNAMENT:
         return (ncl_tour_hot_probe ? 1 : 0) + (ncl_hot_k ? 4 * (size_t)ncl_hot_k + 1 : 0) +
                (tree_lines(P) ? tree_lines(P) : 1);
+    case NCL_ALG_REACTIVE: /* the tournament part as TOURNAMENT's (g2: hot lines too) */
+        return 1 + lam_lines(P) + (ncl_hot_k ? 4 * (size_t)ncl_hot_k + 1 : 0) +
+               (tree_lines(P) ? tree_lines(P) : 1);
     case NCL_ALG_HYBRID: return split_lines(P) + tree_lines(P) + top_lines();
     case NCL_ALG_SERVER: return 0;
     case NCL_ALG_FASTSRV: return split_lines(P) + top_lines();
     case NCL_ALG_AK: return ak_lines(P) + tree_lines(P) + top_lines();
     case NCL_ALG_AKSRV: return ak_lines(P) + top_lines();
     case NCL_ALG_PTHREAD: return 1;
-    case NCL_ALG_REACTIVE: return 1 + lam_lines(P) + (tree_lines(P) ? tree_lines(P) : 1);
     case NCL_ALG_BAKERY: return 0; /* slots are in scan */
     }
     return 0;
@@ -105,6 +107,22 @@ size_t ncl_base_nscan(ncl_alg_t alg, int P)
     case NCL_ALG_PTHREAD: return 0;
     }
     return 0;
+}
+
+/* TOURNAMENT and REACTIVE's tournament part: [tree], or (ncl_hot_k)
+ * [hot_mode][hot_owner[k]][R][H][tree]. */
+static void bind_tour(struct ncl_base *b, ncl_line_t *lines)
+{
+    b->hot_mode = NULL;
+    if (ncl_hot_k) {
+        b->hot_mode = lines;
+        b->hot_owner = lines + 1;
+        b->hot_r = b->hot_owner + ncl_hot_k;
+        b->hot_tree = b->hot_r + 3;
+        b->tree = b->hot_tree + 3 * (ncl_hot_k - 1);
+    } else {
+        b->tree = lines;
+    }
 }
 
 void ncl_base_bind(struct ncl_base *b, ncl_alg_t alg, int P, ncl_line_t *lines, ncl_line_t *scan)
@@ -129,14 +147,8 @@ void ncl_base_bind(struct ncl_base *b, ncl_alg_t alg, int P, ncl_line_t *lines, 
         if (ncl_tour_hot_probe) {
             b->mode = lines;
             b->tree = lines + 1;
-        } else if (ncl_hot_k) {
-            b->hot_mode = lines;
-            b->hot_owner = lines + 1;
-            b->hot_r = b->hot_owner + ncl_hot_k;
-            b->hot_tree = b->hot_r + 3;
-            b->tree = b->hot_tree + 3 * (ncl_hot_k - 1);
         } else {
-            b->tree = lines;
+            bind_tour(b, lines);
         }
         break;
     case NCL_ALG_HYBRID:
@@ -171,7 +183,8 @@ void ncl_base_bind(struct ncl_base *b, ncl_alg_t alg, int P, ncl_line_t *lines, 
         bak_tree_lines(P, ncl_bakery_arity, &b->bak_levels, b->bak_cnt);
         b->bak_k = ncl_bakery_arity >= 2 && ncl_bakery_arity < P ? ncl_bakery_arity : P;
         break;
-    case NCL_ALG_REACTIVE: /* [mode][x, y][tree] or (ncl_react_layout) [x, y][mode][tree]; b[] in scan */
+    case NCL_ALG_REACTIVE: /* [mode][x, y][tour] or (ncl_react_layout) [x, y][mode][tour]; b[] in
+                              scan; [tour] as TOURNAMENT's (bind_tour) */
         if (ncl_react_layout) {
             b->lam = lines;
             b->mode = lines + lam_lines(P);
@@ -180,7 +193,7 @@ void ncl_base_bind(struct ncl_base *b, ncl_alg_t alg, int P, ncl_line_t *lines, 
             b->lam = lines + 1;
         }
         b->lam_b = scan;
-        b->tree = lines + 1 + lam_lines(P);
+        bind_tour(b, lines + 1 + lam_lines(P));
         /* Start from the current mode (set by the creator, or 0). */
         b->rx_guess = b->rx_lastm = ncl_uc_load(b->mode) == 1;
         break;
@@ -523,7 +536,10 @@ static uint64_t level_wait(struct ncl_base *b, int i, int l, int depth, int wait
     ncl_line_t *fot = lvl_flag_other(b, i, l), *turn = T_TURN(b, pos >> 1);
     struct ncl_backoff bo;
     ncl_backoff_init(&bo);
-    if (!ncl_hot_k || l != depth) {
+    /* REACTIVE with g1/g2: reactive's `mode` in the same batch, last (as
+     * tournament_lock_mode reads it at the root). */
+    const int rx = b->alg == NCL_ALG_REACTIVE;
+    if ((!ncl_hot_k && !rx) || l != depth) {
         while (!peterson_may_enter(fot, turn, side)) {
             waited = 1;
             ncl_backoff(&bo);
@@ -533,21 +549,29 @@ static uint64_t level_wait(struct ncl_base *b, int i, int l, int depth, int wait
         return 0;
     }
     uint64_t stale = 0;
-    if (NCL_UNLIKELY(ncl_debug_hot & 8)) {
+    if (ncl_hot_k && NCL_UNLIKELY(ncl_debug_hot & 8)) {
         /* UNSAFE: hot_mode read before the entry check, so it can predate the
          * release the check observes (a claim in between is missed). */
         stale = ncl_uc_load(b->hot_mode);
         if (ncl_debug_hot_delay)
             ncl_lat_spin_cycles(ncl_debug_hot_delay);
     }
+    const int hm = ncl_hot_k && !(ncl_debug_hot & 8);
     for (;;) {
-        ncl_line_t *ls[3] = {fot, turn, b->hot_mode};
-        uint64_t v[3];
-        ncl_uc_load_many_ordered(ls, (ncl_debug_hot & 8) ? 2 : 3, v);
+        ncl_line_t *ls[4] = {fot, turn};
+        uint64_t v[4];
+        int n = 2;
+        if (hm)
+            ls[n++] = b->hot_mode;
+        if (rx)
+            ls[n++] = b->mode;
+        ncl_uc_load_many_ordered(ls, n, v);
         if (!(v[0] && v[1] == side)) {
             if (waited && st)
                 st->contended++;
-            return (ncl_debug_hot & 8) ? stale : v[2];
+            if (rx)
+                b->rx_seen = v[n - 1];
+            return !ncl_hot_k ? 0 : hm ? v[2] : stale;
         }
         waited = 1;
         ncl_backoff(&bo);
@@ -586,23 +610,27 @@ static uint64_t tournament_lock_retain(struct ncl_base *b, int i, struct ncl_bas
     const uint64_t side = (uint64_t)(pos & 1);
     ncl_line_t *fme = lvl_flag_me(b, i, l), *fot = lvl_flag_other(b, i, l), *turn = T_TURN(b, pos >> 1);
     const int top_mode = ncl_hot_k && l == depth && !(ncl_debug_hot & 8);
+    const int rx_top = b->alg == NCL_ALG_REACTIVE && l == depth; /* reactive's mode, last */
     peterson_announce(fme, turn, side);
     int ok, waited = 1;
     mode = 0;
     if (ncl_retain_check & NCL_RETAIN_CHECK_ACQUIRE) {
         /* Level l's entry check plus the kept levels' opposing flags, one batch;
          * at C's top with g2 also hot_mode, last, ordered after flag and turn. */
-        ncl_line_t *ls[35];
-        uint64_t v[35];
+        ncl_line_t *ls[36];
+        uint64_t v[36];
         ls[0] = fot;
         ls[1] = turn;
         ncl_tour_kept_lines(b, i, j, ls + 2);
-        if (top_mode) {
-            ls[j + 2] = b->hot_mode;
-            ncl_uc_load_many_ordered(ls, j + 3, v);
-        } else {
-            ncl_uc_load_many(ls, j + 2, v);
-        }
+        int n = j + 2;
+        if (top_mode)
+            ls[n++] = b->hot_mode;
+        if (rx_top)
+            ls[n++] = b->mode;
+        if (n > j + 2)
+            ncl_uc_load_many_ordered(ls, n, v);
+        else
+            ncl_uc_load_many(ls, n, v);
         int w = 0;
         for (int k = 1; k <= j && !w; k++)
             if (v[k + 1])
@@ -624,9 +652,11 @@ static uint64_t tournament_lock_retain(struct ncl_base *b, int i, struct ncl_bas
         ok = !(v[0] && v[1] == side);
         if (ok && top_mode)
             mode = v[j + 2];
+        if (ok && rx_top)
+            b->rx_seen = v[n - 1];
     } else {
-        ok = !top_mode && peterson_may_enter(fot, turn, side);
-        waited = ok || !top_mode; /* top_mode: the check happens in level_wait */
+        ok = !top_mode && !rx_top && peterson_may_enter(fot, turn, side);
+        waited = ok || !(top_mode || rx_top); /* else the check happens in level_wait */
     }
     if (ok && ncl_hot_k && l == depth && (ncl_debug_hot & 8)) {
         ok = 0; /* DEBUG: take level_wait's stale hot_mode read */
@@ -1174,6 +1204,12 @@ int ncl_react_parse(const char *s)
     return 0;
 }
 
+/* With g1/g2 (ncl_retain), reactive's tournament mode is g1's tournament (with g2:
+ * the hot-slot subtree), defined below. */
+static void rx_tour_lock(struct ncl_base *b, int i, struct ncl_base_stats *st);
+static void rx_tour_unlock(struct ncl_base *b, int i, struct ncl_base_stats *st);
+static void rx_tour_abort(struct ncl_base *b, int i);
+
 static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
 {
     int m, path;
@@ -1182,16 +1218,28 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         m = b->rx_guess;
         c0 = st->contended;
         if (m == 0) {
+            /* g1: give back kept levels first. A node waiting in Lamport holds its
+             * submutex, so its sweeper cannot drop them, while a Lamport holder
+             * switching up (or a stale climber) may wait on them: deadlock. */
+            if (ncl_retain && atomic_load_explicit(&b->kept_levels, memory_order_relaxed))
+                ncl_tour_drop(b, i, 1, 0, st);
             path = lamport_lock(b, i, st);
             if (path >= 0)
                 break; /* acquirable => mode == 0 (I): no mode load */
             b->rx_guess = 1;
         } else {
             path = NCL_PATH_TOURNAMENT;
-            if (tournament_lock_mode(b, i, st) == 1 || (ncl_debug_react & 2))
-                break; /* mode read in the root's entry check */
-            ncl_fence();
-            tournament_unlock_nofence(b, i);
+            if (ncl_retain) {
+                rx_tour_lock(b, i, st);
+                if (b->rx_seen == 1 || (ncl_debug_react & 2))
+                    break; /* mode read in the last level's entry check */
+                rx_tour_abort(b, i);
+            } else {
+                if (tournament_lock_mode(b, i, st) == 1 || (ncl_debug_react & 2))
+                    break; /* mode read in the root's entry check */
+                ncl_fence();
+                tournament_unlock_nofence(b, i);
+            }
             b->rx_guess = 0;
         }
         NCL_STAT(st->react_stale++);
@@ -1224,7 +1272,10 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
             /* Holding Lamport: take the tournament too, switch, and release
              * Lamport as INVALID (reactive_unlock). */
             if (!(ncl_debug_react & 1)) {
-                tournament_lock(b, i, &ign);
+                if (ncl_retain)
+                    rx_tour_lock(b, i, &ign); /* our kept levels count as held */
+                else
+                    tournament_lock(b, i, &ign);
                 b->rx_held |= 2;
             }
             ncl_uc_store(b->mode, 1);
@@ -1249,11 +1300,15 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
     return path;
 }
 
-static void reactive_unlock(struct ncl_base *b, int i)
+static void reactive_unlock(struct ncl_base *b, int i, struct ncl_base_stats *st)
 {
     if (b->rx_held & 2) {
-        ncl_fence(); /* critical section (and a mode store) first */
-        tournament_unlock_nofence(b, i);
+        if (ncl_retain) {
+            rx_tour_unlock(b, i, st); /* starts with a fence; may keep levels / claim a slot */
+        } else {
+            ncl_fence(); /* critical section (and a mode store) first */
+            tournament_unlock_nofence(b, i);
+        }
     }
     if (b->rx_held & 1) {
         if (b->rx_inval) {
@@ -1500,17 +1555,34 @@ static void hot_delay(void)
 static int r_lock(struct ncl_base *b, int side, int *other_set, struct ncl_base_stats *st)
 {
     peterson_announce(R_FLAG(b, side), R_TURN(b), (uint64_t)side);
-    ncl_line_t *ls[2] = {R_FLAG(b, 1 - side), R_TURN(b)};
-    uint64_t v[2];
-    ncl_uc_load_many(ls, 2, v);
+    /* REACTIVE: R is the last level; its entry check also reads reactive's `mode`,
+     * last, ordered after R's flag and turn (as tournament_lock_mode at the root). */
+    const int rx = b->alg == NCL_ALG_REACTIVE;
+    ncl_line_t *ls[3] = {R_FLAG(b, 1 - side), R_TURN(b), b->mode};
+    uint64_t v[3];
+    if (rx)
+        ncl_uc_load_many_ordered(ls, 3, v);
+    else
+        ncl_uc_load_many(ls, 2, v);
     if (other_set)
         *other_set = v[0] != 0;
-    if (!(v[0] && v[1] == (uint64_t)side))
+    if (!(v[0] && v[1] == (uint64_t)side)) {
+        if (rx)
+            b->rx_seen = v[2];
         return 0;
+    }
     struct ncl_backoff bo;
     ncl_backoff_init(&bo);
-    while (!peterson_may_enter(ls[0], ls[1], (uint64_t)side))
-        ncl_backoff(&bo);
+    if (rx) {
+        do {
+            ncl_backoff(&bo);
+            ncl_uc_load_many_ordered(ls, 3, v);
+        } while (v[0] && v[1] == (uint64_t)side);
+        b->rx_seen = v[2];
+    } else {
+        while (!peterson_may_enter(ls[0], ls[1], (uint64_t)side))
+            ncl_backoff(&bo);
+    }
     NCL_STAT(st->hot_r_waits++);
     st->contended++;
     return 1;
@@ -1835,6 +1907,65 @@ static void tournament_unlock_hot(struct ncl_base *b, int i, struct ncl_base_sta
     }
 }
 
+/* ---- REACTIVE with g1/g2 ---------------------------------------------------
+ * Reactive's tournament mode is g1's tournament, with g2 its hot-slot subtree.
+ * `mode` is read in the entry check of the acquisition's last level: C's top
+ * (level_wait, or tournament_lock_retain's kept-level batch) or R (r_lock), after
+ * that level's flag and turn, as tournament_lock_mode reads it at the plain root;
+ * on a path through R, R's read is the one that counts. The argument is
+ * tournament_lock_mode's, applied to whichever level admits the holder: a switcher
+ * stores mode before releasing the whole lock. A stale acquisition (mode 0) gives
+ * the lock back at once, keeping nothing (rx_tour_abort). Kept levels and hot
+ * slots outlive a switch to Lamport: the sweeper drops levels other nodes wait on
+ * or after the lease, and slots are freed by the hot lease. NOT model-checked. */
+static void rx_tour_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
+{
+    uint64_t early = 0;
+    if (NCL_UNLIKELY(ncl_debug_react & 64)) {
+        /* UNSAFE: mode read before the climb, so it can predate the release that
+         * admits us (a switch in between is missed). */
+        early = ncl_uc_load(b->mode);
+        if (ncl_debug_mode_delay)
+            ncl_lat_spin_cycles(ncl_debug_mode_delay);
+    }
+    b->rx_seen = ~(uint64_t)0; /* every path below overwrites it */
+    if (ncl_hot_k)
+        tournament_lock_hot(b, i, st);
+    else
+        tournament_lock_retain(b, i, st);
+    if (ncl_tour_depth(b) == 0 && (!ncl_hot_k || b->hot_path == NCL_HOT_PATH_COLD))
+        b->rx_seen = ncl_uc_load(b->mode); /* no level: after the closing fence */
+    if (NCL_UNLIKELY(ncl_debug_react & 64))
+        b->rx_seen = early;
+}
+
+static void rx_tour_unlock(struct ncl_base *b, int i, struct ncl_base_stats *st)
+{
+    if (ncl_hot_k)
+        tournament_unlock_hot(b, i, st);
+    else
+        tournament_unlock_retain(b, i, st);
+}
+
+/* A stale tournament acquisition (mode 0): release every level held, root first,
+ * with no retention, admission or eviction. The acquisition held C's whole path
+ * (kept_levels is 0 after any acquisition), or H's path. */
+static void rx_tour_abort(struct ncl_base *b, int i)
+{
+    ncl_fence();
+    if (ncl_hot_k && b->hot_path == NCL_HOT_PATH_HOT) {
+        ncl_uc_store(R_FLAG(b, R_HOT), 0);
+        ncl_fence_ss();
+        hot_unlock_h(b, b->hot_slot_acq);
+        return;
+    }
+    if (ncl_hot_k && b->hot_path == NCL_HOT_PATH_COLD_R) {
+        ncl_uc_store(R_FLAG(b, R_COLD), 0);
+        ncl_fence_ss();
+    }
+    tournament_unlock_nofence(b, i);
+}
+
 /* ---- dispatch ----------------------------------------------------------- */
 
 int ncl_base_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
@@ -1885,7 +2016,7 @@ void ncl_base_unlock(struct ncl_base *b, int i, int path, struct ncl_base_stats 
         ncl_fence();
         tournament_unlock_nofence(b, i);
         break;
-    case NCL_ALG_REACTIVE: reactive_unlock(b, i); break;
+    case NCL_ALG_REACTIVE: reactive_unlock(b, i, st); break;
     case NCL_ALG_HYBRID: hybrid_unlock(b, i, path, st); break;
     case NCL_ALG_AK: ak_unlock(b, i, path, st); break;
     case NCL_ALG_BAKERY: bakery_unlock(b, i); break;

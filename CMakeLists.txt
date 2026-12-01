@@ -55,6 +55,17 @@ add_test(NAME bench_emu_tournament
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a tournament -b emu -n 4 -t 2 -s 0.3 -W 0.1 -P -C)
 add_test(NAME bench_cached-flush_tournament_active_subset
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a tournament -b cached-flush -n 8 -t 2 --active 0,4 -s 0.3 -W 0.1 -r 100k -P)
+# --groups: fixed contender groups, all at once (sweep phase g2grp); bad lock counts and
+# --active are rejected.
+add_test(NAME bench_emu_groups_ring_hot
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a tournament --retain --hot 2 -b emu -M local -n 6 -t 2 -l 6 --groups 2:ring -s 0.3 -W 0.1 -P)
+add_test(NAME bench_cached-flush_groups_far_reactive
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b cached-flush -n 8 -t 2 -l 8 --groups 2:far -s 0.3 -W 0.1 -P -C)
+add_test(NAME bench_rejects_groups_lock_count
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -n 4 -l 3 --groups 2 -s 0.3 -W 0.1)
+add_test(NAME bench_rejects_groups_active
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -n 4 -l 2 --groups 2 --active 0,1 -s 0.3 -W 0.1)
+set_tests_properties(bench_rejects_groups_lock_count bench_rejects_groups_active PROPERTIES WILL_FAIL TRUE)
 add_test(NAME bench_cached-flush_bakery_open
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a bakery -b cached-flush -n 4 -t 2 -l 4 -s 0.3 -W 0.1 -r 200k -P)
 add_test(NAME bench_emu_server_local
@@ -703,6 +714,28 @@ foreach(case "lease_without_submutex;1" "unlocked_claim;2" "r_released_late;4" "
     COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${HOT_ARGS} -l 2 -i 20000 --hot-delay 2000 --debug-hot ${bits} --timeout 60)
   set_tests_properties(hot_detects_${name} PROPERTIES WILL_FAIL TRUE)
 endforeach()
+# Reactive with g1 / g2 in its tournament mode: `mode` is read in the last level's
+# entry check (C's top or R). Maximal switching (--debug-react 8) and the fast-mode
+# variant with a gap before the read; reading `mode` before the climb must FAIL (it
+# deadlocks: a stale holder switching down waits on the real Lamport holder).
+set(RX_HOT_ARGS -a reactive --retain --retain-probe 0 --hot 2 --hot-admit always --hot-lease 0 --hot-window 100000 -n 8 -t 2 -d 2000)
+add_test(NAME stress_reactive_retain_emu_toggle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --retain -b emu -n 8 -t 2 -l 3 -i 20000 -d 2000 --debug-react 8 --timeout 200)
+add_test(NAME stress_reactive_retain_emu_local_toggle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --retain -b emu -n 8 -t 2 -l 3 -i 20000 -d 2000 -M local -K 4 --debug-react 8 --timeout 200)
+add_test(NAME stress_reactive_hot_emu_toggle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${RX_HOT_ARGS} -b emu -l 2 -i 20000 --debug-react 8 --timeout 200)
+add_test(NAME stress_reactive_hot_emu_fast_mode
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${RX_HOT_ARGS} -b emu -l 1 -i 30000 --react 0:64 --mode-delay 3000 --timeout 200)
+add_test(NAME stress_reactive_hot_emu_local_default_policy
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --retain --hot 2 -b emu -n 8 -t 2 -d 2000 -l 2 -i 30000 -M local -K 4 --timeout 200)
+add_test(NAME stress_reactive_hot_cached-flush_toggle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${RX_HOT_ARGS} -b cached-flush -l 2 -i 10000 --debug-react 8 --timeout 100)
+add_test(NAME reactive_hot_detects_mode_before_climb
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${RX_HOT_ARGS} -b emu -l 1 -i 5000 --react 0:64 --debug-react 64 --mode-delay 5000 --timeout 30)
+set_tests_properties(reactive_hot_detects_mode_before_climb PROPERTIES WILL_FAIL TRUE)
+add_test(NAME bench_cached-flush_reactive_hot_groups
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive --retain --hot 2 -b cached-flush -n 8 -t 2 -l 4 --groups 2:adj -s 0.3 -W 0.1 -P -C)
 add_test(NAME bench_cached-flush_hot_active
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a tournament --retain --hot 2 -b cached-flush -n 8 -t 2 --active 0,1 -s 0.3 -W 0.1 -P -C)
 

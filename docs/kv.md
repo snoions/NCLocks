@@ -131,6 +131,11 @@ below the fixed map (was 2-6%).
   their owner rarely reuses, not the sweeper's CPU. Restricted to the 16 hottest stripes
   (`--algmap top:16 --retain`): 0.98 of the same map.
 
+CXL host (`kvg2`, 2026-12-01, `docs/cxl_results.md`): every lock on the tournament is
+0.43-0.61x the best baseline, with or without g1/g2. On top16's hot stripes, g2 gives
+1.05-1.10x top16 with shared partitions (k = group size), and 1.05x the best baseline at
+32x2 (share2:adj k2, share4:adj k4); g1 gives 0.98-1.04x.
+
 ## Coherent baselines (`kvbase`)
 
 `-b coherent` runs the same KV store with this host's own cache coherence on the CXL

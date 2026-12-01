@@ -112,6 +112,8 @@ struct ncl_base {
     int rx_held;       /* REACTIVE, holder: bit 0 = Lamport held, bit 1 = tournament */
     uint64_t rx_hist;  /* REACTIVE, holder: contended? per global acquisition (bit 0 = last) */
     unsigned rx_n;     /* REACTIVE, holder: global acquisitions in the current mode */
+    uint64_t rx_seen;  /* REACTIVE with g1/g2 (ncl_retain): `mode` as read in the entry check
+                          that admitted this tournament acquisition (C's top, or R) */
     int rx_lastm;      /* REACTIVE, holder: mode at this node's previous global acquisition */
     int rx_inval;      /* REACTIVE, holder: switched to the tournament, so release the
                           Lamport lock as INVALID */
@@ -326,7 +328,8 @@ int ncl_react_parse(const char *s);
  * UNSAFE (must FAIL with 8); 8 = switch on every global acquisition (safe,
  * maximal switching for stress tests); 16 = no mode re-check after a Lamport
  * slow-path success (UNSAFE with 8 and ncl_debug_lamport_delay); 32 = load
- * `mode` before (not after) the root's flag and turn (UNSAFE with 8). */
+ * `mode` before (not after) the root's flag and turn (UNSAFE with 8); 64 = with
+ * g1/g2 (ncl_retain), load `mode` before the climb (UNSAFE with --mode-delay). */
 extern int ncl_debug_react;
 /* DEBUG (ncl_stress --lamport-delay): cycles Lamport spins between reading
  * y == 0 and storing y (widens the late-y-store window, src/base.c).

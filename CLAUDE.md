@@ -77,7 +77,9 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   turn and cold flag; lease piggybacked on global releases under `ncl_sub_trylock`;
   detach), with admission backoff and a crowd mark. `--hot-window`, `--hot-lease`, `--hot-admit cap|always`;
   `--debug-hot 1|2|4|8|16` must FAIL (ctests `hot_detects_*`). Sweep phases `g2bound`,
-  `g2bypass` (`--hot-probe`: the bypass's cost alone), `g2`, `kvg2` (KV store). With
+  `g2bypass` (`--hot-probe`: the bypass's cost alone), `g2`, `g2grp` (`ncl_bench --groups
+  G[:adj|far|rand|ring]`: every lock has a fixed group of G contender nodes, all groups run
+  at once; CSV column `groups`), `kvg2` (KV store). With
   per-lock algorithms (`--algmap`, `--mix-algs`), g1/g2 run on the tournament locks.
 - `-a tournament --retain` (design §4g g1, not model-checked): prefix retention. A global
   release keeps the levels below the lowest one with a waiter (`kept_levels`, node-local); the
@@ -153,7 +155,12 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   `mode` read; a slow-path success re-reads `mode`, and a tournament acquisition reads it
   in the root's entry check, ordered after the root's flag and turn (`ncl_fence_ll`;
   one batched round trip on cached-flush). Phase 1, 2a
-  and 2b. Not model-checked. Sweep phase `kvreact`.
+  and 2b. Not model-checked. Sweep phase `kvreact`. `-a reactive --retain [--hot K]`
+  (Phase 1 / 2a): the tournament mode is g1's tournament (with g2's hot subtree); `mode` is
+  read in the entry check of the acquisition's last level (C's top or R), a stale acquisition
+  releases everything at once, and a node drops its kept levels before any Lamport attempt
+  (else deadlock: its sweeper cannot take the submutex). `--debug-react 64` (mode read before
+  the climb) must FAIL. In sweeps `g2grp` and `kvg2`. Not model-checked.
 - Lock metadata stride rule (`src/lock.c`, design §2.1): a per-lock line count (meta or scan
   region) that is a multiple of 8 gets 2 more lines; strides that are multiples of 512 B cost
   4-6% on the CXL host. `cfg.raw_layout` / `ncl_kv --raw-layout` turns it off.

@@ -3,7 +3,7 @@
 
 Usage: scripts/cxl_summary.py results/cxl_<date>/ [phase ...]
 Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso kvg2
-kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 (default: those whose CSV exists).
+kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp (default: those whose CSV exists).
 Closed loop: throughput in k acq/s (median over reps), node fairness (min/max
 completions, median) and the rep spread (max-min)/min in %. Open loop: achieved
 rate, unserved fraction and sojourn p50/p99 in us.
@@ -114,11 +114,14 @@ def mt(d):
 def g1_variant(r):
     """Label a g1/g1bound row: retain variants share alg=tournament, so use `retain`."""
     hot = str(getattr(r, "hot", "-"))
+    pre = "react+" if r.alg == "reactive" else ""  # reactive with g1/g2 in its tournament mode
     if hot not in ("-", "nan"):
-        return "g2_" + hot.split("/")[0]  # g1 + g2 with K slots: g2_k2, g2_k4
+        return pre + "g2_" + hot.split("/")[0]  # g1 + g2 with K slots: g2_k2, g2_k4
     ret = str(getattr(r, "retain", "-"))
-    if r.alg != "tournament" or ret in ("-", "nan"):
+    if r.alg not in ("tournament", "reactive") or ret in ("-", "nan"):
         return r.alg
+    if pre:
+        return "react+g1"
     check, *_, pol = ret.split("/")
     # Labels name the checks (the default changed from both to acquire on 2026-11-25).
     name = {"both": "retain_both", "acquire": "retain_acq"}.get(check, "retain_" + check)
@@ -429,12 +432,49 @@ def kvreact(d):
     return "\n\n".join(out)
 
 
+def g2grp(d):
+    """Phase g2grp: contender groups (--groups). Throughput per variant at each group
+    layout, ratios of g1 / g2 to reactive and to the best of lamport / reactive /
+    tournament, fairness and g2's hot-path fraction."""
+    d = d.copy()
+    d["variant"] = d.apply(g1_variant, axis=1).replace({"retain_acq": "g1", "tournament": "tour",
+                                                         "reactive": "react"})
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["mode"] = d["mode"].replace({"phase1": "P1", "local": "2a"})
+    d["think"] = (d.think_ns / 1000).map("{:g}us".format)
+    d["G"] = d.groups.str.split(":").str[0].astype(int)
+    d["groups"] = d.groups.where(d.G < d.nodes, "all")
+    key = ["NT", "mode", "think", "groups"]
+    order = [c for c in ("lamport", "react", "tour", "g1", "g2_k2", "g2_k4", "react+g1", "react+g2_k2",
+                         "react+g2_k4") if c in set(d.variant)]
+    t = d.pivot_table(index=key, columns="variant", values="achieved_rps", aggfunc="median")[order]
+    out = ["k acq/s, median over reps\n" + (t / 1e3).round(0).to_string()]
+    base = [c for c in ("lamport", "react", "tour") if c in t.columns]
+    rel = pd.DataFrame(index=t.index)
+    for c in [c for c in order if c.startswith(("g", "react+"))]:
+        rel[c + "/react"] = t[c] / t["react"]
+        rel[c + "/best"] = t[c] / t[base].max(axis=1)
+    rel["best_base"] = t[base].idxmax(axis=1)
+    out.append("ratios (best = best of lamport, reactive, tournament)\n" + rel.round(2).to_string())
+    m = rel.drop(columns="best_base").groupby(level="groups").agg(["min", "median", "max"])
+    out.append("ratios by group layout, over NT / mode / think\n" + m.round(2).to_string())
+    f = d.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")[order]
+    out.append("node fairness (min/max, median)\n" + f.round(2).to_string())
+    g2 = [c for c in order if "g2_" in c]
+    if g2:
+        h = d[d.variant.isin(g2)].pivot_table(index=key, columns="variant", values="hot_path_frac",
+                                               aggfunc="median")
+        out.append("g2 hot-path fraction (median)\n" + h.round(2).to_string())
+    return "\n\n".join(out)
+
+
 def kvg2_variant(r):
     """Label a kvg2 row: lock map plus g1 (retain) and g2 (hot slots)."""
     if r.alg == "reactive":
-        return "reactive"
-    base = ("lamport" if r.tournament_locks == 0 else "tour" if r.tournament_locks == r.locks
-            else "top%d" % r.tournament_locks)
+        base = "reactive"  # with g1/g2 in its tournament mode: reactive+g1, reactive+g2_kK
+    else:
+        base = ("lamport" if r.tournament_locks == 0 else "tour" if r.tournament_locks == r.locks
+                else "top%d" % r.tournament_locks)
     ret, hot = str(r.retain), str(r.hot)
     if hot not in ("-", "nan"):
         return base + "+g2_" + hot.split("/")[0]
@@ -542,7 +582,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     phases = sys.argv[2:] or ["p1", "abl", "2a", "2b", "own", "ho", "locks", "base", "open", "dram",
-                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "kvg2"]
+                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2"]
     for ph in phases:
         f = os.path.join(root, ph + ".csv")
         if not os.path.exists(f):
@@ -565,6 +605,8 @@ def main():
             print(kv(d))
         elif ph == "kvreact":
             print(kvreact(d))
+        elif ph == "g2grp":
+            print(g2grp(d))
         elif ph == "kvg2":
             print(kvg2(d))
         elif ph == "kviso":

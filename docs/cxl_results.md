@@ -1445,3 +1445,53 @@ Fairness 0.88-1.00, as g1. L=16: cold-via-R 2-5% of acquisitions (was 5-9%), hot
   top's ordered entry batch weighs more than on the plain tournament where `g2bypass`
   measured it (far2 0.948-1.060). The other far2 cells (think > 0, or T > 1) are
   0.96-1.05.
+
+## g1 / g2 in the KV store (`kvg2`, 2026-12-01 04:41)
+
+`results/cxl_20261201_0441/`: commit e893f80, cf + clwb, -M local, L=1024, workload A,
+16x3 and 32x2, 2 reps, 280 runs, no errors. Variants: Lamport, reactive, top16 (16 hottest
+stripes on the tournament), every lock on the tournament, each of the last two with g1 and
+with g2 (k2, k4). Keys: uniform, Zipf 0.99, Zipf + affinity 0.9 (each node's own
+partition), and the same with partitions shared by G nodes (`--share G:adj|far|rand`).
+
+**Baselines (k ops/s, 16x3 / 32x2):** uniform: Lamport 10826 / 13538, top16 0.99 / 0.98 of
+it. Zipf without affinity: Lamport collapses (1471 / 557, fairness 0.82 / 0.23); reactive
+and top16 ~6.7k / 6.6k. Zipf + affinity: Lamport is best at 16x3 (10998) but collapses at
+32x2 (5120, fairness 0.30-0.41 in every affinity layout); there reactive is best (14084
+plain, 12343-13139 shared), top16 0.95-1.00 of it.
+
+**Every lock on the tournament: 0.43-0.61x the best baseline** (uniform 5777 / 6003 vs
+10826 / 13538). g1 and g2 on all locks give 0.94-1.07x of it and do not close the gap. g1
+and g2 only belong on the hot stripes of a per-lock map.
+
+**top16 + g1: 0.98-1.04x top16.** Retention hits 0.32-0.65 per tournament acquisition
+with affinity alone and with far / rand sharing, 0.001 with adj sharing (the partner is the
+leaf sibling, so level 0 always has a waiter and there is nothing to keep). Uniform and
+plain Zipf: 0.98-1.00 (no hits).
+
+**top16 + g2, ratio to top16 (to the best baseline):**
+
+| keys | 16x3 k2 | 16x3 k4 | 32x2 k2 | 32x2 k4 |
+|---|---|---|---|---|
+| uniform | 0.98 (0.97) | 0.98 (0.97) | 0.99 (0.97) | 1.00 (0.97) |
+| zipf | 0.98 (0.98) | 0.98 (0.98) | 0.97 (0.97) | 0.98 (0.98) |
+| zipf+aff0.9 | 1.04 (0.98) | 1.01 (0.94) | 1.03 (0.98) | 1.01 (0.96) |
+| share2:adj | **1.07** (0.97) | 1.03 (0.94) | **1.10 (1.05)** | 1.06 (1.02) |
+| share2:far | 1.05 (0.99) | 1.01 (0.95) | 1.06 (1.00) | 1.03 (0.97) |
+| share2:rand | 1.05 (0.97) | 1.01 (0.94) | 1.06 (0.99) | 1.03 (0.96) |
+| share4:adj | 0.99 (0.95) | 1.03 (0.98) | 0.99 (0.99) | **1.05 (1.05)** |
+
+- **Admission works where it should:** hot path 0.66-0.91 of tournament acquisitions with
+  affinity and share2, 0.40 with share4 at k4, ~0 with share4 at k2 (four contenders do
+  not fit two slots), uniform and plain Zipf (cost 1-3%).
+- **k must match the sharing group:** k2 is best for share2 and affinity alone, k4 for
+  share4. k4 at share2 is 1.01-1.06 (fewer acquisitions on the hot path, 0.62-0.85).
+- **Fairness and tail improve with g2 at share2:** fairness 0.92-0.96 vs top16 0.81-0.94
+  (32x2 adj 0.95 vs 0.81), lock p99 at adj 9.7 vs 13.6 us (16x3) and 10.8 vs 17.4 us (32x2).
+- **Against the best baseline,** g2 wins at 32x2 shared partitions with the matching k
+  (adj share2 k2 1.05, share4 k4 1.05, far 1.00) and is 0.97-0.99 elsewhere: Lamport at
+  16x3 (low contention per lock, two round trips) and reactive at 32x2 with affinity alone
+  (one node per partition) stay ahead.
+- On all locks (`tour+g2`), the hot path is at most 0.17 of tournament acquisitions
+  (0.08 at share2 16x3, <= 0.02 at 32x2): most of the 1024 locks see too few repeated
+  acquisitions to qualify (not separately measured).

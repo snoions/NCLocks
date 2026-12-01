@@ -68,6 +68,15 @@ static uint64_t active_mask;
 static int nactive;
 static char active_desc[256] = "all";
 static int node_active(int n) { return (active_mask >> n) & 1; }
+/* --groups G[:adj|far|rand|ring]: each lock has a fixed set of G contender nodes, and
+ * every group runs at once. Disjoint layouts: N/G groups; lock l belongs to group
+ * l % ngroups; a node draws its locks from its own group's. ring: N overlapping windows
+ * {w..w+G-1} (mod N); lock l belongs to window l % N; a node draws one of the G windows
+ * it is in, then a lock of it (G=2: 1-D halo, two partners per node). 0 = off. */
+static int group_g;
+static char group_layout = 'a'; /* a(dj) | f(ar) | r(and) | o (ring) */
+static int ngroups, node_group[NCL_MAX_NODES];
+static char groups_desc[32] = "-";
 static double secs = 2.0, warmup = 0.2, rate = 0;
 static int arrival = ARR_CLOSED;
 static double onoff_period_us = 1000, onoff_frac = 0.1;
@@ -163,9 +172,20 @@ struct worker {
     struct result r;
 };
 
-static void do_request(struct ncl_thread *t, uint64_t *rng, uint64_t *tacq)
+static int pick_lock(int node, uint64_t *rng)
 {
-    int l = nlocks > 1 ? (int)(xorshift(rng) % (uint64_t)nlocks) : 0;
+    if (!group_g)
+        return nlocks > 1 ? (int)(xorshift(rng) % (uint64_t)nlocks) : 0;
+    int g = node_group[node];
+    if (group_layout == 'o') /* one of the G windows that contain this node */
+        g = (int)((node - (int)(xorshift(rng) % (uint64_t)group_g) + nnodes) % nnodes);
+    const int per = nlocks / ngroups;
+    return g + ngroups * (per > 1 ? (int)(xorshift(rng) % (uint64_t)per) : 0);
+}
+
+static void do_request(struct ncl_thread *t, int node, uint64_t *rng, uint64_t *tacq)
+{
+    int l = pick_lock(node, rng);
     ncl_acquire(t, l);
     *tacq = __rdtsc();
     volatile uint64_t *d = ncl_data_ptr((ncl_off_t)l * stride);
@@ -208,7 +228,7 @@ static void *worker_main(void *arg)
         uint64_t now = t0;
         while (now < tend) {
             uint64_t start = __rdtsc(), acq;
-            do_request(&t, &rng, &acq);
+            do_request(&t, w->node, &rng, &acq);
             uint64_t done = __rdtsc();
             if (done >= twarm && done < tend)
                 r->completed++;
@@ -233,7 +253,7 @@ static void *worker_main(void *arg)
             if (now >= tend)
                 break; /* behind schedule at the end: rest is unserved */
             uint64_t acq;
-            do_request(&t, &rng, &acq);
+            do_request(&t, w->node, &rng, &acq);
             uint64_t done = __rdtsc();
             if (done >= twarm && done < tend)
                 r->completed++;
@@ -423,6 +443,11 @@ static void usage(const char *argv0)
             "  --active LIST only these nodes run workers, e.g. 0,8 or 0-3 (default all); the\n"
             "                others take part in the lock structure but never acquire.\n"
             "                Fairness and open-loop rates count active nodes only\n"
+            "  --groups G[:adj|far|rand|ring]  each lock has G fixed contender nodes and all\n"
+            "                groups run at once: N/G disjoint groups (adj: nodes 0..G-1, ...;\n"
+            "                far: node n in group n %% (N/G); rand: fixed shuffle) or ring: N\n"
+            "                overlapping windows {w..w+G-1}, each node in G of them. -l must be\n"
+            "                a multiple of the group count (N/G, ring: N). Not with --active\n"
             "  --react U:D[:W] -a reactive: to the tournament when >= U of the last 16 global\n"
             "                acquisitions met another node, back when <= D of the last 64, after >= W\n"
             "                acquisitions on the tournament (8:4:64)\n"
@@ -435,7 +460,7 @@ static void usage(const char *argv0)
     "no_submutex,mode,local_cap,spin_backoff,server_backoff,arrival,target_rps,offered_rps,achieved_rps,unserved_frac,"                          \
     "lock_mean,lock_p50,lock_p90,lock_p99,lock_p999,lock_max,"                             \
     "svc_mean,svc_p50,svc_p99,svc_p999,soj_p50,soj_p99,soj_p999,"                          \
-    "fast_frac,meta_memtype,meta_load_ns,node_min_max_ratio,server_place,scan_loads_per_acq,lamport_retries_per_acq,fast_release,announce,pick,global_handoff_frac,local_handoff_frac,missed_announce_per_acq,owner_polls_per_acq,gate_entries_per_acq,announce_loads_per_acq,chain_window,meta_batch,wb_overlap,meta_layout,mem_node,uc_pool_node,wb,cpus,wait,grant_polls_per_acq,ho_opts,gate_skips_per_acq,bakery_arity,bakery_poll,bakery_wait,active,retain,ret_hits_per_acq,ret_skipped_per_acq,ret_drops_per_acq,ret_sweep_drops_per_acq,ret_policy_skips_per_acq,ret_cap_lowers_per_acq,ret_cap_raises_per_acq,hot_probe,hot,hot_path_frac,hot_r_frac,hot_claims_per_acq,hot_frees_per_acq"
+    "fast_frac,meta_memtype,meta_load_ns,node_min_max_ratio,server_place,scan_loads_per_acq,lamport_retries_per_acq,fast_release,announce,pick,global_handoff_frac,local_handoff_frac,missed_announce_per_acq,owner_polls_per_acq,gate_entries_per_acq,announce_loads_per_acq,chain_window,meta_batch,wb_overlap,meta_layout,mem_node,uc_pool_node,wb,cpus,wait,grant_polls_per_acq,ho_opts,gate_skips_per_acq,bakery_arity,bakery_poll,bakery_wait,active,retain,ret_hits_per_acq,ret_skipped_per_acq,ret_drops_per_acq,ret_sweep_drops_per_acq,ret_policy_skips_per_acq,ret_cap_lowers_per_acq,ret_cap_raises_per_acq,hot_probe,hot,hot_path_frac,hot_r_frac,hot_claims_per_acq,hot_frees_per_acq,groups"
 
 int main(int argc, char **argv)
 {
@@ -455,6 +480,7 @@ int main(int argc, char **argv)
         {"bakery-arity", required_argument, 0, 1008},
         {"bakery-wait", required_argument, 0, 1009},
         {"active", required_argument, 0, 1010},
+        {"groups", required_argument, 0, 1022},
         {"retain", no_argument, 0, 1011},
         {"retain-check", required_argument, 0, 1012},
         {"retain-poll", required_argument, 0, 1013},
@@ -575,6 +601,22 @@ int main(int argc, char **argv)
         case 1019: if (ncl_hot_opt(&cfg, "window", optarg) < 0) return 2; break;
         case 1020: if (ncl_hot_opt(&cfg, "lease", optarg) < 0) return 2; break;
         case 1021: if (ncl_hot_opt(&cfg, "admit", optarg) < 0) return 2; break;
+        case 1022: {
+            char *e;
+            group_g = (int)strtol(optarg, &e, 10);
+            if (*e == ':') {
+                if (!strcmp(e + 1, "adj")) group_layout = 'a';
+                else if (!strcmp(e + 1, "far")) group_layout = 'f';
+                else if (!strcmp(e + 1, "rand")) group_layout = 'r';
+                else if (!strcmp(e + 1, "ring")) group_layout = 'o';
+                else e = optarg; /* reject below */
+            }
+            if (e == optarg || (*e && *e != ':') || group_g < 1) {
+                fprintf(stderr, "--groups: G[:adj|far|rand|ring], G >= 1\n");
+                return 2;
+            }
+            break;
+        }
         case 1010:
             if (parse_active(optarg) < 0) {
                 fprintf(stderr, "--active: node list, e.g. 0,8 or 0-3\n");
@@ -663,6 +705,36 @@ int main(int argc, char **argv)
         return 2;
     }
     nactive = __builtin_popcountll(active_mask);
+    if (group_g) {
+        if (nactive < nnodes) {
+            fprintf(stderr, "--groups: not with --active\n");
+            return 2;
+        }
+        if (group_layout == 'o' ? group_g > nnodes : nnodes % group_g) {
+            fprintf(stderr, "--groups: G must divide -n (ring: G <= -n)\n");
+            return 2;
+        }
+        ngroups = group_layout == 'o' ? nnodes : nnodes / group_g;
+        if (nlocks % ngroups) {
+            fprintf(stderr, "--groups: -l must be a multiple of the group count (%d)\n", ngroups);
+            return 2;
+        }
+        int perm[NCL_MAX_NODES];
+        for (int n = 0; n < nnodes; n++)
+            perm[n] = n;
+        if (group_layout == 'r') { /* fixed seed: every process builds the same */
+            uint64_t sd = 0x5eed5eedull | 1;
+            for (int n = nnodes - 1; n > 0; n--) {
+                int j = (int)(xorshift(&sd) % (uint64_t)(n + 1)), tmp = perm[n];
+                perm[n] = perm[j];
+                perm[j] = tmp;
+            }
+        }
+        for (int n = 0; n < nnodes; n++)
+            node_group[n] = group_layout == 'o' ? n : group_layout == 'f' ? n % ngroups : perm[n] / group_g;
+        snprintf(groups_desc, sizeof groups_desc, "%d:%s", group_g,
+                 group_layout == 'a' ? "adj" : group_layout == 'f' ? "far" : group_layout == 'r' ? "rand" : "ring");
+    }
 
     stride = (footprint + NCL_CACHELINE - 1) & ~(size_t)(NCL_CACHELINE - 1);
     if (!stride)
@@ -769,7 +841,7 @@ int main(int argc, char **argv)
         snprintf(bak_arity, sizeof bak_arity, "%d", ncl_bakery_arity);
     if (csv) {
         printf("%s,%s,%d,%d,%d,%u,%u,%zu,%u,%d,%s,%d,%u,%u,%s,%.0f,%.0f,%.0f,%.5f,"
-               "%.0f,%lu,%lu,%lu,%lu,%lu,%.0f,%lu,%lu,%lu,%lu,%lu,%lu,%.4f,%s,%.1f,%.3f,%s,%.3f,%.3f,%s,%s,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%s,%s,%s,%d,%d,%s,%s,%s,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s,%.4f,%.4f,%.5f,%.5f\n",
+               "%.0f,%lu,%lu,%lu,%lu,%lu,%.0f,%lu,%lu,%lu,%lu,%lu,%lu,%.4f,%s,%.1f,%.3f,%s,%.3f,%.3f,%s,%s,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%s,%s,%s,%d,%d,%s,%s,%s,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s,%.4f,%.4f,%.5f,%.5f,%s\n",
                ncl_alg_name(cfg.alg), ncl_backend_name(cfg.backend), nnodes, nthreads, nlocks,
                cs_ns, think_ns, footprint, cfg.dev_lat_ns, cfg.no_submutex, ncl_mode_name(cfg.mode),
                cfg.mode != NCL_MODE_PHASE1 ? (cfg.local_cap > 0 ? cfg.local_cap : 64) : 0, ncl_backoff_cap,
@@ -809,7 +881,7 @@ int main(int argc, char **argv)
                PER(tot->base.ret_cap_raises), ncl_tour_hot_probe,
                ncl_hot_describe(hot_buf, sizeof hot_buf), PER(tot->base.hot_acqs),
                PER(tot->base.hot_r_acqs), PER(tot->base.hot_claims),
-               PER(tot->base.hot_free_fair + tot->base.hot_free_lease));
+               PER(tot->base.hot_free_fair + tot->base.hot_free_lease), groups_desc);
     } else {
         printf("alg=%s backend=%s mode=%s%s nodes=%d threads/node=%d locks=%d cs=%uns "
                "footprint=%zuB lat=%uns secs=%.2f warmup=%.2f\n",
@@ -818,6 +890,8 @@ int main(int argc, char **argv)
                cfg.dev_lat_ns, secs, warmup);
         if (nactive < nnodes)
             printf("active nodes: %s (%d of %d)\n", active_desc, nactive, nnodes);
+        if (group_g)
+            printf("groups: %s, %d groups, %d locks each\n", groups_desc, ngroups, nlocks / ngroups);
         printf("mem: %s\n", ncl_mem_describe());
         printf("cpus: %s\n", pin ? ncl_cpus_describe() : "unpinned");
         if (arrival == ARR_CLOSED)
