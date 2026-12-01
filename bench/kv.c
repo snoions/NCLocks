@@ -409,6 +409,8 @@ static void usage(const char *a0)
             "                acquisitions on the tournament (8:4:64); off: never switch\n"
             "                cU:D[:W]: weigh each Lamport acquisition by its retries + slow path\n"
             "                (<= 15 each); up when their sum over the last 16 >= U\n"
+            "                +rA:T[n] (suffix): also up when, over A Lamport acquisitions, retries\n"
+            "                reach T/1000 per acquisition (n: T at 32 nodes, scaled by levels/N)\n"
             "  --full        conservative data maintenance (whole stripe) instead of precise\n"
             "  -c NS         extra critical-section time    -s SECS -W SECS (2, 0.2)\n"
             "  -r RATE       open loop, Poisson, aggregate req/s (k/M ok); default closed loop\n"

@@ -453,6 +453,8 @@ static void usage(const char *argv0)
             "                acquisitions on the tournament (8:4:64)\n"
             "                cU:D[:W]: weigh each Lamport acquisition by its retries + slow path\n"
             "                (<= 15 each); up when their sum over the last 16 >= U\n"
+            "                +rA:T[n] (suffix): also up when, over A Lamport acquisitions, retries\n"
+            "                reach T/1000 per acquisition (n: T at 32 nodes, scaled by levels/N)\n"
             HARNESS_USAGE,
             argv0, argv0);
 }

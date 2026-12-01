@@ -280,6 +280,7 @@ start:
             return -1;
         NCL_STAT(st->lamport_retries++);
         st->contended++;
+        st->retried++;
         goto start;
     }
     if (NCL_UNLIKELY(ncl_debug_lamport_delay))
@@ -300,6 +301,7 @@ start:
             if (await_y_free(b) && !takeover)
                 return -1;
             NCL_STAT(st->lamport_retries++);
+            st->retried++;
             goto start;
         }
         if (b->alg == NCL_ALG_REACTIVE && !takeover)
@@ -1187,6 +1189,8 @@ unsigned ncl_react_up = 8, ncl_react_down = 4, ncl_react_dwell = 64;
 int ncl_react_layout = 1; /* [x][y][mode]: measured faster (docs/cxl_results.md) */
 int ncl_react_off = 0;
 int ncl_react_cost = 0;
+unsigned ncl_react_rate_win = 0, ncl_react_rate_milli = 0;
+int ncl_react_rate_scale = 0;
 
 int ncl_react_parse(const char *s)
 {
@@ -1195,14 +1199,33 @@ int ncl_react_parse(const char *s)
         return 0;
     }
     int cost = s[0] == 'c';
-    unsigned u, d, w = 64;
-    int k = sscanf(s + cost, "%u:%u:%u", &u, &d, &w);
+    unsigned u, d, w = 64, ra = 0, rt = 0;
+    int rs = 0;
+    const char *plus = strchr(s, '+');
+    if (plus) {
+        char flag = 0, extra = 0;
+        int kr = sscanf(plus, "+r%u:%u%c%c", &ra, &rt, &flag, &extra);
+        if (kr < 2 || kr > 3 || (kr == 3 && flag != 'n') || ra < 16 || ra > 4096 || rt == 0 ||
+            rt > 15000)
+            return -1;
+        rs = kr == 3;
+    }
+    char head[32];
+    size_t hl = plus ? (size_t)(plus - s) : strlen(s);
+    if (hl >= sizeof head)
+        return -1;
+    memcpy(head, s, hl);
+    head[hl] = 0;
+    int k = sscanf(head + cost, "%u:%u:%u", &u, &d, &w);
     if (k < 2 || u > (cost ? 240u : 16u) || (cost && u == 0) || d > 64 || w < 64 || w > 1000000)
         return -1;
     ncl_react_up = u;
     ncl_react_down = d;
     ncl_react_dwell = w;
     ncl_react_cost = cost;
+    ncl_react_rate_win = ra;
+    ncl_react_rate_milli = rt;
+    ncl_react_rate_scale = rs;
     ncl_react_off = 0;
     return 0;
 }
@@ -1211,10 +1234,28 @@ const char *ncl_react_describe(char *buf, size_t n)
 {
     if (ncl_react_off)
         snprintf(buf, n, "off");
+    else if (ncl_react_rate_win)
+        snprintf(buf, n, "%s%u:%u:%u+r%u:%u%s", ncl_react_cost ? "c" : "", ncl_react_up,
+                 ncl_react_down, ncl_react_dwell, ncl_react_rate_win, ncl_react_rate_milli,
+                 ncl_react_rate_scale ? "n" : "");
     else
         snprintf(buf, n, "%s%u:%u:%u", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
                  ncl_react_dwell);
     return buf;
+}
+
+/* Rate trigger: retries per window of ncl_react_rate_win Lamport acquisitions that
+ * switch up, x1000 (threshold x window), for P participants. */
+static uint64_t rate_limit_x1000(int P)
+{
+    uint64_t t = (uint64_t)ncl_react_rate_milli * ncl_react_rate_win;
+    if (!ncl_react_rate_scale)
+        return t;
+    int d = 0;
+    while ((1 << d) < P)
+        d++;
+    /* t * (d / P) / (5 / 32) = t * 32 d / (5 P) */
+    return P > 1 ? t * 32 * (uint64_t)d / (5 * (uint64_t)P) : UINT64_MAX;
 }
 
 /* Sum of the 16 4-bit fields of x (<= 240). */
@@ -1234,10 +1275,11 @@ static void rx_tour_abort(struct ncl_base *b, int i);
 static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
 {
     int m, path;
-    uint64_t c0;
+    uint64_t c0, r0;
     for (;;) {
         m = b->rx_guess;
         c0 = st->contended;
+        r0 = st->retried;
         if (m == 0) {
             /* g1: give back kept levels first. A node waiting in Lamport holds its
              * submutex, so its sweeper cannot drop them, while a Lamport holder
@@ -1272,12 +1314,24 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
          * dwell count describe the other mode. */
         b->rx_hist = 0;
         b->rx_cost = 0;
+        b->rx_rn = 0;
+        b->rx_rsum = 0;
         b->rx_n = 0;
         b->rx_lastm = m;
     }
     b->rx_hist = (b->rx_hist << 1) | (st->contended != c0);
     uint64_t ev = st->contended - c0;
     b->rx_cost = (b->rx_cost << 4) | (ev > 15 ? 15 : ev);
+    int rate_up = 0;
+    if (ncl_react_rate_win && m == 0) {
+        uint64_t rr = st->retried - r0;
+        b->rx_rsum += rr > 15 ? 15 : (unsigned)rr;
+        if (++b->rx_rn >= ncl_react_rate_win) {
+            rate_up = (uint64_t)b->rx_rsum * 1000 >= rate_limit_x1000(b->P);
+            b->rx_rn = 0;
+            b->rx_rsum = 0;
+        }
+    }
     if (b->rx_n < 1000000)
         b->rx_n++;
     int to = m;
@@ -1285,8 +1339,9 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         ;
     else if (ncl_debug_react & 8)
         to = 1 - m;
-    else if (m == 0 && (ncl_react_cost ? nibble_sum(b->rx_cost) >= ncl_react_up
-                                       : __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up))
+    else if (m == 0 && (rate_up ||
+                        (ncl_react_cost ? nibble_sum(b->rx_cost) >= ncl_react_up
+                                        : __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)))
         to = 1;
     else if (m == 1 && b->rx_n >= ncl_react_dwell &&
              __builtin_popcountll(b->rx_hist) <= (int)ncl_react_down)
@@ -1321,6 +1376,8 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_lastm = to;
         b->rx_hist = 0;
         b->rx_cost = 0;
+        b->rx_rn = 0;
+        b->rx_rsum = 0;
         b->rx_n = 0;
     }
     return path;

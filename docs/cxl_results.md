@@ -1587,3 +1587,36 @@ L=1024 (1.03x top16 + g2). L=1024: 0.98-1.01 of the best everywhere. L=64: the b
 by up to 1.6x (uniform and affinity; the candidate 0.58-0.91), but the bakery is 0.32-0.75 of the best at L=1024.
 Open loop (16x3, Zipf, L=1024): same saturation point as reactive and top16 (8M), op
 p99 at 6M 258 vs 197 / 205 us.
+
+## Reactive switch-up rule: bit count vs cost-weighted (`reactup`, `kvreactup`, 2026-12-01 22:18)
+
+`results/cxl_20261201_2218/`: commit 1051dc5, cf + clwb, CXL node 2, 2 reps (1 s), 560 +
+224 runs, no errors, KV checks clean; rep spread median 1.0% / 0.4% (max 17% / 10%). The
+old rule (`12:4:64`: up when >= 12 of the last 16 Lamport acquisitions were contended)
+against the cost-weighted one (`cU:D:W`: up when the sum of retries + slow paths over the
+last 16 is >= U) at c3, c4, c6 and c4 with dwell 256. Ratios to the best of Lamport and
+the tournament (microbench) or of the Lamport map and the 16-hottest map (KV):
+
+| | 12:4:64 | c3 | c4 | c4:4:256 | c6 |
+|---|---|---|---|---|---|
+| microbench min / median, cells < 0.9 of 40 | 0.17 / 0.98, 5 | 0.56 / 0.98, 8 | 0.57 / 0.98, 8 | 0.55 / 0.98, 8 | 0.61 / 0.98, 6 |
+| KV min / median, cells < 0.9 of 16 | 0.83 / 1.00, 2 | 0.53 / 0.88, 10 | 0.62 / 0.90, 8 | 0.48 / 0.87, 10 | 0.73 / 0.95, 5 |
+
+- **The cost rule fixes the target cells:** 32x2 L=16 / 64 go from 0.17-0.47 to 0.97-0.99
+  in both modes (fairness 0.42-0.52 -> 0.94-0.97), and 16x3 P1 L=64 from 0.77 to 0.99.
+- **It over-promotes cold locks.** At L=256, where Lamport is best by 1.4-1.8x, every cost
+  threshold spends most of the time on the tournament (Lamport fast-path share 0.04-0.37
+  vs 0.90-0.98) and reaches 0.55-0.70 at 16-32 nodes and 0.72-0.93 at 8 nodes. In the KV
+  store uniform L=1024 falls to 0.48-0.83 (16x3: 0.67-0.96), Zipf L=64 to 0.91, affinity
+  L=64 to 0.79-0.94. Mode switches rise from 0-34 to 1-13k per run (dwell 256 cuts them 3-4x
+  but not the loss: the time on the tournament is the cost, not the switches).
+- **Why:** a 16-acquisition window cannot separate the rates that matter. Lamport is best at
+  0.11-0.20 retries per acquisition (L=256; 8x3 L=64) and loses 2-5x at 0.22-0.30 (32x2
+  L=64, 16x3 P1 L=64): a sum over 16 has mean 2-3 vs 3.5-5 with overlapping noise, and one
+  contended acquisition often brings several retries.
+- **Exception, KV 32x2 L=64 uniform:** every cost threshold gets 2.06-2.10x the best map
+  (5.5M vs 2.7M; old rule 1.19x).
+- **Verdict:** no threshold is better than the old rule overall; the default stays
+  `12:4:64`. Next: keep the bit-count rule and add the cost trigger over a longer window
+  (64-256 acquisitions) with a per-acquisition rate threshold around 0.2-0.25, possibly
+  depending on N.

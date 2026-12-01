@@ -111,6 +111,8 @@ struct ncl_base {
     int rx_guess;      /* REACTIVE, node-local: mode last seen */
     int rx_held;       /* REACTIVE, holder: bit 0 = Lamport held, bit 1 = tournament */
     uint64_t rx_hist;  /* REACTIVE, holder: contended? per global acquisition (bit 0 = last) */
+    unsigned rx_rn;    /* REACTIVE, holder, rate trigger: Lamport acquisitions in the window */
+    unsigned rx_rsum;  /* REACTIVE, holder, rate trigger: their retries (<= 15 each) */
     uint64_t rx_cost;  /* REACTIVE, holder, ncl_react_cost: contention events (Lamport retries +
                           slow paths, capped at 15) per global acquisition, 4 bits each, last 16 */
     unsigned rx_n;     /* REACTIVE, holder: global acquisitions in the current mode */
@@ -185,6 +187,7 @@ struct ncl_base_stats {
     uint64_t split_fast_keep_closed; /* fast winner left door CLOSED: others present */
     uint64_t contended;   /* Lamport slow path or retry, tournament level waited on:
                              another node competed (always counted: REACTIVE uses it) */
+    uint64_t retried;     /* Lamport retries (always counted: REACTIVE's rate trigger) */
     uint64_t react_up;    /* REACTIVE: switched Lamport -> tournament */
     uint64_t react_down;  /* REACTIVE: switched tournament -> Lamport */
     uint64_t react_stale; /* REACTIVE: acquired the wrong mode's lock, retried */
@@ -323,15 +326,29 @@ int ncl_alg_parse(const char *s, ncl_alg_t *out);
  * (waiters herd on y, the slow path waits on all N b[]), and so does the number of
  * events per contended acquisition; a bit per acquisition misses it (32x2, L=16-64:
  * ~25% of acquisitions contended, below 12/16, while Lamport runs at 0.1-0.4x of the
- * tournament). The down rule is unchanged. */
+ * tournament). The down rule is unchanged. Measured: it fixes those cells but
+ * over-promotes cold locks (a 16-acquisition window cannot tell 0.15 from 0.25 retries
+ * per acquisition), docs/cxl_results.md.
+ *
+ * Rate trigger (suffix "+rA:T[n]", e.g. "12:4:64+r128:190n"), in addition to the up rule
+ * above (either switches): over tumbling windows of A Lamport-mode acquisitions
+ * (16..4096), switch when retries (after seeing y taken; <= 15 per acquisition) reach
+ * T/1000 per acquisition. With "n" T is the threshold at 32 participants, scaled by
+ * (d/P) / (5/32) for P participants and d = ceil(log2 P) tree levels: a retry costs
+ * more as more nodes herd on y (~P), the tournament it is weighed against costs ~d.
+ * On the CXL host (2026-12-01) Lamport won at <= 0.20 retries per acquisition at 8
+ * nodes and <= 0.16 at 32, and lost 2-5x at >= 0.22 at 32 nodes. */
 extern unsigned ncl_react_up, ncl_react_down, ncl_react_dwell;
 extern int ncl_react_cost;
+extern unsigned ncl_react_rate_win, ncl_react_rate_milli; /* 0: no rate trigger */
+extern int ncl_react_rate_scale;
 extern int ncl_react_off; /* 1: never switch (modes stay as initialized) */
 /* REACTIVE metadata block layout (set before ncl_sys_create): 1 (default) =
  * [x][y][mode][tree] (Lamport's x, y at the offsets of a plain Lamport block),
  * 0 = [mode][x][y][tree]. */
 extern int ncl_react_layout;
-/* "[c]U:D[:W]" -> ncl_react_cost/up/down/dwell (W default 64), or "off"; 0 or -1 (bad). */
+/* "[c]U:D[:W][+rA:T[n]]" -> ncl_react_cost/up/down/dwell (W default 64) and the rate
+ * trigger, or "off"; 0 or -1 (bad). */
 int ncl_react_parse(const char *s);
 /* The current setting in ncl_react_parse's syntax ("off", "12:4:64", "c4:4:64"). */
 const char *ncl_react_describe(char *buf, size_t n);

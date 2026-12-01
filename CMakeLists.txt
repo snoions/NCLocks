@@ -396,7 +396,21 @@ add_test(NAME bench_rejects_react_cost_zero
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react c0:4)
 add_test(NAME bench_rejects_react_cost_over
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react c241:4)
-set_tests_properties(bench_rejects_react_cost_zero bench_rejects_react_cost_over PROPERTIES WILL_FAIL TRUE)
+# Rate trigger (+rA:T[n]): a tiny window and threshold switch up on almost any retry.
+foreach(be emu cached-flush)
+  foreach(m phase1 local handoff)
+    add_test(NAME stress_reactive_rate_${be}_${m}
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 16:8:64+r16:1 --timeout 90)
+  endforeach()
+endforeach()
+add_test(NAME stress_reactive_rate_scaled_emu
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -l 2 -i 20000 -d 2000 -M local --react 12:4:64+r16:50n --timeout 90)
+add_test(NAME bench_rejects_react_rate_window
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+r8:190)
+add_test(NAME bench_rejects_react_rate_flag
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+r128:190x)
+set_tests_properties(bench_rejects_react_cost_zero bench_rejects_react_cost_over
+  bench_rejects_react_rate_window bench_rejects_react_rate_flag PROPERTIES WILL_FAIL TRUE)
 # The xy-first block layout ([x][y][mode][tree]): safe variants and two unsafe ones.
 foreach(be emu cached-flush)
   foreach(m phase1 local)
