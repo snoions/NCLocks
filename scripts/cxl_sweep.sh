@@ -137,7 +137,7 @@
 # rep and config name; failures and warnings go to $OUT/errors.log. Runs are
 # sequential (one uc experiment at a time) and repetitions are interleaved.
 #
-# env: OUT, BENCH, REPS (3), SECS (3), WARMUP (0.5), CS (200), BACKOFF (16),
+# env: OUT, BENCH, REPS (2), SECS (1), WARMUP (0.2), CS (200), BACKOFF (16),
 #      ALGS ("tournament lamport server"), GATE_ALGS ("server"; -M handoff),
 #      OPEN_ALGS (= ALGS),
 #      MEMNODE (2: CXL), CPUNODE (0: the socket the device hangs off),
@@ -160,9 +160,9 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BENCH=${BENCH:-$ROOT/build/ncl_bench}
 LAUNCH=$ROOT/scripts/ncl_run.sh # one process per node (ncl_bench, ncl_kv)
 OUT=${OUT:-$ROOT/results/cxl_$(date +%Y%m%d_%H%M)}
-REPS=${REPS:-3}
-SECS=${SECS:-3}
-WARMUP=${WARMUP:-0.5}
+REPS=${REPS:-2}
+SECS=${SECS:-1}
+WARMUP=${WARMUP:-0.2}
 CS=${CS:-200}
 BACKOFF=${BACKOFF:-16}
 MEMNODE=${MEMNODE:-2}

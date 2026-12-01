@@ -1495,3 +1495,51 @@ plain Zipf: 0.98-1.00 (no hits).
 - On all locks (`tour+g2`), the hot path is at most 0.17 of tournament acquisitions
   (0.08 at share2 16x3, <= 0.02 at 32x2): most of the 1024 locks see too few repeated
   acquisitions to qualify (not separately measured).
+
+## Fixed contender groups and reactive + g1/g2 (`g2grp`, `kvg2`, 2026-12-01 07:51)
+
+`results/cxl_20261201_0751/`: commit 5355c40, cf + clwb, CXL node 2, 2 reps (1 s runs,
+0.2 s warmup), no errors. Rep spread: g2grp median 0.9% (max 8%, none above 15%), kvg2
+median 0.4% (max 6%).
+
+**g2grp** (1152 runs): `ncl_bench --groups G:layout`, one lock per group (L = N/G, all
+groups at once; ring: N overlapping windows of G nodes), 16x3 and 32x2, Phase 1 and 2a
+(-K 64), think 0 / 2 us. Variants: Lamport, reactive, tournament, tournament + g1 / g2
+(k2, k4), reactive + g1 / g2 (k2, k4). Ratios to reactive (to the best of Lamport,
+reactive, tournament), min-max over NT / mode / think:
+
+| groups | g1 | g2 k2 | g2 k4 | hot path (k2 / k4) |
+|---|---|---|---|---|
+| 1:adj (one node per lock) | 1.02-1.24 (1.01-1.24) | 1.00-1.23 | 1.01-1.23 | 0 |
+| 2:adj (leaf siblings) | 0.98-1.02 (0.77-0.96) | **1.58-1.99 (1.44-1.61)**¹ | **1.63-2.24 (1.54-1.74)**¹ | 1.00 / 1.00 (P1) |
+| 2:far | **1.48-2.26 (1.27-2.08)**¹ | same as g1 | same as g1 | 0 |
+| 2:ring (overlapping) | 1.01-1.11 (0.69-0.98) | **1.42-1.93 (1.15-1.39)** | 1.31-1.81 (1.02-1.30) | 0.19-0.86 / 0.13-0.75 |
+| 4:adj | 0.97-1.02 | 0.97-1.01 | **1.27-1.87 (1.26-1.87)**¹ | ~0 / 0.33-1.00 |
+| 4:far | 0.97-1.27 (0.97-1.17) | 0.98-1.25 | 0.98-1.24 | 0 |
+| 8:adj | 0.98-1.01 | 0.98-1.01 | 0.98-1.02 | 0 |
+| all (one lock) | 0.97-1.08 (0.97-1.02) | 0.98-1.05 (0.96-1.00) | 0.97-1.03 (0.93-0.99) | 0.01 |
+
+¹ Excluding 2a think 0, where local handoff (-K 64) hides the global lock: there every
+variant is 0.95-1.02 of reactive except at 2:ring (g2 1.31-1.81x, the only layout where
+a node contends on several locks and the submutex queues stay short).
+
+- **The design's target case shows up clearly:** a few frequent contenders per lock. When
+  they meet low in the tree (adj), g2 gives 1.6-2.2x reactive and 1.4-1.7x the best
+  baseline (Lamport there, with fairness down to 0.13). When they meet at the top (far), g1
+  alone gives the same gain. With more contenders than slots (4:adj, k2) or 8+
+  contenders per lock, nothing changes (0.97-1.02).
+- **k4 beats k2 even for pairs** (2:adj P1: 1.87-2.24 vs 1.68-1.99); not investigated.
+- **g2's fairness cost is in ring:** 0.62-0.81 (k4 lowest) vs reactive 0.83-0.92; 2:adj
+  0.86-0.96 (one cell 0.66: 32x2 P1 think 0, k4).
+- **One node per lock (1:adj):** the g1 tournament keeps every level and beats Lamport's
+  fast path by 1.2x in Phase 1 and at 2 us think.
+- **Reactive + g1 / g2 = tournament + g1 / g2** (ratio 0.95-1.04 in every layout) except at
+  1:adj (0.80-0.85): reactive stays in Lamport mode without cross-node contention and so
+  misses that 1.2x. Wherever g1/g2 pay, reactive is in tournament mode and gets the gain.
+
+**kvg2** (364 runs; the run of 04:41 plus reactive + g1 / g2): reactive + g1 0.98-1.00 of
+reactive. Reactive + g2 matches top16 + g2 where g2 pays: share2:adj k2 1.06 / 1.05 of
+reactive (16x3 / 32x2; 32x2: 13071 k ops/s, 1.05 of the best baseline, fairness 0.94 vs
+0.81), share4:adj k4 1.03 / 1.05 (1.05 of best at 32x2); elsewhere 0.97-1.01. top16 + g2
+repeats the 04:41 run (share2:adj k2 1.08 / 1.10 of top16). At 16x3 Lamport stays the best
+baseline under sharing (10346 vs reactive+g2_k2 10177, 0.98).
