@@ -1543,3 +1543,47 @@ reactive (16x3 / 32x2; 32x2: 13071 k ops/s, 1.05 of the best baseline, fairness 
 0.81), share4:adj k4 1.03 / 1.05 (1.05 of best at 32x2); elsewhere 0.97-1.01. top16 + g2
 repeats the 04:41 run (share2:adj k2 1.08 / 1.10 of top16). At 16x3 Lamport stays the best
 baseline under sharing (10346 vs reactive+g2_k2 10177, 0.98).
+
+## Robustness of reactive + g1 + g2 (`robust`, `kvrobust`, 2026-12-01 09:10)
+
+`results/cxl_20261201_0910/`: commit bde27c7, cf + clwb, CXL node 2, 2 reps (1 s runs),
+1346 + 414 runs, no errors, KV checks clean. Rep spread median 1.2% / 0.7%; 21 of 673
+microbench cells and 7 of 207 KV cells spread more than 10% (max 60%: reactive 32x2 P1 L=16,
+1667 vs 3094 k/s; the KV ones are mostly the bakery at L=64). Candidate ("react+g2"):
+`-a reactive --react 12:4:64 --retain --hot 4`.
+
+**Microbench, ratio to reactive / to the best other variant** (Lamport, tournament,
+reactive, flat bakery, bakery tree K2, tournament + g2 k4), min / median / max:
+
+| part | /reactive | /best |
+|---|---|---|
+| locks (4x3..32x2, L 1..256, P1 and 2a) | 0.96 / 1.00 / 5.58 | 0.33 / 0.94 / 1.03 |
+| t1 (16x1, 32x1, L 1 and 256) | 0.95 / 0.99 / 1.00 | 0.92 / 0.95 / 0.97 |
+| subsets far2 / near2 / near4 | 0.96-2.47, median 1.15-1.63 | 0.91-1.05, median 0.99-1.00 |
+| subset far4 | 0.97 / 1.01 / 1.48 | 0.94 / 0.98 / 1.01 |
+| subset one | 0.95 / 1.01 / 1.06 | 0.75 / 0.82 / 1.01 |
+
+- **Never meaningfully worse than reactive** (min 0.95), and 1.3-2.5x reactive where a few
+  nodes share a lock (matching tournament + g2 at 0.91-1.05).
+- **Its worst cells are reactive's own:** at 32x2 L=64 reactive and the candidate reach
+  only 0.33-0.48 of the tournament (1.8 / 2.7 vs 5.5 / 5.6 M/s, fairness 0.47-0.55).
+  Reactive stays in Lamport mode: 78% of acquisitions take the fast path, so contention
+  never reaches the switch-up threshold (12 of 16), yet Lamport with 22% slow paths at
+  32 nodes costs 2-3x (0.29-0.35 retries per acquisition). Plain reactive also sticks
+  there at 32x2 L=16 (2a: 694 vs 4113 k/s; P1 bimodal 1667 / 3094); the candidate does
+  not (3876 / 3647). The same at 16x3 L=64 P1: reactive 0.77 of the tournament.
+- **Bakery wins at moderate L** (16-64 locks, up to 16 nodes): the candidate is 0.58-0.87
+  of it there (16x3 P1 L=64: 4.1 vs 7.1 M/s).
+- **One node per lock:** 0.75-0.86 of tournament + g2 (reactive stays in Lamport mode
+  without cross-node contention; g1 keeps every level).
+- **Open loop** (16x3 2a): same as reactive; lock p99 up to 10% higher at L=1 (e.g.
+  500k/s: 73.7 vs 69.6 us), equal at L=256; nothing unserved up to 1.25M (L=1) and 6M
+  (L=256), where the tournament saturates.
+
+**KV store** (16x3 and 32x2, workloads A and B, L=64 and 1024): ratio to reactive 0.98-1.14
+(one cell 0.84: 32x2 B Zipf L=64, spread 18%); to the best other variant median 0.97 (16x3)
+and 0.99 (32x2). Shared partitions (share2:adj): 1.05-1.14x reactive, best of all at 32x2
+L=1024 (1.03x top16 + g2). L=1024: 0.98-1.01 of the best everywhere. L=64: the bakery wins
+by up to 1.6x (uniform and affinity; the candidate 0.58-0.91), but the bakery is 0.32-0.75 of the best at L=1024.
+Open loop (16x3, Zipf, L=1024): same saturation point as reactive and top16 (8M), op
+p99 at 6M 258 vs 197 / 205 us.
