@@ -364,8 +364,8 @@ extern int ncl_react_backoff; /* K; 0 = off */
 /* Latency trigger (suffix "+tA:F", e.g. "12:4:64+t128:75+b16"), a third up trigger: over
  * tumbling windows of A Lamport-mode acquisitions (16..4096), a node sums its Lamport
  * slow time (from the first contention seen, a retry or the slow path, to the return;
- * uncontended acquisitions are not timed) and switches up when the mean per acquisition
- * is >= F% (1..1000) of the lock's tournament acquisition time, an EWMA this node keeps
+ * uncontended acquisitions are not timed) and switches up as soon as the sum reaches
+ * A x F% (F 1..1000) of the lock's tournament acquisition time (a window mean >= F%), an EWMA this node keeps
  * whenever it acquires the lock in tournament mode (falling back to the node's EWMA
  * over all locks; no trigger before any tournament acquisition was timed). Reason
  * (docs/cxl_results.md, 2026-12-01 23:43): at 32x2 L=64 Lamport takes the fast path on

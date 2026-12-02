@@ -222,7 +222,7 @@ ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
 # phases reactup, kvreactup: the bit-count rule alone, with a fixed long dwell, and with
 # the down-switch backoff (+b[K]: double a node's dwell when a Lamport epoch ends in a
 # switch up within K x 64 of its acquisitions), alone and with the rate trigger
-RUP_THR=${RUP_THR:-"12:4:64+b16 12:4:64+t128:50+b16 12:4:64+t128:75+b16 12:4:64+t128:100+b16 12:4:64+t64:75+b16"}
+RUP_THR=${RUP_THR:-"12:4:64+b16 12:4:64+t64:75+b16 12:4:64+t128:75+b16 12:4:64+t128:100+b16 12:4:64+t256:100+b16"}
 ROB_KV_KEYS=${ROB_KV_KEYS:-"-d@uniform -z@0.99 -z@0.99@-F@0.9 -z@0.99@-F@0.9@--share@2:adj"}
 G2GRP_NT=${G2GRP_NT:-"16x3 32x2"}                # phase g2grp
 G2GRP_GROUPS=${G2GRP_GROUPS:-"1:adj 2:adj 2:far 2:ring 4:adj 4:far 8:adj all"} # phase g2grp

@@ -1434,9 +1434,13 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
     if (ncl_react_lat_win && m == 0) {
         b->rx_tsum += st->react_slow_ns - s0;
         st->react_lam_acqs++;
-        if (++b->rx_tn >= ncl_react_lat_win) {
-            uint64_t ref = b->rx_tns ? b->rx_tns : atomic_load_explicit(&rx_node_tns, memory_order_relaxed);
-            lat_up = ref && b->rx_tsum * 100 >= (uint64_t)ncl_react_lat_pct * ref * ncl_react_lat_win;
+        /* Checked at every acquisition, not only at the window's end: the sum only grows
+         * within a window, so this takes the same decisions, earlier. Measured
+         * (2026-12-02 01:28): deciding at the end costs A of this node's acquisitions per
+         * Lamport epoch, ~0.1 s at 32x2 L=64 for A = 128. */
+        uint64_t ref = b->rx_tns ? b->rx_tns : atomic_load_explicit(&rx_node_tns, memory_order_relaxed);
+        lat_up = ref && b->rx_tsum * 100 >= (uint64_t)ncl_react_lat_pct * ref * ncl_react_lat_win;
+        if (++b->rx_tn >= ncl_react_lat_win || lat_up) {
             b->rx_tn = 0;
             b->rx_tsum = 0;
         }

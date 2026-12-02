@@ -1692,3 +1692,38 @@ long dwell (`12:4:256`) and the backoff combined with the rate trigger.
   the two. 32x2 L=64 needs a different up signal: retries and contended acquisitions do
   not measure what Lamport costs at 32 nodes. Comparing measured acquisition latency in
   each mode would.
+
+## Reactive latency trigger (`reactup`, `kvreactup`, 2026-12-02 01:28)
+
+`results/cxl_20261202_0128/`: commit 7257bdf, cf + clwb, CXL node 2, 2 reps (1 s), 560 +
+224 runs, no errors, KV checks clean. `12:4:64+b16` alone and with the latency trigger
+`+tA:F`, which switches up when the mean Lamport slow time per acquisition over a window
+of A is >= F% of the lock's tournament acquisition time. In this version the trigger
+decides only at the end of each window.
+
+| | +b16 | +t128:50 | +t128:75 | +t128:100 | +t64:75 |
+|---|---|---|---|---|---|
+| microbench min / median, cells < 0.9 of 40 | 0.33 / 0.98, 2 | 0.52 / 0.97, 4 | 0.46 / 0.97, 2 | 0.45 / 0.97, 2 | 0.70 / 0.97, 3 |
+| KV min / median, cells < 0.9 of 16 | 0.82 / 0.99, 2 | 0.80 / 0.99, 2 | 0.81 / 0.99, 2 | 0.81 / 0.99, 2 | 0.80 / 0.99, 2 |
+
+(All variants with `+b16`.)
+
+- **The signal separates the cells.** At 32x2 L=64 the measured Lamport slow time is
+  21-43 us per Lamport-mode acquisition against a tournament time of 7.8-8.2 us, 3-5x over
+  every threshold. At 32x2 L=256 it is 1.6-1.7 us. At 8x3 L=64, where Lamport is best, it
+  is 1.5-1.9 us against a tournament time of 4.4 us (35-43%: F = 50 is too close).
+- **It improves 32x2 L=64 only partly:** from 0.48 / 0.33 (2a / P1) to 0.65-0.69 /
+  0.45-0.52 at A = 128 and 0.77 / 0.70 at A = 64. The Lamport share falls from 0.54-0.58
+  to 0.11-0.27.
+- **Why only partly:** the rule decides at the end of a window of A of the node's own
+  acquisitions of the lock. At this cell a node takes a given lock ~1000 times per second
+  on Lamport, so a window lasts ~0.1 s (A = 128). Every down switch costs that again, so
+  the smaller window wins.
+- **No losses elsewhere at F >= 75.** At F = 50, 8x3 L=64 drops to 0.87 in both modes
+  (Lamport share 0.85 -> 0.23-0.31). At F = 75-100 it stays at 0.94. In the KV store
+  the trigger raises 32x2 uniform L=64 from 1.43x to 1.52-1.84x of the best map; every
+  other KV cell is within 0.03.
+- **Next (implemented after this run):** check the threshold at every acquisition instead
+  of at the window's end. The sum only grows within a window, so this takes the same
+  decisions, earlier: at ~100 us per retry, a few retries reach the threshold. Sweep:
+  `+t64:75`, `+t128:75`, `+t128:100`, `+t256:100`, all with `+b16`.
