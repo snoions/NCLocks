@@ -1756,3 +1756,38 @@ crosses the threshold. All variants with `+b16`.
   switch rule so far.
 - **Verdict:** `12:4:64+t128:75+b16` is the best setting (min 0.94 microbench, 0.81 KV,
   no losses against `+b16`). Candidate for the library and sweep default.
+
+## Robustness with the new reactive default (`robust`, `kvrobust`, 2026-12-02 02:46)
+
+`results/cxl_20261202_0246/`: commit a3b06ed, cf + clwb, CXL node 2, 2 reps (1 s), 1346
++ 414 runs, no errors, KV checks clean; rep spread median 1.1% / 2.1% (8 microbench and 9
+KV cells above 10%). Same phases as 09:10, with `REACT_BEST` = `12:4:64+t128:75+b16`
+for both plain reactive and the candidate ("react+g2": reactive + g1 + g2 k4).
+Min / median of react+g2 against the best other variant, this run vs 09:10 (old rule):
+
+| part | /best now | /best 09:10 | /reactive now |
+|---|---|---|---|
+| microbench, all nodes busy | 0.70 / 0.95 | 0.33 / 0.94 | 0.96 / 0.99 |
+| microbench, subsets of nodes | 0.76 / 0.98 | 0.75 / 0.99 | 0.96 / 1.03 (max 2.35) |
+| microbench, 1 thread per node | 0.93 / 0.94 | 0.92 / 0.95 | 0.95 / 0.99 |
+| KV, 16x3 | 0.69 / 0.95 | 0.67 / 0.97 | 0.96 / 1.00 |
+| KV, 32x2 | 0.83 / 0.99 | 0.58 / 0.99 | 0.97 / 1.01 |
+
+- **The switch-rule cells are fixed with g1/g2 on top.** 32x2 L=64 is at 0.97 of the
+  tournament in both modes (09:10: 0.33-0.48). 32x2 L=4-16 is at 0.92-0.95. KV 32x2 has
+  no cell below 0.83 (09:10: 0.58).
+- **g1/g2 keep their gains over reactive:** up to 2.35x where two nodes share a lock
+  (near2 / far2, median 1.33-1.43x), 1.16-1.19x in KV 32x2 share2:adj L=64. Against
+  plain reactive (now also on the new rule) react+g2 is never below 0.96.
+- **Every remaining cell below 0.9 belongs to another lock, not to the switch rule:**
+  - The flat bakery at 16-256 locks with up to 16 nodes: react+g2 at 0.70-0.92 in the
+    microbench (worst: 16x3 L=64, 0.70; 8x3 L=64, 0.75-0.77), KV 16x3 L=64 at 0.69-0.91.
+    At 4x3 and 8x3 the bakery beats Lamport even at L=256 (react+g2 0.86-0.92).
+  - One node per lock ("one"): tournament + g2 at 0.76-0.84, as before; reactive stays on
+    Lamport when nothing contends.
+- **Open loop** is unchanged: react+g2's lock p99 is within ~10% of reactive's at one
+  lock and equal at 256; in the KV store 258 vs 201 us p99 at 6M ops/s (near saturation),
+  equal below.
+- **Verdict:** reactive + g1 + g2 (k4) with `12:4:64+t128:75+b16` stays the default for
+  unknown workloads. Next lever: the bakery's regime (moderate lock counts at <= 16 nodes),
+  e.g. as a third reactive mode.
