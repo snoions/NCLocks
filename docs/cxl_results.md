@@ -1727,3 +1727,32 @@ decides only at the end of each window.
   of at the window's end. The sum only grows within a window, so this takes the same
   decisions, earlier: at ~100 us per retry, a few retries reach the threshold. Sweep:
   `+t64:75`, `+t128:75`, `+t128:100`, `+t256:100`, all with `+b16`.
+
+## Reactive latency trigger, early firing (`reactup`, `kvreactup`, 2026-12-02 02:03)
+
+`results/cxl_20261202_0203/`: commit daca75a, cf + clwb, CXL node 2, 2 reps (1 s), 560 +
+224 runs, no errors, KV checks clean; rep spread median 0.7% / 0.6% (one microbench cell
+above 10%). The latency trigger now switches as soon as the window's running sum
+crosses the threshold. All variants with `+b16`.
+
+| | +b16 | +t64:75 | +t128:75 | +t128:100 | +t256:100 |
+|---|---|---|---|---|---|
+| microbench min / median, cells < 0.9 of 40 | 0.33 / 0.98, 2 | 0.91 / 0.98, 0 | **0.94 / 0.98, 0** | 0.93 / 0.98, 0 | 0.92 / 0.97, 0 |
+| 32x2 L=64, 2a / P1 | 0.47 / 0.33 | 0.97 / 0.98 | 0.97 / 0.97 | 0.96 / 0.93 | 0.95 / 0.92 |
+| KV min / median, cells < 0.9 of 16 | 0.80 / 0.99, 2 | 0.80 / 1.00, 2 | 0.81 / 0.99, 2 | 0.79 / 0.99, 2 | 0.81 / 0.99, 2 |
+
+- **32x2 L=64 is fixed.** It reaches 0.92-0.98 of the tournament in both modes, up from
+  0.47 / 0.33. The Lamport share falls from 0.58 to 0.01-0.04, mode switches from 275 to
+  94-153 per run, and fairness rises from 0.51 to 0.93-0.96. Early firing alone made the
+  difference: the end-of-window version (01:28) reached 0.45-0.77.
+- **No variant has a cell below 0.9 of the best reference** in the microbench. No earlier
+  rule managed that.
+- **Lamport cells hold at A >= 128.** 32x2 L=256 is at 0.98-1.04 (Lamport share 0.90).
+  8x3 L=64 is at 0.94-0.95. With A = 64, 8x3 L=64 drops to 0.91-0.92 and 32x2 2a L=256
+  switches 118 times per run instead of 10-20: a short window is noisier.
+- **KV:** 32x2 uniform L=64 rises to 1.99-2.01x of the best map (`+b16` alone: 1.35x),
+  with fairness 0.93 (from 0.70). Every other cell is within 0.03 of `+b16`. The two
+  cells below 0.9 are the known share2:adj L=64 cells (0.79-0.83), unchanged by every
+  switch rule so far.
+- **Verdict:** `12:4:64+t128:75+b16` is the best setting (min 0.94 microbench, 0.81 KV,
+  no losses against `+b16`). Candidate for the library and sweep default.

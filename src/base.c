@@ -1209,15 +1209,16 @@ static uint64_t tournament_lock_mode(struct ncl_base *b, int i, struct ncl_base_
     return mode;
 }
 
-unsigned ncl_react_up = 8, ncl_react_down = 4, ncl_react_dwell = 64;
+/* Default 12:4:64+t128:75+b16 (docs/cxl_results.md, 2026-12-02 02:03). */
+unsigned ncl_react_up = 12, ncl_react_down = 4, ncl_react_dwell = 64;
 int ncl_react_layout = 1; /* [x][y][mode]: measured faster (docs/cxl_results.md) */
 int ncl_react_off = 0;
 int ncl_react_cost = 0;
 unsigned ncl_react_rate_win = 0, ncl_react_rate_milli = 0;
 int ncl_react_rate_scale = 0;
 
-int ncl_react_backoff = 0;
-unsigned ncl_react_lat_win = 0, ncl_react_lat_pct = 0;
+int ncl_react_backoff = 16;
+unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
 /* Latency trigger: this node's tournament acquisition time over all locks (EWMA, ns),
  * the reference for locks that have not been in tournament mode yet. */
 static _Atomic uint64_t rx_node_tns;

@@ -148,7 +148,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   pattern (uc/cf load, store, Dekker step, same-line load, full-line writeback, 8- vs
   64-byte movnti), to locate the uc ceiling on CXL; `docs/backends.md`, sweep phase `conc`.
 - `-a reactive` (design §4f): per-lock switch between Lamport and the tournament on the
-  rate of cross-node contention (`--react U:D[:W]`, default 8:4:64: up when >= U of the node's
+  rate of cross-node contention (`--react U:D[:W]`: up when >= U of the node's
   last 16 global acquisitions met another node, down when <= D of the last 64, after >= W
   acquisitions in tournament mode; `--react cU:D[:W]`: the up rule weighs each Lamport
   acquisition by its retries + slow path, capped at 15, and switches when their sum over the last 16
@@ -163,7 +163,9 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   trigger, up when the mean Lamport slow time (first retry or slow path to success, timed
   only when contended) over A acquisitions is >= F% of the lock's tournament acquisition
   time (EWMA kept in tournament mode; CSV columns `react_lam_slow_ns`, `react_tour_ns`);
-  sweep phases `reactup`, `kvreactup`; default still 8:4:64 in the library, 12:4:64 in sweeps). Lamport's `y`
+  sweep phases `reactup`, `kvreactup`; default `12:4:64+t128:75+b16` in the library and in
+  sweeps (`REACT_BEST`): measured 2026-12-02, no microbench cell below 0.94 of the better of
+  Lamport and the tournament). Lamport's `y`
   holds INVALID while the tournament is active, so a Lamport fast-path acquisition needs no
   `mode` read; a slow-path success re-reads `mode`, and a tournament acquisition reads it
   in the root's entry check, ordered after the root's flag and turn (`ncl_fence_ll`;

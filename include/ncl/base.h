@@ -328,7 +328,9 @@ int ncl_alg_parse(const char *s, ncl_alg_t *out);
  * this node's global acquisitions of the lock: to the tournament when at least
  * ncl_react_up of the last 16 met another node (<= 16); back to Lamport when
  * at most ncl_react_down of the last 64 did (<= 64), after at least
- * ncl_react_dwell acquisitions in tournament mode (>= 64). Default 8:4:64.
+ * ncl_react_dwell acquisitions in tournament mode (>= 64). Default 12:4:64+t128:75+b16
+ * (with the latency trigger and backoff below); a --react string sets every part,
+ * so "12:4:64" alone turns both off.
  * ncl_react_cost (prefix "c", e.g. "c4:4:64"): the up rule weighs each Lamport-mode
  * acquisition by its contention events instead (retries after seeing y taken, plus
  * the slow path; each capped at 15) and switches when their sum over the last 16 is

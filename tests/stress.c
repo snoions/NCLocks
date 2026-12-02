@@ -272,7 +272,7 @@ static void usage(const char *argv0)
             "                on emu split with full-line writeback; see design.md §5)\n"
             "  --react U:D[:W] -a reactive: to the tournament when >= U of the last 16 global\n"
             "                acquisitions met another node, back when <= D of the last 64, after >= W\n"
-            "                acquisitions on the tournament (8:4:64)\n"
+            "                acquisitions on the tournament (default 12:4:64+t128:75+b16)\n"
             "                cU:D[:W]: weigh each Lamport acquisition by its retries + slow path\n"
             "                (<= 15 each); up when their sum over the last 16 >= U\n"
             "                +rA:T[n] (suffix): also up when, over A Lamport acquisitions, retries\n"

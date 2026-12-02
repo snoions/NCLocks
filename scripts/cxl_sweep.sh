@@ -168,7 +168,7 @@
 #      CONC_T ("1 2 4 8 16 24 32 48 60"), CONC_SECS (1), MEMCONC (build/ncl_memconc),
 #      RATES1 / RATES256 (open2b offered loads at L=1 / L=256), OPEN2B_N (16),
 #      BAKERY_NT ("4x3 8x3 16x2 16x3 32x2"), BAKERY_T1_NT ("16x1 32x1"),
-#      BAKERY_POLL_NT ("16x3 32x2"), REACT_BEST ("12:4:64"), BKTREE_K ("0 2 4 8"),
+#      BAKERY_POLL_NT ("16x3 32x2"), REACT_BEST ("12:4:64+t128:75+b16"), BKTREE_K ("0 2 4 8"),
 #      BKWAIT_K ("0 2 4"), G1_NT ("16x1 16x3 32x2"), G1_THINK ("0 2000 10000"),
 #      G1_VARIANTS ("retain retain_always")
 set -uo pipefail
@@ -204,7 +204,7 @@ OPEN_T=${OPEN_T:-3}       # phase open: threads per node
 BAKERY_NT=${BAKERY_NT:-"4x3 8x3 16x2 16x3 32x2"} # phase bakery, part nt
 BAKERY_T1_NT=${BAKERY_T1_NT:-"16x1 32x1"}       # phase bakery, part t1
 BAKERY_POLL_NT=${BAKERY_POLL_NT:-"16x3 32x2"}   # phase bakery, parts poll_pred / poll_all
-REACT_BEST=${REACT_BEST:-12:4:64}                # reactive threshold in bakery / kvbakery
+REACT_BEST=${REACT_BEST:-12:4:64+t128:75+b16}                # reactive threshold in bakery / kvbakery
 BKTREE_K=${BKTREE_K:-"0 2 4 8"}                  # phases bktree / kvbktree: bakery arities (0 = flat)
 BKWAIT_K=${BKWAIT_K:-"0 2 4"}                     # phases bkwait / kvbkwait
 G1_NT=${G1_NT:-"16x1 16x3 32x2"}                 # phase g1bound
