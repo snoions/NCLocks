@@ -1791,3 +1791,74 @@ Min / median of react+g2 against the best other variant, this run vs 09:10 (old 
 - **Verdict:** reactive + g1 + g2 (k4) with `12:4:64+t128:75+b16` stays the default for
   unknown workloads. Next lever: the bakery's regime (moderate lock counts at <= 16 nodes),
   e.g. as a third reactive mode.
+
+## Flat bakery vs bakery trees for multi-host targets (`bkhost`, 2026-12-02 22:25)
+
+`results/cxl_20261202_2225/`: cf + clwb, CXL node 2, 2a (`-K 64`), 2 reps, 504 runs, no
+errors; rep spread median 0.1% (max 6%). The CSV records no commit; the sweep phase is
+9c9e373, and `ncl_fence_acq` (uncommitted at the time) is presumably not in it. Two
+questions from the multi-host discussion: is the flat bakery's latency flat in N when the
+device's read bandwidth is not the limit, and how do flat and tree compare on a slower
+fabric (injected latency `-L`, charged once per access or batch)?
+
+**Open loop, Poisson, lock p50 / p99 us (median), nothing unserved:**
+
+| N x T, L | rate | flat | K4 | K8 | tournament | Lamport | reactive |
+|---|---|---|---|---|---|---|---|
+| 16x3, 64 | 0.5M | **2.43** / **6.1** | 4.35 / 9.7 | 4.22 / 9.7 | 5.76 / 13.6 | 2.56 / 8.2 | 2.56 / 8.7 |
+| 16x3, 64 | 3M | **2.62** / **12.8** | 4.74 / 23.0 | 4.74 / 23.6 | 7.94 / 37.9 | 2.75 / 28.7 | 2.94 / 34.8 |
+| 16x3, 256 | 3M | 2.62 / **10.0** | 4.61 / 19.5 | 4.61 / 20.5 | 6.66 / 34.8 | 2.62 / 12.0 | **2.56** / 12.8 |
+| 32x2, 64 | 0.5M | 3.46 / **7.6** | 6.14 / 13.3 | 4.35 / 9.7 | 6.91 / 15.9 | **2.56** / 8.7 | 2.56 / 9.0 |
+| 32x2, 64 | 3M | 4.10 / **18.4** | 7.17 / 33.8 | 4.74 / 20.0 | 8.70 / 42.0 | **2.69** / 31.7 | 2.82 / 38.9 |
+| 32x2, 256 | 0.5M | 3.33 / 7.2 | 5.89 / 13.3 | 4.35 / 9.2 | 6.91 / 15.4 | **2.43** / **5.9** | 2.43 / 5.9 |
+| 32x2, 256 | 3M | 3.84 / 13.3 | 6.66 / 27.6 | 4.61 / 16.4 | 7.68 / 36.9 | **2.62** / **11.3** | 2.69 / 11.8 |
+
+- **16 nodes: as predicted.** The flat bakery's p50 is 2.4-2.6 us at every rate, at or
+  below Lamport's, with the lowest p99 of all (half of Lamport's at L=64, 3M).
+- **32 nodes: not flat in N.** Its p50 is 3.3-3.5 us already at 0.5M/s, i.e. ~31M line
+  reads/s, far below the device's ceiling, so the extra ~1 us is not device bandwidth.
+  Likely cause (hypothesis, not measured): one core's outstanding misses. A batch of 31
+  lines exceeds the ~16 line-fill buffers of a core, so each of the two batches takes
+  about two round trips instead of one. Width is cheap up to ~16 lines per batch per core,
+  not without limit.
+- Still, at 32x2 below the cap the flat bakery has a lower p50 than K8 (3.5 vs 4.35 us)
+  and the lowest p99 at L=64. Lamport has the lowest p50 at 32 nodes and the lowest p99 at
+  L=256. Each tree level adds ~1.9 us, as before (K4 at 32 nodes: 3 levels, 5.9-7.2 us).
+
+**Closed loop, injected latency, k acq/s (median); flat / tournament, flat / Lamport:**
+
+| N x T, L | -L | flat | K2 | K4 | tournament | Lamport | flat/tour | flat/Lamport |
+|---|---|---|---|---|---|---|---|---|
+| 4x3, 16 | 0 | **2678** | 1996 | | 2473 | 1900 | 1.08 | 1.41 |
+| 4x3, 16 | 1000 | **1033** | 698 | | 878 | 719 | 1.18 | 1.44 |
+| 4x3, 256 | 0 | **3409** | 2174 | | 2682 | 2950 | 1.27 | 1.16 |
+| 4x3, 256 | 1000 | **1185** | 738 | | 917 | 986 | 1.29 | 1.20 |
+| 4x8, 16 | 0 | 5318 | 4607 | | **5607** | 3138 | 0.95 | 1.69 |
+| 4x8, 16 | 1000 | **2386** | 1797 | | 2268 | 1337 | 1.05 | 1.78 |
+| 4x8, 256 | 0 | **8087** | 5432 | | 6682 | 7155 | 1.21 | 1.13 |
+| 4x8, 256 | 1000 | **3069** | 1939 | | 2411 | 2522 | 1.27 | 1.22 |
+| 16x3, 16 | 0 | **4145** | 3263 | 4103 | 4137 | 1507 | 1.00 | 2.75 |
+| 16x3, 16 | 1000 | **2035** | 1266 | 1838 | 1648 | 899 | 1.23 | 2.26 |
+| 16x3, 256 | 0 | 7854 | 4412 | 7171 | 5644 | **9404** | 1.39 | 0.84 |
+| 16x3, 256 | 1000 | **4116** | 1613 | 2798 | 2107 | 3512 | 1.95 | 1.17 |
+
+- **At one lock (L=1) everything but Lamport ties** (cohort passing hides the handoff:
+  flat 0.96-0.99 of the tournament, Lamport 0.64-0.92 of flat), at every latency.
+- **With 4 nodes (C5022-sized) the flat bakery is the best lock at 16 and 256 locks** at
+  every latency: 1.08-1.29x the tournament (4x8 L=16: 0.95-1.05), 1.13-1.78x Lamport,
+  1.15-1.61x the K2 tree. Fairness 0.94-1.00.
+- **Latency widens its lead, as predicted** (fewer serialized rounds): 16x3 L=256 goes
+  from 0.84x Lamport at 0 ns to 1.17x at 1000 ns, and from 1.39x to 1.95x the tournament;
+  over the best tree from 1.10x to 1.47x. The trees lose most (K2 at 16x3 L=256: -63%
+  from 0 to 1000 ns, flat -48%, Lamport -63%).
+- The model's limit: `-L` is a spin before each access by the issuing thread, so it slows
+  that thread but not the visibility of its writes to others; contended handoffs are
+  modelled only roughly.
+
+**Summary.** For multi-host systems of a few hosts (the C5022: up to 4), the flat bakery
+is the lock to use at moderate and many locks, and its advantage grows with fabric
+latency; the trees are never better there. At one lock it ties the tournament. At 32
+nodes, read width costs latency even below the device's bandwidth ceiling (~1 us at
+31-line batches, likely the core's outstanding-miss limit), so Lamport keeps the lowest
+p50 there and K8 the best closed-loop throughput (bktree, 2026-11-23). This supports the
+bakery as a third reactive mode (or the default) at <= 16 nodes.
