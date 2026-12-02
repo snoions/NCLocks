@@ -80,6 +80,14 @@
 #              and 2a), t1 (BAKERY_T1_NT, Phase 1, L=1). CSV column bakery_wait.
 #   kvbkwait   KV store at KV_NT, 2a, L=1024: bakery strict vs classic at each BKWAIT_K;
 #              uniform, Zipf 0.99, Zipf 0.99 + affinity 0.9
+#   bkhost     flat bakery vs bakery trees for multi-host targets (2a, -K 64), with the
+#              tournament and Lamport (and reactive in part open) as references. Part open
+#              (BKH_OPEN_NT x BKH_OPEN_LOCKS, Poisson at BKH_RATES, below the flat bakery's
+#              read-bandwidth cap): does its lock latency stay flat in N when the device is
+#              not saturated? Trees at BKH_OPEN_K. Part lat (closed loop, BKH_LAT_NT x
+#              BKH_LAT_LOCKS): injected device latency -L at each BKH_LAT ns (charged once
+#              per access or batch) for slower fabrics (switch hop); trees at BKH_LAT_K.
+#              Arities >= N are skipped. CSV columns bakery_arity, dev_lat_ns.
 #   g1bound    go/no-go for prefix retention (design §4g g1): only a subset of the N nodes
 #              acquires (ncl_bench --active), tournament with Lamport and reactive
 #              (REACT_BEST) as references, Phase 1 and 2a, L=1, think time G1_THINK ns, at
@@ -169,7 +177,10 @@
 #      RATES1 / RATES256 (open2b offered loads at L=1 / L=256), OPEN2B_N (16),
 #      BAKERY_NT ("4x3 8x3 16x2 16x3 32x2"), BAKERY_T1_NT ("16x1 32x1"),
 #      BAKERY_POLL_NT ("16x3 32x2"), REACT_BEST ("12:4:64+t128:75+b16"), BKTREE_K ("0 2 4 8"),
-#      BKWAIT_K ("0 2 4"), G1_NT ("16x1 16x3 32x2"), G1_THINK ("0 2000 10000"),
+#      BKWAIT_K ("0 2 4"), BKH_OPEN_NT ("16x3 32x2"), BKH_OPEN_LOCKS ("64 256"),
+#      BKH_RATES ("500k 1000k 2000k 3000k"), BKH_OPEN_K ("0 4 8"), BKH_LAT_NT ("4x3 4x8 16x3"),
+#      BKH_LAT_LOCKS ("1 16 256"), BKH_LAT ("0 250 500 1000"), BKH_LAT_K ("0 2 4"),
+#      G1_NT ("16x1 16x3 32x2"), G1_THINK ("0 2000 10000"),
 #      G1_VARIANTS ("retain retain_always")
 set -uo pipefail
 
@@ -207,6 +218,14 @@ BAKERY_POLL_NT=${BAKERY_POLL_NT:-"16x3 32x2"}   # phase bakery, parts poll_pred 
 REACT_BEST=${REACT_BEST:-12:4:64+t128:75+b16}                # reactive threshold in bakery / kvbakery
 BKTREE_K=${BKTREE_K:-"0 2 4 8"}                  # phases bktree / kvbktree: bakery arities (0 = flat)
 BKWAIT_K=${BKWAIT_K:-"0 2 4"}                     # phases bkwait / kvbkwait
+BKH_OPEN_NT=${BKH_OPEN_NT:-"16x3 32x2"}           # phase bkhost, part open
+BKH_OPEN_LOCKS=${BKH_OPEN_LOCKS:-"64 256"}
+BKH_RATES=${BKH_RATES:-"500k 1000k 2000k 3000k"}  # 32x2 flat: 3M/s x 62 lines = 186M line reads/s
+BKH_OPEN_K=${BKH_OPEN_K:-"0 4 8"}
+BKH_LAT_NT=${BKH_LAT_NT:-"4x3 4x8 16x3"}           # phase bkhost, part lat (4 nodes: C5022-sized)
+BKH_LAT_LOCKS=${BKH_LAT_LOCKS:-"1 16 256"}
+BKH_LAT=${BKH_LAT:-"0 250 500 1000"}               # injected ns per device access
+BKH_LAT_K=${BKH_LAT_K:-"0 2 4"}
 G1_NT=${G1_NT:-"16x1 16x3 32x2"}                 # phase g1bound
 G1_THINK=${G1_THINK:-"0 2000 10000"}             # phases g1bound, g1: closed-loop think time, ns
 G2_NT=${G2_NT:-"16x1 16x3 32x2"}                 # phases g2bound, g2bypass
@@ -832,6 +851,29 @@ bkwait() {
   done; done
 }
 
+# Multi-host bakery questions (docs/cxl_results.md, "k-ary bakery tree"): the flat
+# bakery's losses at 16-32 nodes were the device's read-bandwidth ceiling. Part open
+# checks its latency below that ceiling; part lat how flat vs tree moves with latency.
+bkhost() {
+  local csv=$OUT/bkhost.csv; header "$csv"
+  local v l r lat BKTREE_K
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    BKTREE_K=$BKH_OPEN_K
+    for nt in $BKH_OPEN_NT; do nt_split "$nt"; bktree_variants "$N"
+      BKV+=("-a reactive --react $REACT_BEST")
+      for l in $BKH_OPEN_LOCKS; do for r in $BKH_RATES; do for v in "${BKV[@]}"; do
+        run "$csv" "$rep" "$c:open" $v -M local -K 64 -n "$N" -t "$T" -l "$l" -r "$r" -A poisson ${CFG[$c]} "${COMMON[@]}"
+      done; done; done
+    done
+    BKTREE_K=$BKH_LAT_K
+    for nt in $BKH_LAT_NT; do nt_split "$nt"; bktree_variants "$N"
+      for lat in $BKH_LAT; do for l in $BKH_LAT_LOCKS; do for v in "${BKV[@]}"; do
+        run "$csv" "$rep" "$c:lat" $v -M local -K 64 -L "$lat" -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
+      done; done; done
+    done
+  done; done
+}
+
 kvbkwait() {
   [ -x "$KV" ] || die "$KV not built"
   local csv=$OUT/kvbkwait.csv
@@ -1198,6 +1240,7 @@ for ph in $PHASES; do
     kvbktree) kvbktree ;;
     bkwait) bkwait ;;
     kvbkwait) kvbkwait ;;
+    bkhost) bkhost ;;
     g1bound) g1bound ;;
     g2bound) g2bound ;;
     g2bypass) g2bypass ;;

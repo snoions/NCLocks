@@ -69,7 +69,8 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   its ticket only (`strict` = the spec's first pseudocode; `--debug-bakery 8` with classic
   must FAIL).
   CSV columns `bakery_arity`, `bakery_wait`; sweep phases `bakery`, `kvbakery`, `bktree`,
-  `kvbktree`, `bkwait`, `kvbkwait`. Not model-checked.
+  `kvbktree`, `bkwait`, `kvbkwait`, `bkhost` (multi-host questions: open loop below the
+  device's read-bandwidth cap at 16-32 nodes; flat vs tree under injected latency `-L`). Not model-checked.
   Biased tournaments g7, g8 are not implemented.
 - `-a tournament --retain --hot K` (design §4g g2, not model-checked): hot-slot subtree H
   (K slots) under a new root R, with g1 in the cold tree C. Cold nodes climb R only while

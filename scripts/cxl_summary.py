@@ -3,7 +3,7 @@
 
 Usage: scripts/cxl_summary.py results/cxl_<date>/ [phase ...]
 Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso kvg2
-kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup (default: those whose CSV exists).
+kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost (default: those whose CSV exists).
 Closed loop: throughput in k acq/s (median over reps), node fairness (min/max
 completions, median) and the rep spread (max-min)/min in %. Open loop: achieved
 rate, unserved fraction and sojourn p50/p99 in us.
@@ -589,6 +589,45 @@ def robust(d):
     return "\n\n".join(out)
 
 
+def bkhost(d):
+    """Phase bkhost: flat bakery vs trees. Part open: lock p50 / p99 (us), unserved
+    fraction and achieved rate by offered rate. Part lat: closed-loop k acq/s by injected
+    latency, and flat / best tree."""
+    d = d.copy()
+    d["part"] = d.config.str.split(":").str[-1]
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["variant"] = d.alg.replace({"tournament": "tour", "reactive": "react"})
+    b = d.alg == "bakery"
+    d.loc[b, "variant"] = d[b].bakery_arity.astype(int).map(lambda k: "flat" if k == 0 else "K%d" % k)
+    order = ["flat", "K2", "K4", "K8", "tour", "lamport", "react"]
+    cols = lambda t: t[[c for c in order if c in t.columns]]
+    out = []
+    o = d[d.part == "open"]
+    if len(o):
+        k = ["NT", "locks", "target_rps"]
+        for col, name, sc, nd in (("lock_p50", "lock p50 us", 1e3, 2), ("lock_p99", "lock p99 us", 1e3, 1),
+                                  ("unserved_frac", "unserved fraction", 1, 3),
+                                  ("achieved_rps", "achieved k/s", 1e3, 0)):
+            t = o.pivot_table(index=k, columns="variant", values=col, aggfunc="median") / sc
+            out.append("open loop (2a): " + name + " (median)\n" + cols(t).round(nd).to_string())
+    c = d[d.part == "lat"]
+    if len(c):
+        k = ["NT", "locks", "dev_lat_ns"]
+        t = cols(c.pivot_table(index=k, columns="variant", values="achieved_rps", aggfunc="median"))
+        out.append("closed loop (2a) by injected latency: k acq/s (median)\n" + (t / 1e3).round(0).to_string())
+        trees = [x for x in t.columns if x.startswith("K")]
+        r = pd.DataFrame(index=t.index)
+        if trees:
+            r["flat/besttree"] = t["flat"] / t[trees].max(axis=1)
+        for ref in ("tour", "lamport"):
+            if ref in t.columns:
+                r["flat/" + ref] = t["flat"] / t[ref]
+        out.append("ratios\n" + r.round(2).to_string())
+        f = cols(c.pivot_table(index=k, columns="variant", values="node_min_max_ratio", aggfunc="median"))
+        out.append("node fairness (min/max, median)\n" + f.round(2).to_string())
+    return "\n\n".join(out)
+
+
 def kvrobust(d):
     """Phase kvrobust: the candidate default (reactive + g1 + g2) in the KV store vs the
     Lamport map, the 16-hottest map (plain and on g1+g2), reactive and the bakery."""
@@ -754,7 +793,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     phases = sys.argv[2:] or ["p1", "abl", "2a", "2b", "own", "ho", "locks", "base", "open", "dram",
-                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup"]
+                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost"]
     for ph in phases:
         f = os.path.join(root, ph + ".csv")
         if not os.path.exists(f):
@@ -789,6 +828,8 @@ def main():
             print(robust(d))
         elif ph == "kvrobust":
             print(kvrobust(d))
+        elif ph == "bkhost":
+            print(bkhost(d))
         elif ph == "kviso":
             print(kviso(d))
         elif ph == "kvbase":
