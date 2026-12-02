@@ -550,7 +550,7 @@ uint64_t ncl_srv_acquire(struct ncl_thread *t, int lock)
     uint64_t w;
     while (((w = ncl_uc_load(gs)) & R_MATCH_MASK) != want) /* stale replies never match */
         ncl_spin_wait(&spins); /* the server (or, chain mode, the holder) must run to grant */
-    ncl_fence();
+    ncl_fence_acq(); /* grant observed (a load) before the critical section */
     return w;
 }
 

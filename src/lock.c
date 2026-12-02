@@ -1115,8 +1115,9 @@ static void acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, i
         /* Local handoff: the previous local holder passed us the submutex
          * with the node still owning the global lock. Data is coherent
          * within the node, so no invalidate (PRECISE: except ranges this
-         * run has not fetched yet). */
-        ncl_fence();
+         * run has not fetched yet). The submutex handoff is an acquire on
+         * coherent memory, and the releaser fenced before it. */
+        ncl_fence_acq();
         L->st.acquires++;
         NCL_STAT(L->st.path[NCL_PATH_LOCAL_HANDOFF]++);
         ncl_data_acquired(&L->dc, 0, r, n);

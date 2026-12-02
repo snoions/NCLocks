@@ -256,7 +256,12 @@ them silently reintroduces the bugs the design exists to avoid:
   redundant, for portability and model checking. Exception (user-approved
   2026-11-19): x86's load-load ordering may be relied on, through `ncl_fence_ll()`
   (`include/ncl/mem.h`), which is only a compiler barrier on x86 and an acquire fence
-  elsewhere; always write it where the order matters.
+  elsewhere; always write it where the order matters. Likewise (user-approved 2026-12-02: a fence not
+  needed on x86 is added only conditionally) `ncl_fence_acq()`: earlier loads before later
+  loads and stores, a compiler barrier on x86 (TSO) and an acquire fence elsewhere. Use it
+  only where every shared access since the last full fence was a load: the end of a lock
+  acquisition (decided by a load), a scan before a store. Store -> load order and pending
+  writebacks (release, Dekker) keep `ncl_fence()`.
 - **Cached multi-writer variables each get their own cache line** (a writeback
   writes the whole line and can clobber a neighbor). Applies to read-mostly metadata
   like the lock-to-home map.

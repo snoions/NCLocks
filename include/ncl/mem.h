@@ -229,6 +229,26 @@ static inline void ncl_fence_ll(void)
 #endif
 }
 
+/* Acquire fence: earlier loads are ordered before later loads AND stores.
+ * x86: a compiler barrier, since TSO never reorders a load with later loads or
+ * stores, for WB and UC alike (SDM 8.2.2). Elsewhere: a real acquire fence.
+ * Use it ONLY where every shared-memory access since the last full fence was a
+ * load (store -> load order and pending writebacks still need ncl_fence), e.g.
+ * at the end of a lock acquisition, whose last step is the load that decided
+ * it. Later reads of another node's writes stay correct on non-coherent memory
+ * because each brings its own full fence (cached metadata: ncl_uc_load and the
+ * batched reads invalidate + mfence first; data: ncl_data_invalidate fences
+ * before and after). User-approved 2026-12-02 ("if a fence is not needed on
+ * x86, only add it conditionally"). */
+static inline void ncl_fence_acq(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    atomic_signal_fence(memory_order_seq_cst);
+#else
+    atomic_thread_fence(memory_order_acquire);
+#endif
+}
+
 /* ---- hot metadata (uncached) ------------------------------------------- */
 
 #if defined(__x86_64__)

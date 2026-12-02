@@ -344,7 +344,7 @@ start:
             return -1;
         }
     }
-    ncl_fence(); /* lock acquired before critical-section accesses */
+    ncl_fence_acq(); /* lock acquired (by a load) before critical-section accesses */
     lat_done(ts, st);
     return slow ? NCL_PATH_LAMPORT_SLOW : NCL_PATH_LAMPORT_FAST;
 }
@@ -409,7 +409,7 @@ static void tournament_lock(struct ncl_base *b, int i, struct ncl_base_stats *st
         if (peterson_lock(T_FLAG(b, k, s), T_FLAG(b, k, 1 - s), T_TURN(b, k), (uint64_t)s) && st)
             st->contended++;
     }
-    ncl_fence();
+    ncl_fence_acq(); /* the last level's entry check (loads) decided */
 }
 
 /* Release root to leaf: releasing a lower level first would let a sibling
@@ -627,7 +627,7 @@ static uint64_t tournament_lock_retain(struct ncl_base *b, int i, struct ncl_bas
         ncl_lat_spin_cycles(ncl_debug_retain_delay); /* widen read-kept -> climb */
     if (!j) {
         mode = climb(b, i, 1, depth, st);
-        ncl_fence();
+        ncl_fence_acq(); /* acquired by the last level's entry check (loads) */
         return mode;
     }
     NCL_STAT(st->ret_hits++);
@@ -672,7 +672,7 @@ static uint64_t tournament_lock_retain(struct ncl_base *b, int i, struct ncl_bas
             ncl_fence();
             set_kept(b, 0);
             mode = climb(b, i, w, depth, st);
-            ncl_fence();
+            ncl_fence_acq(); /* acquired by the last level's entry check (loads) */
             return mode;
         }
         ok = !(v[0] && v[1] == side);
@@ -693,7 +693,7 @@ static uint64_t tournament_lock_retain(struct ncl_base *b, int i, struct ncl_bas
         mode = level_wait(b, i, l, depth, waited, st);
     if (l < depth)
         mode = climb(b, i, l + 1, depth, st);
-    ncl_fence();
+    ncl_fence_acq(); /* acquired by an entry check (loads) */
     return mode;
 }
 
@@ -812,7 +812,7 @@ void ncl_splitter_open_unless_others(struct ncl_base *b, int i, struct ncl_base_
         NCL_STAT(st->split_fast_keep_closed++);
         return; /* leave CLOSED: someone is on the slow path */
     }
-    ncl_fence(); /* scan before the store (load->store order, explicit) */
+    ncl_fence_acq(); /* scan before the store (load->store order) */
     ncl_uc_store(SP_DOOR(b), DOOR_OPEN);
 }
 
@@ -863,7 +863,7 @@ void ncl_splitter_reset_if_quiet(struct ncl_base *b, int skip, struct ncl_base_s
     }
     if (NCL_UNLIKELY(ncl_debug_reset_delay))
         ncl_lat_spin_cycles(ncl_debug_reset_delay);
-    ncl_fence();
+    ncl_fence_acq(); /* scan before the store (load->store order) */
     ncl_uc_store(SP_DOOR(b), DOOR_OPEN);
     NCL_STAT(st->split_resets++);
 }
@@ -881,7 +881,7 @@ int ncl_top_may_enter(struct ncl_base *b, int side)
 void ncl_top_lock(struct ncl_base *b, int side)
 {
     peterson_lock(TOP_FLAG(b, side), TOP_FLAG(b, 1 - side), TOP_TURN(b), (uint64_t)side);
-    ncl_fence();
+    ncl_fence_acq(); /* acquired by the entry check (loads) */
 }
 
 void ncl_top_unlock(struct ncl_base *b, int side) { ncl_uc_store(TOP_FLAG(b, side), 0); }
@@ -1203,7 +1203,7 @@ static uint64_t tournament_lock_mode(struct ncl_base *b, int i, struct ncl_base_
         if (waited)
             st->contended++;
     }
-    ncl_fence(); /* lock acquired before critical-section accesses */
+    ncl_fence_acq(); /* lock acquired (by a load) before critical-section accesses */
     if (!got) /* one participant: no levels */
         mode = ncl_uc_load(b->mode);
     return mode;
@@ -1705,7 +1705,7 @@ static int bakery_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         ncl_line_t *slots = bak_node(b, l, e, &w, &seat);
         waited |= bak_node_lock(slots, w, seat, st);
     }
-    ncl_fence(); /* lock acquired before critical-section accesses */
+    ncl_fence_acq(); /* lock acquired (by a load) before critical-section accesses */
     return waited ? NCL_PATH_BAKERY_WAIT : NCL_PATH_BAKERY_FAST;
 }
 
@@ -1990,7 +1990,7 @@ static void tournament_lock_hot(struct ncl_base *b, int i, struct ncl_base_stats
         int cold_at_r;
         b->hot_rwaited = r_lock(b, R_HOT, &cold_at_r, st);
         b->hot_rcold |= cold_at_r; /* a cold node waiting at R also counts */
-        ncl_fence();
+        ncl_fence_acq(); /* R acquired by its entry check (loads) */
         b->hot_path = NCL_HOT_PATH_HOT;
         NCL_STAT(st->hot_acqs++);
         return;
@@ -2003,7 +2003,7 @@ static void tournament_lock_hot(struct ncl_base *b, int i, struct ncl_base_stats
     b->hot_mode_seen = mode != 0;
     if (mode) {
         b->hot_rwaited = r_lock(b, R_COLD, &b->hot_at_r, st);
-        ncl_fence();
+        ncl_fence_acq(); /* R acquired by its entry check (loads) */
         b->hot_path = NCL_HOT_PATH_COLD_R;
         NCL_STAT(st->hot_r_acqs++);
     } else {
