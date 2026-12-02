@@ -434,6 +434,40 @@ set_tests_properties(bench_rejects_react_cost_zero bench_rejects_react_cost_over
   bench_rejects_react_rate_window bench_rejects_react_rate_flag bench_rejects_react_backoff_k
   bench_rejects_react_lat_window bench_rejects_react_lat_pct
   PROPERTIES WILL_FAIL TRUE)
+# Bakery as a third mode (+k): maximal switching across all three modes (--debug-react 8
+# alternates between the two other modes), the default policy, and 0:64 (Lamport ->
+# bakery -> tournament -> bakery ... on every acquisition) with a gap before the mode
+# read, in every mode, on emu (uniform and split) and cached-flush; with g1 and g2 too.
+# Unsafe: no bakery-mode check (128, deadlocks: two holders each wait in the other's
+# switch) and reading mode before the slots (256, with --mode-delay) must FAIL.
+foreach(be emu cached-flush)
+  foreach(m phase1 local handoff)
+    add_test(NAME stress_reactive_bak_${be}_${m}_toggle
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 12:4:64+k --debug-react 8 --timeout 90)
+    add_test(NAME stress_reactive_bak_${be}_${m}_def
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 12:4:64+t128:75+b16+k --timeout 90)
+    add_test(NAME stress_reactive_bak_${be}_${m}_fast_mode
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 2 -i 20000 -d 2000 -M ${m} --react 0:64+k --mode-delay 3000 --timeout 90)
+  endforeach()
+endforeach()
+add_test(NAME stress_reactive_bak_emu_split_local_toggle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -U split -n 6 -t 2 -l 3 -i 20000 -d 2000 -M local --react 12:4:64+k --debug-react 8 --timeout 90)
+add_test(NAME stress_reactive_bak_retain_emu_local_toggle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --retain -b emu -n 8 -t 2 -l 3 -i 20000 -d 2000 -M local -K 4 --react 12:4:64+k --debug-react 8 --timeout 200)
+add_test(NAME stress_reactive_bak_hot_emu_toggle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --retain --retain-probe 0 --hot 2 --hot-admit always --hot-lease 0 --hot-window 100000 -n 8 -t 2 -d 2000 -b emu -l 2 -i 20000 --react 12:4:64+k --debug-react 8 --timeout 200)
+add_test(NAME stress_reactive_bak_hot_cached-flush_local_toggle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --retain --retain-probe 0 --hot 2 --hot-admit always --hot-lease 0 --hot-window 100000 -n 8 -t 2 -d 2000 -b cached-flush -M local -K 4 -l 2 -i 10000 --react 12:4:64+k --debug-react 8 --timeout 100)
+add_test(NAME reactive_bak_emu_detects_no_mode_check
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -l 2 -i 50000 -d 2000 --react 12:4:64+k --debug-react 136 --timeout 20)
+add_test(NAME reactive_bak_emu_detects_mode_first
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --react 0:64+k --debug-react 256 --mode-delay 5000 --timeout 30)
+add_test(NAME bench_cached-flush_reactive_bak
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive --react 12:4:64+t128:75+b16+k -b cached-flush -n 4 -t 2 -l 16 -s 0.3 -W 0.1 -P -C)
+add_test(NAME bench_rejects_react_bak_n
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+k1)
+set_tests_properties(reactive_bak_emu_detects_no_mode_check reactive_bak_emu_detects_mode_first
+  bench_rejects_react_bak_n PROPERTIES WILL_FAIL TRUE)
 # The xy-first block layout ([x][y][mode][tree]): safe variants and two unsafe ones.
 foreach(be emu cached-flush)
   foreach(m phase1 local)

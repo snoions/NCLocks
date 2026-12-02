@@ -106,10 +106,13 @@ struct ncl_base {
     int ak_k;          /* AK, node-local, holder only: fast path's y.indx */
     int ak_slow2;      /* AK, node-local, holder only: slow path is SLOW 2 */
     pthread_mutex_t *mtx; /* PTHREAD: process-shared mutex in the lock's meta line */
-    ncl_line_t *mode;  /* REACTIVE: 0 = LAMPORT, 1 = TOURNAMENT (written by a holder);
+    ncl_line_t *mode;  /* REACTIVE: 0 = LAMPORT, 1 = TOURNAMENT, 2 = BAKERY (ncl_react_bak;
+                          written by a holder);
                           TOURNAMENT ncl_tour_hot_probe: hot_mode (never written) */
     int rx_guess;      /* REACTIVE, node-local: mode last seen */
-    int rx_held;       /* REACTIVE, holder: bit 0 = Lamport held, bit 1 = tournament */
+    int rx_held;       /* REACTIVE, holder: bit 0 = Lamport held, bit 1 = tournament,
+                          bit 2 = bakery */
+    unsigned rx_dbg;   /* REACTIVE, holder: ncl_debug_react 8 switch counter */
     uint64_t rx_hist;  /* REACTIVE, holder: contended? per global acquisition (bit 0 = last) */
     unsigned rx_dwell; /* REACTIVE, holder, ncl_react_backoff: this node's tournament dwell
                           (0 = ncl_react_dwell) */
@@ -127,7 +130,8 @@ struct ncl_base {
     int rx_lastm;      /* REACTIVE, holder: mode at this node's previous global acquisition */
     int rx_inval;      /* REACTIVE, holder: switched to the tournament, so release the
                           Lamport lock as INVALID */
-    ncl_line_t *bak;   /* BAKERY: tree slots, level by level (scan region) */
+    ncl_line_t *bak;   /* BAKERY: tree slots, level by level (scan region); REACTIVE
+                          (ncl_react_bak): the flat bakery's P slots, after Lamport's b[] */
     int bak_k;         /* BAKERY: arity (P: one flat node) */
     int bak_levels;    /* BAKERY: tree levels (1: flat) */
     int bak_cnt[32];   /* BAKERY: entities (= seats) at each level; level 0 = P */
@@ -202,6 +206,8 @@ struct ncl_base_stats {
     uint64_t react_lam_acqs;  /* REACTIVE latency trigger: Lamport-mode global acquisitions */
     uint64_t react_tour_ns;   /* REACTIVE latency trigger: tournament-mode acquisition time */
     uint64_t react_tour_acqs; /* REACTIVE latency trigger: tournament-mode acquisitions timed */
+    uint64_t react_mode_acqs[3]; /* REACTIVE: global acquisitions completed per mode
+                                    (Lamport, tournament, bakery) */
     uint64_t bak_choosing_seen; /* BAKERY: a blocker was in its doorway (choosing) when read */
     uint64_t bak_pred_polls;    /* BAKERY: loads of the predecessor's slot while waiting */
     uint64_t bak_rescans;       /* BAKERY: batched re-reads of the remaining blockers */
@@ -376,14 +382,26 @@ extern int ncl_react_backoff; /* K; 0 = off */
  * costs ~10 us, mean 4.2 us. Neither the bit count nor the retry rate separates the two;
  * the time does. Timing only (no protocol change); reactive remains not model-checked. */
 extern unsigned ncl_react_lat_win, ncl_react_lat_pct; /* 0: no latency trigger */
+/* Bakery as a third mode (suffix "+k[N]", N 2..NCL_MAX_PARTICIPANTS, default 16): on locks
+ * with at most N participants the modes form a ladder Lamport (0) <-> bakery (2) <->
+ * tournament (1). Lamport's up triggers go to the bakery; in bakery mode the bit-count up
+ * rule (>= ncl_react_up of the last 16 waited for another node) goes to the tournament and
+ * the down rule (dwell, <= ncl_react_down of the last 64) to Lamport; the tournament's down
+ * rule goes to the bakery. The latency trigger's reference is then the bakery's acquisition
+ * time. Reason (docs/cxl_results.md, bakery, bkhost): the flat bakery beats both Lamport and
+ * the tournament at moderate lock counts up to 16 nodes, and at 4 nodes at 16-256 locks.
+ * Its slots are P more scan-region lines per lock. A bakery acquisition reads `mode` last
+ * in the batch that admits it (design.md §4f). NOT model-checked. */
+extern int ncl_react_bak; /* N; 0 = off (two modes) */
 #define NCL_REACT_DWELL_MAX 16384u
 extern int ncl_react_off; /* 1: never switch (modes stay as initialized) */
 /* REACTIVE metadata block layout (set before ncl_sys_create): 1 (default) =
  * [x][y][mode][tree] (Lamport's x, y at the offsets of a plain Lamport block),
  * 0 = [mode][x][y][tree]. */
 extern int ncl_react_layout;
-/* "[c]U:D[:W][+rA:T[n]][+tA:F][+b[K]]" -> ncl_react_cost/up/down/dwell (W default 64), the rate
- * trigger and the down-switch backoff, or "off"; 0 or -1 (bad). */
+/* "[c]U:D[:W][+rA:T[n]][+tA:F][+b[K]][+k[N]]" -> ncl_react_cost/up/down/dwell (W default 64),
+ * the rate and latency triggers, the down-switch backoff and the bakery mode, or "off"; 0 or
+ * -1 (bad). */
 int ncl_react_parse(const char *s);
 /* The current setting in ncl_react_parse's syntax ("off", "12:4:64", "c4:4:64"). */
 const char *ncl_react_describe(char *buf, size_t n);
@@ -394,7 +412,10 @@ const char *ncl_react_describe(char *buf, size_t n);
  * maximal switching for stress tests); 16 = no mode re-check after a Lamport
  * slow-path success (UNSAFE with 8 and ncl_debug_lamport_delay); 32 = load
  * `mode` before (not after) the root's flag and turn (UNSAFE with 8); 64 = with
- * g1/g2 (ncl_retain), load `mode` before the climb (UNSAFE with --mode-delay). */
+ * g1/g2 (ncl_retain), load `mode` before the climb (UNSAFE with --mode-delay); 128 = a
+ * bakery-mode acquisition does not check `mode` (UNSAFE with 8 and +k); 256 = it reads
+ * `mode` before its slots (UNSAFE with +k and --mode-delay). With +k, 8
+ * alternates between the two other modes. */
 extern int ncl_debug_react;
 /* DEBUG (ncl_stress --lamport-delay): cycles Lamport spins between reading
  * y == 0 and storing y (widens the late-y-store window, src/base.c).

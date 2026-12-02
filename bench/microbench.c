@@ -460,6 +460,8 @@ static void usage(const char *argv0)
             "                tournament acquisition time (EWMA, measured in tournament mode)\n"
             "                +b[K] (suffix): double a node's tournament dwell when a Lamport epoch\n"
             "                ends in a switch up within K*W of its acquisitions (K 16, cap 16384)\n"
+            "                +k[N] (suffix): the flat bakery as a third mode on locks with <= N\n"
+            "                participants (N 16): Lamport <-> bakery <-> tournament\n"
             HARNESS_USAGE,
             argv0, argv0);
 }
@@ -469,7 +471,7 @@ static void usage(const char *argv0)
     "no_submutex,mode,local_cap,spin_backoff,server_backoff,arrival,target_rps,offered_rps,achieved_rps,unserved_frac,"                          \
     "lock_mean,lock_p50,lock_p90,lock_p99,lock_p999,lock_max,"                             \
     "svc_mean,svc_p50,svc_p99,svc_p999,soj_p50,soj_p99,soj_p999,"                          \
-    "fast_frac,meta_memtype,meta_load_ns,node_min_max_ratio,server_place,scan_loads_per_acq,lamport_retries_per_acq,fast_release,announce,pick,global_handoff_frac,local_handoff_frac,missed_announce_per_acq,owner_polls_per_acq,gate_entries_per_acq,announce_loads_per_acq,chain_window,meta_batch,wb_overlap,meta_layout,mem_node,uc_pool_node,wb,cpus,wait,grant_polls_per_acq,ho_opts,gate_skips_per_acq,bakery_arity,bakery_poll,bakery_wait,active,retain,ret_hits_per_acq,ret_skipped_per_acq,ret_drops_per_acq,ret_sweep_drops_per_acq,ret_policy_skips_per_acq,ret_cap_lowers_per_acq,ret_cap_raises_per_acq,hot_probe,hot,hot_path_frac,hot_r_frac,hot_claims_per_acq,hot_frees_per_acq,groups,react,react_switches,react_lam_slow_ns,react_tour_ns"
+    "fast_frac,meta_memtype,meta_load_ns,node_min_max_ratio,server_place,scan_loads_per_acq,lamport_retries_per_acq,fast_release,announce,pick,global_handoff_frac,local_handoff_frac,missed_announce_per_acq,owner_polls_per_acq,gate_entries_per_acq,announce_loads_per_acq,chain_window,meta_batch,wb_overlap,meta_layout,mem_node,uc_pool_node,wb,cpus,wait,grant_polls_per_acq,ho_opts,gate_skips_per_acq,bakery_arity,bakery_poll,bakery_wait,active,retain,ret_hits_per_acq,ret_skipped_per_acq,ret_drops_per_acq,ret_sweep_drops_per_acq,ret_policy_skips_per_acq,ret_cap_lowers_per_acq,ret_cap_raises_per_acq,hot_probe,hot,hot_path_frac,hot_r_frac,hot_claims_per_acq,hot_frees_per_acq,groups,react,react_switches,react_lam_slow_ns,react_tour_ns,react_tour_frac,react_bak_frac"
 
 int main(int argc, char **argv)
 {
@@ -830,6 +832,10 @@ int main(int argc, char **argv)
 #define PICK_NAME(x) ((x) == NCL_PICK_SCAN ? "scan" : "adaptive")
 #define WAIT_NAME(w) ((w) == NCL_WAIT_OWN ? "own" : "owner")
 #define PER(x) (all_paths ? (double)(x) / (double)all_paths : 0.0)
+    /* REACTIVE: share of global acquisitions completed in mode m */
+    const uint64_t rx_all = tot->base.react_mode_acqs[0] + tot->base.react_mode_acqs[1] +
+                            tot->base.react_mode_acqs[2];
+#define RX_FRAC(m) (rx_all ? (double)tot->base.react_mode_acqs[m] / (double)rx_all : 0.0)
     char arrdesc[64];
     if (arrival == ARR_ONOFF)
         snprintf(arrdesc, sizeof arrdesc, "onoff:%g:%g", onoff_period_us, onoff_frac);
@@ -850,7 +856,7 @@ int main(int argc, char **argv)
         snprintf(bak_arity, sizeof bak_arity, "%d", ncl_bakery_arity);
     if (csv) {
         printf("%s,%s,%d,%d,%d,%u,%u,%zu,%u,%d,%s,%d,%u,%u,%s,%.0f,%.0f,%.0f,%.5f,"
-               "%.0f,%lu,%lu,%lu,%lu,%lu,%.0f,%lu,%lu,%lu,%lu,%lu,%lu,%.4f,%s,%.1f,%.3f,%s,%.3f,%.3f,%s,%s,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%s,%s,%s,%d,%d,%s,%s,%s,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s,%.4f,%.4f,%.5f,%.5f,%s,%s,%llu,%.0f,%.0f\n",
+               "%.0f,%lu,%lu,%lu,%lu,%lu,%.0f,%lu,%lu,%lu,%lu,%lu,%lu,%.4f,%s,%.1f,%.3f,%s,%.3f,%.3f,%s,%s,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%s,%s,%s,%d,%d,%s,%s,%s,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s,%.4f,%.4f,%.5f,%.5f,%s,%s,%llu,%.0f,%.0f,%.4f,%.4f\n",
                ncl_alg_name(cfg.alg), ncl_backend_name(cfg.backend), nnodes, nthreads, nlocks,
                cs_ns, think_ns, footprint, cfg.dev_lat_ns, cfg.no_submutex, ncl_mode_name(cfg.mode),
                cfg.mode != NCL_MODE_PHASE1 ? (cfg.local_cap > 0 ? cfg.local_cap : 64) : 0, ncl_backoff_cap,
@@ -894,7 +900,8 @@ int main(int argc, char **argv)
                cfg.alg == NCL_ALG_REACTIVE ? ncl_react_describe(react_buf, sizeof react_buf) : "-",
                (unsigned long long)(tot->base.react_up + tot->base.react_down),
                tot->base.react_lam_acqs ? (double)tot->base.react_slow_ns / (double)tot->base.react_lam_acqs : 0.0,
-               tot->base.react_tour_acqs ? (double)tot->base.react_tour_ns / (double)tot->base.react_tour_acqs : 0.0);
+               tot->base.react_tour_acqs ? (double)tot->base.react_tour_ns / (double)tot->base.react_tour_acqs : 0.0,
+               RX_FRAC(1), RX_FRAC(2));
     } else {
         printf("alg=%s backend=%s mode=%s%s nodes=%d threads/node=%d locks=%d cs=%uns "
                "footprint=%zuB lat=%uns secs=%.2f warmup=%.2f\n",

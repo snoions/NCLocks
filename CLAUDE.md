@@ -166,6 +166,10 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   trigger, up when the mean Lamport slow time (first retry or slow path to success, timed
   only when contended) over A acquisitions is >= F% of the lock's tournament acquisition
   time (EWMA kept in tournament mode; CSV columns `react_lam_slow_ns`, `react_tour_ns`);
+  suffix `+k[N]`: the flat bakery as a third mode on locks with <= N participants (16),
+  ladder Lamport <-> bakery <-> tournament, `mode` read in the bakery's admitting batch (design
+  §4f; off by default until measured; ctests `stress_reactive_bak_*`, sweep phases `react3`,
+  `kvreact3`, CSV columns `react_tour_frac`, `react_bak_frac`, KV `bakery_acq_frac`);
   sweep phases `reactup`, `kvreactup`; default `12:4:64+t128:75+b16` in the library and in
   sweeps (`REACT_BEST`): measured 2026-12-02, no microbench cell below 0.94 of the better of
   Lamport and the tournament). Lamport's `y`

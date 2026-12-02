@@ -3,7 +3,7 @@
 
 Usage: scripts/cxl_summary.py results/cxl_<date>/ [phase ...]
 Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso kvg2
-kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost (default: those whose CSV exists).
+kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost react3 kvreact3 (default: those whose CSV exists).
 Closed loop: throughput in k acq/s (median over reps), node fairness (min/max
 completions, median) and the rep spread (max-min)/min in %. Open loop: achieved
 rate, unserved fraction and sojourn p50/p99 in us.
@@ -628,6 +628,73 @@ def bkhost(d):
     return "\n\n".join(out)
 
 
+def r3_label(r):
+    """react3 / kvreact3 variant: reactive [+g2] [+k], or the fixed reference."""
+    if r.alg == "reactive":
+        hot = str(getattr(r, "hot", "-"))
+        return ("react" + ("+g2" if hot not in ("-", "0", "nan", "off") else "")
+                + ("+k" if "+k" in str(r.react) else ""))
+    if r.alg == "bakery":
+        return "bakery"
+    if r.alg == "map":
+        return "lamport" if r.tournament_locks == 0 else "top%d" % r.tournament_locks
+    return {"tournament": "tour"}.get(r.alg, r.alg)
+
+
+def r3_tables(d, key, refs, unit, extra):
+    order = [c for c in ("lamport", "top16", "tour", "bakery", "react", "react+k", "react+g2", "react+g2+k")
+             if c in set(d.variant)]
+    t = d.pivot_table(index=key, columns="variant", values="achieved_rps", aggfunc="median")[order]
+    out = [unit + ", median over reps\n" + (t / 1e3).round(0).to_string()]
+    rel, sm = rup_table(t, [x for x in refs if x in t.columns], key)
+    out.append("ratio to the best fixed lock (" + " / ".join(refs) + ")\n" + rel.round(2).to_string())
+    out.append("summary over cells\n" + sm.round(2).to_string())
+    k = pd.DataFrame(index=t.index)
+    for a in ("react", "react+g2"):
+        if a in t.columns and a + "+k" in t.columns:
+            k[a + ": +k / without"] = t[a + "+k"] / t[a]
+    out.append("+k against the same lock without it\n" + k.round(2).to_string()
+               + "\n\nsummary\n" + k.agg(["min", "median", "max"]).round(2).to_string())
+    f = d.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")[order]
+    out.append("node fairness (min/max, median)\n" + f.round(2).to_string())
+    rx = d[d.alg == "reactive"]
+    for col, title in extra:
+        if col in rx.columns:
+            out.append(title + "\n" + rx.pivot_table(index=key, columns="variant", values=col,
+                                                     aggfunc="median").round(2).to_string())
+    return out
+
+
+def react3(d):
+    """Phase react3: reactive / react+g2 with and without the bakery mode (+k)."""
+    d = d.copy()
+    d["variant"] = d.apply(r3_label, axis=1)
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["mode"] = d["mode"].replace({"phase1": "P1", "local": "2a"})
+    return "\n\n".join(r3_tables(d, ["NT", "mode", "locks"], ["lamport", "tour", "bakery"], "k acq/s",
+                                  (("react_bak_frac", "share of global acquisitions in bakery mode"),
+                                   ("react_tour_frac", "share in tournament mode"),
+                                   ("react_switches", "mode switches per run"))))
+
+
+def kvreact3(d):
+    """Phase kvreact3: the same in the KV store."""
+    d = d.copy()
+    d["variant"] = d.apply(r3_label, axis=1)
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["keys"] = d.apply(lambda r: ("uniform" if r.dist == "uniform" else "zipf")
+                        + ("+aff%.1f" % r.affinity if r.affinity > 0 else "")
+                        + ("+share" + str(r.share) if str(r.share) not in ("1:adj", "nan", "-") else ""),
+                        axis=1)
+    out = r3_tables(d, ["NT", "keys", "locks"], ["lamport", "top16", "bakery"], "k ops/s",
+                    (("bakery_acq_frac", "share of global acquisitions on the bakery"),
+                     ("tournament_acq_frac", "share on the tournament"),
+                     ("mode_switches", "mode switches per run")))
+    if d.errors.max() > 0:
+        out.append("!!! %d runs with KV check errors" % (d.errors > 0).sum())
+    return "\n\n".join(out)
+
+
 def kvrobust(d):
     """Phase kvrobust: the candidate default (reactive + g1 + g2) in the KV store vs the
     Lamport map, the 16-hottest map (plain and on g1+g2), reactive and the bakery."""
@@ -793,7 +860,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     phases = sys.argv[2:] or ["p1", "abl", "2a", "2b", "own", "ho", "locks", "base", "open", "dram",
-                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost"]
+                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost", "react3", "kvreact3"]
     for ph in phases:
         f = os.path.join(root, ph + ".csv")
         if not os.path.exists(f):
@@ -828,6 +895,10 @@ def main():
             print(robust(d))
         elif ph == "kvrobust":
             print(kvrobust(d))
+        elif ph == "react3":
+            print(react3(d))
+        elif ph == "kvreact3":
+            print(kvreact3(d))
         elif ph == "bkhost":
             print(bkhost(d))
         elif ph == "kviso":

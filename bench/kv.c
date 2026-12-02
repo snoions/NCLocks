@@ -93,6 +93,7 @@ struct result {
     uint64_t ops[OP__N], completed, offered, unserved, errors, updates;
     uint64_t local_handoffs, acquires;
     uint64_t global_acq, tour_acq, switches; /* REACTIVE: mode mix and switches */
+    uint64_t bak_acq;                        /* bakery acquisitions (-a bakery, reactive's bakery mode) */
     uint64_t slow_mode_reads, lamport_slow;
     uint64_t ret_hits, ret_skipped, hot_acqs, hot_r_acqs, hot_claims, hot_frees; /* g1, g2 */
     struct hist h[H__N];
@@ -329,6 +330,7 @@ static int node_main(int node)
     tot->acquires = st.acquires;
     tot->local_handoffs = st.path[NCL_PATH_LOCAL_HANDOFF];
     tot->tour_acq = st.path[NCL_PATH_TOURNAMENT];
+    tot->bak_acq = st.path[NCL_PATH_BAKERY_FAST] + st.path[NCL_PATH_BAKERY_WAIT];
     tot->global_acq = st.path[NCL_PATH_TOURNAMENT] + st.path[NCL_PATH_LAMPORT_FAST] +
                       st.path[NCL_PATH_LAMPORT_SLOW] + st.path[NCL_PATH_BAKERY_FAST] +
                       st.path[NCL_PATH_BAKERY_WAIT];
@@ -417,6 +419,8 @@ static void usage(const char *a0)
             "                tournament acquisition time (EWMA, measured in tournament mode)\n"
             "                +b[K] (suffix): double a node's tournament dwell when a Lamport epoch\n"
             "                ends in a switch up within K*W of its acquisitions (K 16, cap 16384)\n"
+            "                +k[N] (suffix): the flat bakery as a third mode on locks with <= N\n"
+            "                participants (N 16): Lamport <-> bakery <-> tournament\n"
             "  --full        conservative data maintenance (whole stripe) instead of precise\n"
             "  -c NS         extra critical-section time    -s SECS -W SECS (2, 0.2)\n"
             "  -r RATE       open loop, Poisson, aggregate req/s (k/M ok); default closed loop\n"
@@ -440,7 +444,7 @@ static void usage(const char *a0)
     "no_submutex,react_layout,pad_lines,lamport_slow_frac,slow_mode_reads_per_acq,"          \
     "lines_per_lock,raw_layout,bakery_arity,bakery_wait,share,retain,hot,"                 \
     "ret_hits_per_tacq,ret_skipped_per_tacq,hot_path_frac,hot_r_frac,hot_claims_per_tacq,"   \
-    "hot_frees_per_tacq"
+    "hot_frees_per_tacq,bakery_acq_frac"
 
 int main(int argc, char **argv)
 {
@@ -727,6 +731,7 @@ int main(int argc, char **argv)
         tot->global_acq += nr->global_acq;
         tot->tour_acq += nr->tour_acq;
         tot->switches += nr->switches;
+        tot->bak_acq += nr->bak_acq;
         tot->slow_mode_reads += nr->slow_mode_reads;
         tot->lamport_slow += nr->lamport_slow;
         tot->ret_hits += nr->ret_hits;
@@ -779,7 +784,7 @@ int main(int argc, char **argv)
     if (csv) {
         printf("%c,%s,%.2f,%.2f,%ld,%zu,%d,%s,%d,%d,%s,%s,%d,%s,%s,%d,%d,%.0f,%.0f,%.5f,%lu,%lu,"
                "%lu,%lu,%lu,%lu,%.3f,%.4f,%.4f,%lu,%.4f,%lu,%s,%d,%s,%d,%.4f,%.4f,%zu,%d,%s,%s,"
-               "%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.5f,%.5f\n",
+               "%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.5f,%.5f,%.4f\n",
                workload, zipf ? "zipf" : "uniform", zipf ? theta : 0.0, affinity, nkeys, vbytes,
                nlocks, algmap_top >= 0 && !react_map ? "map" : ncl_alg_name(cfg.alg), algmap_top, ntour,
                ncl_backend_name(cfg.backend), modebuf,
@@ -797,7 +802,8 @@ int main(int argc, char **argv)
                cfg.alg != NCL_ALG_BAKERY ? "-" : ncl_bakery_wait_classic ? "classic" : "strict",
                share, ret_buf, hot_buf, PER_T(tot->ret_hits), PER_T(tot->ret_skipped),
                PER_T(tot->hot_acqs), PER_T(tot->hot_r_acqs), PER_T(tot->hot_claims),
-               PER_T(tot->hot_frees));
+               PER_T(tot->hot_frees),
+               tot->global_acq ? (double)tot->bak_acq / (double)tot->global_acq : 0.0);
     } else {
         printf("kv: workload %c, %s, affinity %.2f, %ld keys x %zu B, %d locks, alg %s "
                "(%d tournament), %s, mode %s, data %s, %dx%d\n",

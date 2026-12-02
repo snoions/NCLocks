@@ -92,11 +92,15 @@ size_t ncl_base_nlines(ncl_alg_t alg, int P)
     return 0;
 }
 
+/* REACTIVE: the bakery is a third mode for this lock (ncl_react_bak). */
+static int rx_bak_on(int P) { return ncl_react_bak && P <= ncl_react_bak; }
+
 size_t ncl_base_nscan(ncl_alg_t alg, int P)
 {
     switch (alg) {
+    case NCL_ALG_REACTIVE: /* Lamport's b[], then (ncl_react_bak) the flat bakery's slots */
+        return (size_t)P * (rx_bak_on(P) ? 2 : 1);
     case NCL_ALG_LAMPORT:            /* b[] */
-    case NCL_ALG_REACTIVE:           /* Lamport's b[] */
     case NCL_ALG_HYBRID: return (size_t)P; /* present[] */
     case NCL_ALG_BAKERY: return bak_tree_lines(P, ncl_bakery_arity, NULL, NULL);
     case NCL_ALG_FASTSRV: return (size_t)P + 1; /* present[] + server reset marker */
@@ -193,9 +197,13 @@ void ncl_base_bind(struct ncl_base *b, ncl_alg_t alg, int P, ncl_line_t *lines, 
             b->lam = lines + 1;
         }
         b->lam_b = scan;
+        b->bak = rx_bak_on(P) ? scan + P : NULL;
         bind_tour(b, lines + 1 + lam_lines(P));
         /* Start from the current mode (set by the creator, or 0). */
-        b->rx_guess = b->rx_lastm = ncl_uc_load(b->mode) == 1;
+        {
+            uint64_t m0 = ncl_uc_load(b->mode);
+            b->rx_guess = b->rx_lastm = m0 == 1 || (m0 == 2 && b->bak) ? (int)m0 : 0;
+        }
         break;
     }
 }
@@ -335,8 +343,8 @@ start:
         if (b->alg == NCL_ALG_REACTIVE && !takeover)
             NCL_STAT(st->react_slow_mode_reads++);
         if (b->alg == NCL_ALG_REACTIVE && !takeover && !(ncl_debug_react & 16) &&
-            ncl_uc_load(b->mode) == 1) {
-            /* Our y overwrote RX_INVALID: restore it and go to the tournament. */
+            ncl_uc_load(b->mode) != 0) {
+            /* Our y overwrote RX_INVALID: restore it and go to the active mode. */
             ncl_fence();
             ncl_uc_store(LAM_Y(b), RX_INVALID);
             ncl_fence();
@@ -1146,7 +1154,11 @@ void ncl_aksrv_server_reset(struct ncl_base *b, struct ncl_base_stats *st)
  * are excluded by those locks. Fences: each lock ends with one before the
  * mode load; switches fence after storing mode; unlocks start with one.
  * Liveness: a stale node gives up the wrong lock without waiting while
- * holding it. NOT model-checked. */
+ * holding it. NOT model-checked.
+ * mode 2 (ncl_react_bak, "+k"): the flat bakery, a third mode between the two
+ * (ladder 0 <-> 2 <-> 1). (I) reads "Lamport is acquirable only while mode ==
+ * 0"; a bakery acquisition reads mode in its admitting batch (bak_node_lock);
+ * the argument above holds for any pair of modes (design.md §4f). */
 
 /* Tournament acquisition that also reads `mode` in the root's entry check,
  * after the root's flag and turn loads in load order (ncl_fence_ll: free on
@@ -1219,7 +1231,9 @@ int ncl_react_rate_scale = 0;
 
 int ncl_react_backoff = 16;
 unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
-/* Latency trigger: this node's tournament acquisition time over all locks (EWMA, ns),
+int ncl_react_bak = 0; /* off until measured */
+/* Latency trigger: this node's acquisition time in the mode above Lamport (the
+ * tournament, or with ncl_react_bak the bakery) over all locks (EWMA, ns),
  * the reference for locks that have not been in tournament mode yet. */
 static _Atomic uint64_t rx_node_tns;
 
@@ -1231,7 +1245,7 @@ int ncl_react_parse(const char *s)
     }
     int cost = s[0] == 'c';
     unsigned u, d, w = 64, ra = 0, rt = 0, ta = 0, tp = 0;
-    int rs = 0, bo = 0;
+    int rs = 0, bo = 0, bk = 0;
     const char *plus = strchr(s, '+');
     for (const char *p = plus; p; p = strchr(p + 1, '+')) {
         const char *q = strchr(p + 1, '+');
@@ -1244,6 +1258,15 @@ int ncl_react_parse(const char *s)
                 if ((size_t)(end - p) != len || kb < 1 || kb > 1024)
                     return -1;
                 bo = (int)kb;
+            }
+        } else if (p[1] == 'k' && !bk) {
+            char *end;
+            bk = 16;
+            if (len > 2) {
+                unsigned long kn = strtoul(p + 2, &end, 10);
+                if ((size_t)(end - p) != len || kn < 2 || kn > NCL_MAX_PARTICIPANTS)
+                    return -1;
+                bk = (int)kn;
             }
         } else if (p[1] == 't' && !ta) {
             char tok[32], extra = 0;
@@ -1288,6 +1311,7 @@ int ncl_react_parse(const char *s)
     ncl_react_backoff = bo;
     ncl_react_lat_win = ta;
     ncl_react_lat_pct = tp;
+    ncl_react_bak = bk;
     ncl_react_off = 0;
     return 0;
 }
@@ -1308,8 +1332,11 @@ const char *ncl_react_describe(char *buf, size_t n)
     char bo[16] = "";
     if (ncl_react_backoff)
         snprintf(bo, sizeof bo, "+b%d", ncl_react_backoff);
-    snprintf(buf, n, "%s%u:%u:%u%s%s%s", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
-             ncl_react_dwell, rate, lat, bo);
+    char bk[16] = "";
+    if (ncl_react_bak)
+        snprintf(bk, sizeof bk, "+k%d", ncl_react_bak);
+    snprintf(buf, n, "%s%u:%u:%u%s%s%s%s", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
+             ncl_react_dwell, rate, lat, bo, bk);
     return buf;
 }
 /* Rate trigger: retries per window of ncl_react_rate_win Lamport acquisitions that
@@ -1339,6 +1366,8 @@ static unsigned nibble_sum(uint64_t x)
 static void rx_tour_lock(struct ncl_base *b, int i, struct ncl_base_stats *st);
 static void rx_tour_unlock(struct ncl_base *b, int i, struct ncl_base_stats *st);
 static void rx_tour_abort(struct ncl_base *b, int i);
+static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats *st,
+                         ncl_line_t *mode_l, uint64_t *mode_out);
 
 /* Down-switch backoff: a Lamport epoch ended in a switch up, after b->rx_n of this
  * node's acquisitions in it. */
@@ -1374,6 +1403,25 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
             if (path >= 0)
                 break; /* acquirable => mode == 0 (I): no mode load */
             b->rx_guess = 1;
+            if (b->bak && ncl_uc_load(b->mode) == 2)
+                b->rx_guess = 2; /* a guess only: each mode checks itself */
+        } else if (m == 2) {
+            /* Bakery mode. g1: kept levels first, as before Lamport: a node waiting
+             * here holds its submutex, and a bakery holder switching up may wait on
+             * them. */
+            if (ncl_retain && atomic_load_explicit(&b->kept_levels, memory_order_relaxed))
+                ncl_tour_drop(b, i, 1, 0, st);
+            if (ncl_react_lat_win)
+                t0 = mono_ns();
+            uint64_t mv = 0;
+            int waited = bak_node_lock(b->bak, b->P, i, st, b->mode, &mv);
+            ncl_fence_acq(); /* admitted by the loads above */
+            path = waited ? NCL_PATH_BAKERY_WAIT : NCL_PATH_BAKERY_FAST;
+            if (mv == 2 || (ncl_debug_react & 128))
+                break; /* mode read in the admitting batch */
+            ncl_fence();
+            ncl_uc_store(&b->bak[i], 0);
+            b->rx_guess = mv == 1 ? 1 : 0;
         } else {
             path = NCL_PATH_TOURNAMENT;
             if (ncl_react_lat_win)
@@ -1383,20 +1431,26 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
                 if (b->rx_seen == 1 || (ncl_debug_react & 2))
                     break; /* mode read in the last level's entry check */
                 rx_tour_abort(b, i);
+                b->rx_guess = b->rx_seen == 2 && b->bak ? 2 : 0;
             } else {
-                if (tournament_lock_mode(b, i, st) == 1 || (ncl_debug_react & 2))
+                uint64_t mv = tournament_lock_mode(b, i, st);
+                if (mv == 1 || (ncl_debug_react & 2))
                     break; /* mode read in the root's entry check */
                 ncl_fence();
                 tournament_unlock_nofence(b, i);
+                b->rx_guess = mv == 2 && b->bak ? 2 : 0;
             }
-            b->rx_guess = 0;
         }
         NCL_STAT(st->react_stale++);
     }
     b->rx_held = 1 << m;
     b->rx_inval = 0;
-    if (m == 1 && t0) {
-        /* Latency trigger's reference: this lock's tournament acquisition time. */
+    NCL_STAT(st->react_mode_acqs[m]++);
+    /* The mode above Lamport: the bakery when it is a mode of this lock. */
+    const int up1 = b->bak ? 2 : 1;
+    if (m == up1 && t0) {
+        /* Latency trigger's reference: this lock's acquisition time in the mode
+         * Lamport switches up to. */
         uint64_t dt = mono_ns() - t0;
         b->rx_tns = b->rx_tns ? b->rx_tns - b->rx_tns / 16 + dt / 16 : dt;
         uint64_t nt = atomic_load_explicit(&rx_node_tns, memory_order_relaxed);
@@ -1448,25 +1502,29 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
     }
     if (b->rx_n < 1000000)
         b->rx_n++;
+    /* Ladder: Lamport (0) <-> [bakery (2) <->] tournament (1). */
+    const int dwelt = b->rx_n >= (b->rx_dwell ? b->rx_dwell : ncl_react_dwell);
+    const int cold = __builtin_popcountll(b->rx_hist) <= (int)ncl_react_down;
     int to = m;
     if (ncl_react_off)
         ;
     else if (ncl_debug_react & 8)
-        to = 1 - m;
+        to = b->bak ? (m + 1 + (int)(b->rx_dbg++ & 1)) % 3 : 1 - m;
     else if (m == 0 && (rate_up || lat_up ||
                         (ncl_react_cost ? nibble_sum(b->rx_cost) >= ncl_react_up
                                         : __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)))
+        to = up1;
+    else if (m == 2 && __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)
         to = 1;
-    else if (m == 1 && b->rx_n >= (b->rx_dwell ? b->rx_dwell : ncl_react_dwell) &&
-             __builtin_popcountll(b->rx_hist) <= (int)ncl_react_down)
-        to = 0;
+    else if (m != 0 && dwelt && cold)
+        to = m == 1 && b->bak ? 2 : 0; /* tournament -> bakery (or Lamport), bakery -> Lamport */
     if (to != m) {
         struct ncl_base_stats ign = {0};
-        if (to == 1)
+        if (m == 0)
             rx_lamport_epoch_end(b);
+        /* Holding the current mode's lock: take the new mode's lock too, store
+         * `mode`, and release both at the global release (reactive_unlock). */
         if (to == 1) {
-            /* Holding Lamport: take the tournament too, switch, and release
-             * Lamport as INVALID (reactive_unlock). */
             if (!(ncl_debug_react & 1)) {
                 if (ncl_retain)
                     rx_tour_lock(b, i, &ign); /* our kept levels count as held */
@@ -1474,20 +1532,27 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
                     tournament_lock(b, i, &ign);
                 b->rx_held |= 2;
             }
-            ncl_uc_store(b->mode, 1);
-            ncl_fence();
-            b->rx_inval = !(ncl_debug_react & 4);
-            NCL_STAT(st->react_up++);
+        } else if (to == 2) {
+            if (!(ncl_debug_react & 1)) {
+                bak_node_lock(b->bak, b->P, i, &ign, NULL, NULL);
+                b->rx_held |= 4;
+            }
         } else {
-            /* Holding the tournament: acquire the INVALID Lamport lock
-             * (treating RX_INVALID as free: a late y store may be in flight,
-             * see lamport_lock_x), then switch. Released normally. */
+            /* Acquire the INVALID Lamport lock (treating RX_INVALID as free: a
+             * late y store may be in flight, see lamport_lock_x). Released
+             * normally. */
             lamport_lock_x(b, i, &ign, 1);
-            ncl_uc_store(b->mode, 0);
-            ncl_fence();
             b->rx_held |= 1;
-            NCL_STAT(st->react_down++);
         }
+        ncl_uc_store(b->mode, (uint64_t)to);
+        ncl_fence();
+        /* Leaving Lamport: release it as INVALID, so it stays unacquirable (I). */
+        if (m == 0)
+            b->rx_inval = !(ncl_debug_react & 4);
+        if (m == 0 || to == 1) /* up the ladder */
+            NCL_STAT(st->react_up++);
+        else
+            NCL_STAT(st->react_down++);
         b->rx_guess = to;
         b->rx_lastm = to;
         b->rx_hist = 0;
@@ -1503,6 +1568,10 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
 
 static void reactive_unlock(struct ncl_base *b, int i, struct ncl_base_stats *st)
 {
+    if (b->rx_held & 4) {
+        ncl_fence(); /* critical section (and a mode store) first */
+        ncl_uc_store(&b->bak[i], 0);
+    }
     if (b->rx_held & 2) {
         if (ncl_retain) {
             rx_tour_unlock(b, i, st); /* starts with a fence; may keep levels / claim a slot */
@@ -1573,13 +1642,55 @@ static int bak_blocks(uint64_t v, int j, uint64_t t, int i, int clr)
     return v != 0 && (v < t || (v == t && j < i));
 }
 
-/* One bakery node: seat i of the w slots at `slots`. Returns 1 if it waited. */
-static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats *st)
+/* Read the n lines ls[] into v[] (one batch where the backend batches). With mode_l
+ * (REACTIVE's bakery mode), also read `mode` into *mode_out, ordered after them: in
+ * the same batch, last (ncl_uc_load_many_ordered: ncl_fence_ll between the loads),
+ * or, if `mode` is in the other region (split layout), by a separate load after the
+ * batch. ls[] and v[] need room for n + 1 entries. */
+static void bak_read(ncl_line_t **ls, int n, uint64_t *v, ncl_line_t *mode_l, uint64_t *mode_out)
+{
+    if (!mode_l) {
+        ncl_uc_load_many(ls, n, v);
+        return;
+    }
+    if (NCL_UNLIKELY(ncl_debug_react & 256)) {
+        /* UNSAFE: `mode` before the slots, so it can predate the release that
+         * admits us; ncl_debug_mode_delay widens the gap. */
+        *mode_out = ncl_uc_load(mode_l);
+        if (ncl_debug_mode_delay)
+            ncl_lat_spin_cycles(ncl_debug_mode_delay);
+        if (n > 0)
+            ncl_uc_load_many(ls, n, v);
+        return;
+    }
+    if (n > 0 && ncl_meta_cached(mode_l) == ncl_meta_cached(ls[0])) {
+        ls[n] = mode_l;
+        ncl_uc_load_many_ordered(ls, n + 1, v);
+        *mode_out = v[n];
+        return;
+    }
+    if (n > 0)
+        ncl_uc_load_many(ls, n, v);
+    ncl_fence_ll();
+    *mode_out = ncl_uc_load(mode_l);
+}
+
+/* One bakery node: seat i of the w slots at `slots`. Returns 1 if it waited.
+ * mode_l (REACTIVE, flat bakery mode): read `mode` in the batch that admits us, after
+ * the slot reads (bak_read); the value is in *mode_out. Why fresh enough: a switch
+ * into or out of bakery mode is made by a bakery holder (or one that takes the bakery
+ * before storing `mode`), which stores `mode` before releasing its slot. Every
+ * blocker we clear is cleared by a read of its slot ordered before our `mode` read:
+ * seen released (0 or a new value), or seen choosing again / with a larger ticket,
+ * i.e. its next doorway started after our ticket was visible, so it waits for us
+ * and its `mode` store comes after our release. NOT model-checked. */
+static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats *st,
+                         ncl_line_t *mode_l, uint64_t *mode_out)
 {
     const int P = w;
-    ncl_line_t *ls[NCL_MAX_PARTICIPANTS];
+    ncl_line_t *ls[NCL_MAX_PARTICIPANTS + 1];
     int idx[NCL_MAX_PARTICIPANTS];
-    uint64_t v[NCL_MAX_PARTICIPANTS];
+    uint64_t v[NCL_MAX_PARTICIPANTS + 1];
     unsigned char clr[NCL_MAX_PARTICIPANTS]; /* classic rule: seen not choosing */
     int n = 0;
     for (int j = 0; j < P; j++)
@@ -1608,7 +1719,7 @@ static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats 
         ncl_lat_spin_cycles(ncl_debug_bakery_delay); /* widen the doorway */
     ncl_uc_store(&slots[i], t);                  /* round 3 */
     ncl_fence();                                      /* ticket visible before the reads */
-    ncl_uc_load_many(ls, n, v);                       /* round 4 */
+    bak_read(ls, n, v, mode_l, mode_out);              /* round 4 (+ mode) */
 
     /* Keep the blockers, with the value last seen. */
     int m = 0, saw_choosing = 0;
@@ -1661,7 +1772,7 @@ static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats 
             ncl_backoff(&bo);
         }
         NCL_STAT(st->bak_rescans++);
-        ncl_uc_load_many(ls, m, v);
+        bak_read(ls, m, v, mode_l, mode_out);
         int m2 = 0;
         for (int k = 0; k < m; k++) {
             if (bak_blocks(v[k], idx[k], t, i, clr[k])) {
@@ -1703,7 +1814,7 @@ static int bakery_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
     for (int l = 0; l < b->bak_levels; l++, e /= b->bak_k) {
         int w, seat;
         ncl_line_t *slots = bak_node(b, l, e, &w, &seat);
-        waited |= bak_node_lock(slots, w, seat, st);
+        waited |= bak_node_lock(slots, w, seat, st, NULL, NULL);
     }
     ncl_fence_acq(); /* lock acquired (by a load) before critical-section accesses */
     return waited ? NCL_PATH_BAKERY_WAIT : NCL_PATH_BAKERY_FAST;
