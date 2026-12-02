@@ -221,24 +221,32 @@ below; `--wait owner` = design §3.3 as first specified):
 - **Announce:** the announce word (word 0 of node j's `announce[]` line) holds a fresh
   per-node sequence number `s` (`ncl_local_lock.ann_seq`, never 0) instead of 1.
 - **Release:** `pick_waiter` also returns the word it read (`ncl_uc_scan_first_v`). After
-  `owner = j`, the releaser fences and stores `s` into word 1 of j's line (the grant).
+  `owner = j`, the releaser fences and stores `s` into j's grant line (`grant[j]`, a line
+  of its own in the lock's meta block; until 2026-12-02 word 1 of j's announce line).
   The fence is full when the line is cached (split scan region, cached-flush), because a
   `clwb`/`clflushopt` writeback is not ordered after an earlier UC store. It is a
   store-store fence when the line is uncached.
-- **Wait:** poll word 1 of the own line until it equals `s`. After `NCL_OWNER_RECHECK`
+- **Wait:** poll the own grant line until it equals `s`. After `NCL_OWNER_RECHECK`
   (16) polls, and then after twice as many each time (16, 32, 64, ...), also read
   `owner`: FREE = missed announcement (back through the gate, as before), me = handoff.
   So a wait costs O(log wait) owner loads, and a miss is noticed within twice the time
   already waited. The first version re-read every 16th poll. On the CXL host that rebuilt
   the hot spot whenever waits were long: Lamport at 32 nodes made 25-32 owner loads per
   acquisition and gained nothing.
-- **Grant before clear:** a waiter that learns of its handoff from `owner` (in the gate or
-  on a recheck) waits for its grant before clearing its announce (`grant_waits`).
-- **Order of writes to the shared line:** the waiter's announce, the releaser's read of
-  it, the releaser's grant, the waiter's read of the grant, the waiter's clear. No two
-  stores to the line overlap, so on the split layout neither node's whole-line writeback
-  can clobber the other word. The releaser's copy is current: it read the line after an
-  invalidate, and the waiter does not write it until it sees the grant.
+- **Separate grant line (2026-12-02).** The grant used to be word 1 of the waiter's
+  announce line, making it a two-writer line. The argument for that was causal order:
+  the waiter's announce, the releaser's read of it, the releaser's grant, the waiter's
+  read of the grant, the waiter's clear, so no two stores to the line overlap, and a
+  waiter that learns of its handoff from `owner` waits for its grant before clearing
+  (`grant_waits`). That argument assumes a line writeback becomes visible all at once.
+  CXL does not promise 64-byte write atomicity, and the emulator writes a line back word
+  by word: a releaser could read the new announce word, grant, and have the rest of the
+  waiter's writeback (its stale copy of word 1) land on top. The handoff was lost and
+  every node waited (`kv_emu_split_handoff_affinity` hung about 1 run in 10;
+  `--emu-wb-tear` makes it near-certain, ctest `emu_line_wb_tear_detects_shared_grant`).
+  Now each node's grant is a line of its own (`grant[P]`, meta region), written only by
+  the lock's successive holders, and the announce line has one writer; the grant wait is
+  no longer needed (kept for `--debug-grant-line`, which restores the old layout).
 - **Stale grants:** a grant from an earlier acquisition holds an older sequence number
   and is ignored.
 - **Cost:** one more metadata store per cross-node handoff, plus a fence. In exchange, the
@@ -282,7 +290,7 @@ default `all` since the CXL measurements (`docs/cxl_results.md`): it never lost 
 checked strictly. `--ho none` restores the original §3.3 path. Gate algorithms only.
 
 - **`grant`**: `owner` holds only FREE or HELD (`OWNER_HELD`, never a node), and a handoff
-  is the grant store into the waiter's announce line alone. The gate takes only a FREE
+  is the grant store into the waiter's grant line alone. The gate takes only a FREE
   lock; `owner == me` no longer means anything. A release that finds no waiter stores
   FREE, as before. Needs `--wait own`. Safety: `owner` stays HELD across a handoff, so
   no gate user can take the lock while the grantee holds it; a releaser grants or stores

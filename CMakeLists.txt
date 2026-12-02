@@ -482,29 +482,46 @@ foreach(m phase1 local handoff)
 endforeach()
 add_test(NAME mixalgs_rejects_hybrid COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a hybrid -b emu --mix-algs)
 set_tests_properties(mixalgs_rejects_hybrid PROPERTIES WILL_FAIL TRUE)
-# Full-line writeback of cached metadata (the emulator's default, as hardware):
-# the two-writer announce line (waiter's announce + releaser's grant) is safe
-# only because a waiter that learned of its handoff from `owner` waits for the
-# grant before clearing its announce (design §2, §5). --grant-delay widens that
-# window (otherwise reached ~once per 10^5 handoffs). With the wait: PASS, at
-# the acquire (--ho none) and at the release (--ho clear,skip). Without it
-# (--debug-no-grant-wait): the releaser's late full-line writeback resurrects
-# the cleared announce: stale_announce (--ho none) or, at the release (clear),
-# a lock granted to a node that is not waiting, a hang the watchdog catches -> FAIL. The old word-only model
-# (--emu-word-wb) cannot express the overwrite and passes the broken protocol.
+# Full-line writeback of cached metadata (the emulator's default, as hardware).
+# Under --wait own each waiter's grant word has a line of its own (meta region), so
+# every cached metadata line has one writer. --debug-grant-line restores the old
+# layout, the grant in word 1 of the waiter's announce line (a two-writer line):
+# (1) It is safe only if a waiter that learned of its handoff from `owner` waits for
+#     the grant before clearing its announce (design §2, §5). --grant-delay widens
+#     that window (otherwise reached ~once per 10^5 handoffs). With the wait: PASS, at
+#     the acquire (--ho none) and at the release (--ho clear,skip). Without it
+#     (--debug-no-grant-wait): the releaser's late full-line writeback resurrects the
+#     cleared announce: stale_announce (--ho none) or, at the release (clear), a lock
+#     granted to a node that is not waiting, a hang the watchdog catches -> FAIL. The
+#     old word-only model (--emu-word-wb) cannot express the overwrite and passes.
+#     With grant lines of their own the same run passes (no wait needed).
+# (2) Even with the wait it needs 64-byte write atomicity, which CXL does not
+#     promise: --emu-wb-tear writes the stored word first and the rest of the line
+#     later, so a waiter's announce writeback overwrites a grant that landed in
+#     between with its stale copy: a lost handoff, every node waiting -> hang -> FAIL
+#     (kv_emu_split_handoff_affinity hung ~1 run in 10 this way without the delay).
 foreach(ho none clear,skip)
   string(REPLACE "," "" hn ${ho})
   add_test(NAME emu_line_wb_grant_wait_${hn}
-    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -U split -n 4 -t 2 -l 1 -i 3000 -M handoff --ho ${ho} -K 1 --grant-delay 50000 --timeout 60)
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -U split -n 4 -t 2 -l 1 -i 3000 -M handoff --ho ${ho} -K 1 --grant-delay 50000 --debug-grant-line --timeout 60)
   add_test(NAME emu_line_wb_detects_no_grant_wait_${hn}
-    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -U split -n 4 -t 2 -l 1 -i 3000 -M handoff --ho ${ho} -K 1 --grant-delay 50000 --debug-no-grant-wait --timeout 5)
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -U split -n 4 -t 2 -l 1 -i 3000 -M handoff --ho ${ho} -K 1 --grant-delay 50000 --debug-grant-line --debug-no-grant-wait --timeout 5)
   set_tests_properties(emu_line_wb_detects_no_grant_wait_${hn} PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME emu_line_wb_grant_line_no_wait_${hn}
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -U split -n 4 -t 2 -l 1 -i 3000 -M handoff --ho ${ho} -K 1 --grant-delay 50000 --debug-no-grant-wait --timeout 60)
 endforeach()
 add_test(NAME emu_word_wb_misses_no_grant_wait
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -U split -n 4 -t 2 -l 1 -i 3000 -M handoff --ho none -K 1 --grant-delay 50000 --debug-no-grant-wait --emu-word-wb --timeout 60)
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -U split -n 4 -t 2 -l 1 -i 3000 -M handoff --ho none -K 1 --grant-delay 50000 --debug-grant-line --debug-no-grant-wait --emu-word-wb --timeout 60)
 add_test(NAME emu_word_wb_rejects_uniform
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -M handoff --emu-word-wb)
-set_tests_properties(emu_word_wb_rejects_uniform PROPERTIES WILL_FAIL TRUE)
+add_test(NAME emu_line_wb_tear_grant_line
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -U split -n 4 -t 2 -l 1 -i 20000 -M handoff -K 1 --emu-wb-tear 50000 --timeout 60)
+add_test(NAME emu_line_wb_tear_detects_shared_grant
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -U split -n 4 -t 2 -l 1 -i 50000 -M handoff -K 1 --emu-wb-tear 50000 --debug-grant-line --timeout 40)
+add_test(NAME emu_wb_tear_rejects_uniform
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b emu -M handoff --emu-wb-tear 1000)
+set_tests_properties(emu_word_wb_rejects_uniform emu_line_wb_tear_detects_shared_grant
+  emu_wb_tear_rejects_uniform PROPERTIES WILL_FAIL TRUE)
 # Anderson-Kim fast path (-a ak): as published (-F always) and the fairness
 # variant (default); -m runs it with P = all threads (Obstacle[]/indx over P);
 # -d 2000 stretches the windows the Obstacle mechanism guards.

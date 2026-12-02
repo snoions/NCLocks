@@ -2,6 +2,7 @@
 #include "harness.h"
 
 #include <stdatomic.h>
+#include <sys/prctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +96,12 @@ int harness_check(int argc, char **argv, const char *prog)
         return -1;
     }
     harness.tag = fingerprint(argc, argv);
+#ifdef PR_SET_PTRACER
+    /* Debugging hangs: with yama ptrace_scope = 1 only ancestors may attach, and the
+     * nodes are the launcher's children. NCL_PTRACE_ANY=1 lets gdb / eu-stack attach. */
+    if (getenv("NCL_PTRACE_ANY"))
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
     return 0;
 }
 

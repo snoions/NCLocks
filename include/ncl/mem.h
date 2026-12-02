@@ -131,6 +131,9 @@ struct ncl_mem {
     int debug_skip_meta_wb;  /* DEBUG: split scan stores not written back */
     int debug_skip_meta_inv; /* DEBUG: split scan loads not invalidated first */
     int emu_word_wb;         /* EMU split: write back only the stored word (see store) */
+    uint64_t emu_wb_tear_cycles; /* EMU split, DEBUG: spin between the words of a line
+                                    writeback (a torn line write; CXL does not promise
+                                    64-byte atomicity) */
     size_t meta_size;
     size_t data_size;
     uint32_t dev_lat_ns;
@@ -341,6 +344,12 @@ static inline void ncl_uc_store_w(ncl_line_t *l, int k, uint64_t v)
         if (NCL_UNLIKELY(ncl_mem.debug_skip_meta_wb) && ncl_mem.split)
             return;
         if (ncl_mem.backend == NCL_BACKEND_EMU) {
+            if (NCL_UNLIKELY(ncl_mem.emu_wb_tear_cycles)) {
+                /* Torn line write: the stored word lands first, the node's copy of
+                 * the rest of the line only after a delay. */
+                atomic_store_explicit(ncl__emu_dev_w(l, k), v, memory_order_relaxed);
+                ncl_lat_spin_cycles(ncl_mem.emu_wb_tear_cycles);
+            }
             for (int j = 0; j < NCL_LINE_WORDS; j++) {
                 if (j != k && ncl_mem.emu_word_wb)
                     continue;

@@ -49,6 +49,8 @@ struct ncl_local_lock {
     int handoffs;        /* consecutive local handoffs in the current run */
     ncl_line_t *owner;    /* HANDOFF: uncached owner word (0 = FREE, node+1) */
     ncl_line_t *announce; /* HANDOFF: announce[P], one line per node (scan region) */
+    ncl_line_t *grant;    /* HANDOFF, WAIT_OWN: grant[P], one line per node (meta region;
+                             NULL with debug_grant_line: word 1 of announce[j]) */
     int pw_next;          /* HANDOFF, pick_policy: next announce[] slot to probe */
     int acq_contended;    /* HANDOFF: this global acquisition waited or got a handoff */
     uint64_t ann_seq;     /* HANDOFF, WAIT_OWN: last announce sequence number (word 0) */
@@ -79,13 +81,33 @@ static size_t handoff_lines(const struct ncl_sys_cfg *c, int P)
         return 0;
     if (c->alg == NCL_ALG_SERVER)
         return ncl_srv_chain_lines(c); /* succ[] ring */
-    return 1; /* owner */
+    /* owner, and with --wait own grant[P]: each waiter's grant word on a line of its own.
+     * It used to be word 1 of the waiter's announce line; that line then had two writers,
+     * and a waiter's announce writeback that lands word by word (CXL does not promise
+     * 64-byte write atomicity) can overwrite a grant written between its words with its
+     * stale copy: a lost handoff, every node waiting (kv_emu_split_handoff_affinity hung
+     * ~1 run in 10 on emu, which writes a line back word by word). */
+    return 1 + (c->handoff_wait == NCL_WAIT_OWN && !c->debug_grant_line ? (size_t)P : 0);
 }
 static size_t handoff_scan_lines(const struct ncl_sys_cfg *c, int P)
 {
     if (c->mode != NCL_MODE_HANDOFF || c->alg == NCL_ALG_SERVER)
         return 0;
     return (size_t)P; /* announce[] */
+}
+/* The grant word of participant j (WAIT_OWN). */
+static ncl_line_t *grant_line(struct ncl_local_lock *L, int j)
+{
+    return L->grant ? &L->grant[j] : &L->announce[j];
+}
+static int grant_word(const struct ncl_local_lock *L) { return L->grant ? 0 : 1; }
+static uint64_t grant_load(struct ncl_local_lock *L, int j)
+{
+    return ncl_uc_load_w(grant_line(L, j), grant_word(L));
+}
+static void grant_store(struct ncl_local_lock *L, int j, uint64_t v)
+{
+    ncl_uc_store_w(grant_line(L, j), grant_word(L), v);
 }
 #define OWNER_FREE 0ull
 /* HANDOFF_OPTS GRANT: owner value while held (never equal to a node + 1). */
@@ -207,6 +229,10 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
     }
     if (c->pick_policy != NCL_PICK_ADAPTIVE && c->pick_policy != NCL_PICK_SCAN) {
         fprintf(stderr, "ncl: bad pick_policy %d\n", c->pick_policy);
+        return -1;
+    }
+    if (c->emu_wb_tear_ns && !(c->backend == NCL_BACKEND_EMU && c->meta_split)) {
+        fprintf(stderr, "ncl: --emu-wb-tear applies to -b emu -U split only\n");
         return -1;
     }
     if (c->emu_word_wb && !(c->backend == NCL_BACKEND_EMU && c->meta_split)) {
@@ -688,6 +714,7 @@ int ncl_node_attach(int node_id)
     ncl_mem.debug_skip_meta_wb = cfg.debug_skip_meta_wb;
     ncl_mem.debug_skip_meta_inv = cfg.debug_skip_meta_inv;
     ncl_mem.emu_word_wb = cfg.emu_word_wb;
+    ncl_mem.emu_wb_tear_cycles = ncl_ns_to_cycles(cfg.emu_wb_tear_ns);
     {
         struct ncl_data_cfg dc = {.precise = cfg.precise_data,
                                   .skip_wb = cfg.debug_skip_data_wb,
@@ -713,6 +740,9 @@ int ncl_node_attach(int node_id)
         if (cfg.mode == NCL_MODE_HANDOFF && !is_server()) {
             local[l].owner = mb + hdr->base_lines;
             local[l].announce = sb + hdr->base_scan;
+            local[l].grant = cfg.handoff_wait == NCL_WAIT_OWN && !cfg.debug_grant_line
+                                 ? mb + hdr->base_lines + 1
+                                 : NULL;
             local[l].pw_next = (node_id + 1) % hdr->participants;
         }
         ncl_data_ctx_init(&local[l].dc, d[l].data_len ? ncl_data_ptr(d[l].data_off) : NULL,
@@ -841,7 +871,7 @@ static int handoff_acquire(struct ncl_local_lock *L, int me, struct ncl_base_sta
             check_owner(o);
             if (!grant && o == mine) {
                 NCL_STAT(h->wait_handoffs++);
-                need_grant = own;
+                need_grant = own && !L->grant;
                 L->acq_contended = 1;
                 path = NCL_PATH_GLOBAL_HANDOFF;
                 goto acquired;
@@ -874,7 +904,7 @@ static int handoff_acquire(struct ncl_local_lock *L, int me, struct ncl_base_sta
                 ncl_base_unlock(&L->base, me, gpath, bst);
                 if (o == mine) {
                     NCL_STAT(h->gate_handoffs++);
-                    need_grant = own;
+                    need_grant = own && !L->grant;
                     L->acq_contended = 1;
                     path = NCL_PATH_GLOBAL_HANDOFF;
                 } else {
@@ -909,7 +939,7 @@ static int handoff_acquire(struct ncl_local_lock *L, int me, struct ncl_base_sta
              * were long (Lamport at 32 nodes, docs/cxl_results.md). */
             if (own) {
                 NCL_STAT(h->grant_polls++);
-                if (ncl_uc_load_w(ann, 1) == aval) {
+                if (grant_load(L, me) == aval) {
                     NCL_STAT(h->wait_handoffs++);
                     L->acq_contended = 1;
                     path = NCL_PATH_GLOBAL_HANDOFF;
@@ -925,7 +955,7 @@ static int handoff_acquire(struct ncl_local_lock *L, int me, struct ncl_base_sta
                     NCL_STAT(h->wait_handoffs++);
                     L->acq_contended = 1;
                     path = NCL_PATH_GLOBAL_HANDOFF;
-                    need_grant = own;
+                    need_grant = own && !L->grant;
                     goto acquired;
                 }
                 if (o == OWNER_FREE) {
@@ -953,14 +983,15 @@ acquired:
         ncl_fence(); /* ownership observed before the CS */
     } else {
         if (need_grant && !cfg.debug_no_grant_wait) {
-            /* The releaser that set owner = us stores our grant next (owner,
-             * fence, grant). Wait for it before clearing the announce: the two
-             * share a line, and on a cached scan region a whole-line writeback
-             * of its grant must not land after our clear (it would resurrect
-             * the announce). Short: the grant store follows the owner store. */
+            /* debug_grant_line only (need_grant is 0 with grant lines of their
+             * own): the releaser that set owner = us stores our grant next
+             * (owner, fence, grant). Wait for it before clearing the announce:
+             * the two share a line, and on a cached scan region a whole-line
+             * writeback of its grant must not land after our clear (it would
+             * resurrect the announce). Short: the grant follows the owner store. */
             unsigned n = 0;
             NCL_STAT(h->grant_waits++);
-            while (ncl_uc_load_w(ann, 1) != aval)
+            while (grant_load(L, me) != aval)
                 ncl_spin_wait(&n);
         }
         ncl_fence(); /* ownership observed before the CS and the clear below */
@@ -988,7 +1019,7 @@ static void handoff_release(struct ncl_local_lock *L, int me)
              * our clear. Long since done by now, in practice. */
             unsigned n = 0;
             NCL_STAT(h->grant_waits++);
-            while (ncl_uc_load_w(ann, 1) != L->ann_val)
+            while (grant_load(L, me) != L->ann_val)
                 ncl_spin_wait(&n);
             L->need_grant = 0;
         }
@@ -1019,7 +1050,7 @@ static void handoff_release(struct ncl_local_lock *L, int me)
          * through the fence above, the data). Our copy of w's line is
          * current: we read it after an invalidate (or in the snapshot), and
          * w writes it only after seeing this grant. */
-        ncl_uc_store_w(&L->announce[w], 1, seq);
+        grant_store(L, w, seq);
         NCL_STAT(h->handoffs_sent++);
     } else if (w >= 0) {
         ncl_uc_store(L->owner, (uint64_t)w + 1); /* handoff = one 8-byte store */
@@ -1034,11 +1065,11 @@ static void handoff_release(struct ncl_local_lock *L, int me)
              * an invalidate, and w writes it only after seeing this grant. */
             if (NCL_UNLIKELY(ncl_debug_grant_delay))
                 ncl_lat_spin_cycles(ncl_debug_grant_delay);
-            if (ncl_meta_cached(&L->announce[w]))
+            if (ncl_meta_cached(grant_line(L, w)))
                 ncl_fence();
             else
                 ncl_fence_ss();
-            ncl_uc_store_w(&L->announce[w], 1, seq);
+            grant_store(L, w, seq);
         }
     } else {
         ncl_uc_store(L->owner, OWNER_FREE);

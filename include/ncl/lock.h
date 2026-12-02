@@ -204,9 +204,15 @@ struct ncl_sys_cfg {
                                 ncl_handoff_stats.stale_announce; ncl_stress sets it) */
     int debug_precise;       /* PRECISE, DEBUG: 1 = no refresh on local handoffs, 2 = no
                                 writeback of dirty lines before invalidating them */
-    int debug_no_grant_wait; /* handoff, --wait own: clear the announce without waiting
-                                for a grant still on its way (unsafe with full-line
-                                writeback of the announce line) */
+    int debug_no_grant_wait; /* handoff, --wait own, debug_grant_line: clear the announce
+                                without waiting for a grant still on its way (unsafe with
+                                full-line writeback of the announce line) */
+    int debug_grant_line;    /* handoff, --wait own, DEBUG: the grant in word 1 of the
+                                waiter's announce line (the old layout: a two-writer line,
+                                unsafe without 64-byte write atomicity) instead of a line
+                                of its own */
+    unsigned emu_wb_tear_ns; /* EMU split, DEBUG: delay between the words of a cached
+                                metadata line writeback (ncl_mem.emu_wb_tear_cycles) */
     int retain;             /* 1: TOURNAMENT prefix retention (design §4g g1; Phase 1 and
                                LOCAL, needs the submutex): a per-node sweeper thread drops
                                kept levels (ncl_retain_poll_us, ncl_retain_lease_us) */

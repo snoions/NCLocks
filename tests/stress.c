@@ -267,9 +267,14 @@ static void usage(const char *argv0)
             "                DEBUG: split layout: skip scan-region writeback / invalidate\n"
             "  --emu-word-wb emu split: write back only the stored word of a cached metadata\n"
             "                line (old model; default: the node's whole line, as hardware)\n"
-            "  --debug-no-grant-wait  DEBUG: handoff --wait own without --ho grant: clear the\n"
-            "                announce without waiting for a grant still on its way (must FAIL\n"
-            "                on emu split with full-line writeback; see design.md §5)\n"
+            "  --debug-no-grant-wait  DEBUG: with --debug-grant-line, handoff --wait own without\n"
+            "                --ho grant: clear the announce without waiting for a grant still on\n"
+            "                its way (must FAIL on emu split with full-line writeback; design §5)\n"
+            "  --debug-grant-line  DEBUG: handoff --wait own: the grant in word 1 of the waiter's\n"
+            "                announce line (the old two-writer layout) instead of its own line\n"
+            "  --emu-wb-tear NS  DEBUG: emu split: spin between the words of a cached metadata\n"
+            "                line writeback (a torn line write; with --debug-grant-line, 2b must\n"
+            "                FAIL by a lost grant: hang, caught by --timeout)\n"
             "  --react U:D[:W] -a reactive: to the tournament when >= U of the last 16 global\n"
             "                acquisitions met another node, back when <= D of the last 64, after >= W\n"
             "                acquisitions on the tournament (default 12:4:64+t128:75+b16)\n"
@@ -357,6 +362,8 @@ int main(int argc, char **argv)
         {"emu-word-wb", no_argument, 0, 8},
         {"debug-no-grant-wait", no_argument, 0, 9},
         {"grant-delay", required_argument, 0, 10},
+        {"debug-grant-line", no_argument, 0, 37},
+        {"emu-wb-tear", required_argument, 0, 38},
         {"mix-algs", no_argument, 0, 11},
         {"hot-probe", no_argument, 0, 30},
         {"hot", required_argument, 0, 31},
@@ -463,6 +470,8 @@ int main(int argc, char **argv)
         case 8: cfg.emu_word_wb = 1; break;
         case 9: cfg.debug_no_grant_wait = 1; break;
         case 10: grant_delay_ns = (unsigned)atoi(optarg); break;
+        case 37: cfg.debug_grant_line = 1; break;
+        case 38: cfg.emu_wb_tear_ns = (unsigned)atoi(optarg); break;
         case 11: cfg.alg_per_lock = 1; break;
         case 13: ncl_debug_react = atoi(optarg); break;
         case 14: lamport_delay_ns = (unsigned)atoi(optarg); break;

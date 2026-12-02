@@ -27,7 +27,9 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
     other nodes wrote, as hardware does (`--emu-word-wb`: the stored word only).
     `ncl_stress` checks the 2b announce invariant (`stale_announce`); `--grant-delay` and
     `--debug-no-grant-wait` show it catches the two-writer announce-line hazard
-    (design.md §5). Use it to check correctness.
+    (design.md §5) with `--debug-grant-line` (the old layout: grant in the announce line),
+    and `--emu-wb-tear NS` (stored word first, rest of the line later: a torn line write)
+    that the old layout loses grants. Use it to check correctness.
   - Multi-line metadata reads (scans, server poll) go through `ncl_uc_load_many` /
     `ncl_uc_scan_first`: batched on cached-flush (all flushes, one mfence, parallel loads;
     scans probe the first, hinted slot alone first: `-Q probe`, default; `batch`, `serial`), serial with early exit elsewhere. Loads within a batch are
@@ -124,7 +126,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   predecessor in a per-lock `succ[]` ring, and the holder passes the lock by writing the
   successor's grant slot (REL to the server only when it finds none; hint bit in the grant,
   `-X scan` = always read; window `-R`, default 4N). (e) is rejected. Gate waiters
-  poll a grant word in their own announce line (`--wait own`, default) instead of the shared
+  poll a grant line of their own (`grant[P]`, meta region; `--wait own`, default) instead of the shared
   `owner` (`--wait owner`; a hot spot on CXL, `docs/cxl_results.md`), re-reading `owner`
   after 16, 32, 64, ... polls. `--ho grant,clear,skip|all|none` (default all that apply) shortens the
   handoff path: grant-only handoff with `owner` FREE/HELD, announce cleared at release,
