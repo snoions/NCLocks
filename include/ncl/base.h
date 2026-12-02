@@ -115,6 +115,10 @@ struct ncl_base {
                           (0 = ncl_react_dwell) */
     unsigned rx_rn;    /* REACTIVE, holder, rate trigger: Lamport acquisitions in the window */
     unsigned rx_rsum;  /* REACTIVE, holder, rate trigger: their retries (<= 15 each) */
+    unsigned rx_tn;    /* REACTIVE, holder, latency trigger: Lamport acquisitions in the window */
+    uint64_t rx_tsum;  /* REACTIVE, holder, latency trigger: their slow time (ns) */
+    uint64_t rx_tns;   /* REACTIVE, holder, latency trigger: tournament acquisition time (EWMA,
+                          ns; 0 = not measured yet, use the node's) */
     uint64_t rx_cost;  /* REACTIVE, holder, ncl_react_cost: contention events (Lamport retries +
                           slow paths, capped at 15) per global acquisition, 4 bits each, last 16 */
     unsigned rx_n;     /* REACTIVE, holder: global acquisitions in the current mode */
@@ -194,6 +198,10 @@ struct ncl_base_stats {
     uint64_t react_down;  /* REACTIVE: switched tournament -> Lamport */
     uint64_t react_stale; /* REACTIVE: acquired the wrong mode's lock, retried */
     uint64_t react_slow_mode_reads; /* REACTIVE: mode re-reads after a Lamport slow-path success */
+    uint64_t react_slow_ns;   /* REACTIVE latency trigger: Lamport time from first contention to return */
+    uint64_t react_lam_acqs;  /* REACTIVE latency trigger: Lamport-mode global acquisitions */
+    uint64_t react_tour_ns;   /* REACTIVE latency trigger: tournament-mode acquisition time */
+    uint64_t react_tour_acqs; /* REACTIVE latency trigger: tournament-mode acquisitions timed */
     uint64_t bak_choosing_seen; /* BAKERY: a blocker was in its doorway (choosing) when read */
     uint64_t bak_pred_polls;    /* BAKERY: loads of the predecessor's slot while waiting */
     uint64_t bak_rescans;       /* BAKERY: batched re-reads of the remaining blockers */
@@ -353,13 +361,26 @@ extern int ncl_react_rate_scale;
  * on Lamport, and the lock oscillates (300-1500 switches per second); tournament-mode
  * contention does not predict Lamport's. */
 extern int ncl_react_backoff; /* K; 0 = off */
+/* Latency trigger (suffix "+tA:F", e.g. "12:4:64+t128:75+b16"), a third up trigger: over
+ * tumbling windows of A Lamport-mode acquisitions (16..4096), a node sums its Lamport
+ * slow time (from the first contention seen, a retry or the slow path, to the return;
+ * uncontended acquisitions are not timed) and switches up when the mean per acquisition
+ * is >= F% (1..1000) of the lock's tournament acquisition time, an EWMA this node keeps
+ * whenever it acquires the lock in tournament mode (falling back to the node's EWMA
+ * over all locks; no trigger before any tournament acquisition was timed). Reason
+ * (docs/cxl_results.md, 2026-12-01 23:43): at 32x2 L=64 Lamport takes the fast path on
+ * 92% of acquisitions (median 2.4 us) but its retries cost ~110-165 us each, mean 26-51 us
+ * vs the tournament's 8.5 us; at L=256 the retry rate is similar (0.16 vs 0.22) but a retry
+ * costs ~10 us, mean 4.2 us. Neither the bit count nor the retry rate separates the two;
+ * the time does. Timing only (no protocol change); reactive remains not model-checked. */
+extern unsigned ncl_react_lat_win, ncl_react_lat_pct; /* 0: no latency trigger */
 #define NCL_REACT_DWELL_MAX 16384u
 extern int ncl_react_off; /* 1: never switch (modes stay as initialized) */
 /* REACTIVE metadata block layout (set before ncl_sys_create): 1 (default) =
  * [x][y][mode][tree] (Lamport's x, y at the offsets of a plain Lamport block),
  * 0 = [mode][x][y][tree]. */
 extern int ncl_react_layout;
-/* "[c]U:D[:W][+rA:T[n]][+b[K]]" -> ncl_react_cost/up/down/dwell (W default 64), the rate
+/* "[c]U:D[:W][+rA:T[n]][+tA:F][+b[K]]" -> ncl_react_cost/up/down/dwell (W default 64), the rate
  * trigger and the down-switch backoff, or "off"; 0 or -1 (bad). */
 int ncl_react_parse(const char *s);
 /* The current setting in ncl_react_parse's syntax ("off", "12:4:64", "c4:4:64"). */

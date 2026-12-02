@@ -250,6 +250,27 @@ static int await_y_free(struct ncl_base *b)
 }
 
 uint64_t ncl_debug_lamport_delay = 0, ncl_debug_mode_delay = 0;
+static uint64_t mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* REACTIVE latency trigger (ncl_react_lat_win): Lamport slow time is timed from the
+ * first contention seen (a retry or the slow path) to the return. Nothing is timed
+ * on an uncontended acquisition. */
+static inline void lat_mark(uint64_t *ts)
+{
+    if (ncl_react_lat_win && !*ts)
+        *ts = mono_ns();
+}
+static inline void lat_done(uint64_t ts, struct ncl_base_stats *st)
+{
+    if (ts)
+        st->react_slow_ns += mono_ns() - ts;
+}
+
 int ncl_debug_react = 0;
 
 /* Returns the path, or -1 if the Lamport lock is RX_INVALID (REACTIVE: the
@@ -268,6 +289,7 @@ static int lamport_lock_x(struct ncl_base *b, int i, struct ncl_base_stats *st, 
 {
     const uint64_t me = (uint64_t)i + 1; /* 0 means empty */
     int slow = 0;
+    uint64_t ts = 0;
 start:
     ncl_uc_store(LAM_B(b, i), 1);
     ncl_fence_ss();
@@ -275,9 +297,12 @@ start:
     ncl_fence(); /* (1) x = me before reading y */
     uint64_t y = ncl_uc_load(LAM_Y(b));
     if (y != 0 && !(takeover && y == RX_INVALID)) {
+        lat_mark(&ts);
         ncl_uc_store(LAM_B(b, i), 0);
-        if ((y == RX_INVALID || await_y_free(b)) && !takeover)
+        if ((y == RX_INVALID || await_y_free(b)) && !takeover) {
+            lat_done(ts, st);
             return -1;
+        }
         NCL_STAT(st->lamport_retries++);
         st->contended++;
         st->retried++;
@@ -288,6 +313,7 @@ start:
     ncl_uc_store(LAM_Y(b), me);
     ncl_fence(); /* (2) y = me before reading x */
     if (ncl_uc_load(LAM_X(b)) != me) {
+        lat_mark(&ts);
         slow = 1;
         st->contended++;
         ncl_uc_store(LAM_B(b, i), 0);
@@ -298,8 +324,10 @@ start:
         for (int j = 0; (j = ncl_uc_scan_first(LAM_B(b, 0), b->P, j, b->P - j, -1, &nl)) >= 0; j++)
             await_eq(LAM_B(b, j), 0);
         if (ncl_uc_load(LAM_Y(b)) != me) {
-            if (await_y_free(b) && !takeover)
+            if (await_y_free(b) && !takeover) {
+                lat_done(ts, st);
                 return -1;
+            }
             NCL_STAT(st->lamport_retries++);
             st->retried++;
             goto start;
@@ -312,10 +340,12 @@ start:
             ncl_fence();
             ncl_uc_store(LAM_Y(b), RX_INVALID);
             ncl_fence();
+            lat_done(ts, st);
             return -1;
         }
     }
     ncl_fence(); /* lock acquired before critical-section accesses */
+    lat_done(ts, st);
     return slow ? NCL_PATH_LAMPORT_SLOW : NCL_PATH_LAMPORT_FAST;
 }
 
@@ -435,12 +465,6 @@ void ncl_tour_kept_lines(const struct ncl_base *b, int i, int kept, ncl_line_t *
         out[l - 1] = lvl_flag_other(b, i, l);
 }
 
-static uint64_t mono_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
 
 static void set_kept(struct ncl_base *b, int kept)
 {
@@ -1193,6 +1217,10 @@ unsigned ncl_react_rate_win = 0, ncl_react_rate_milli = 0;
 int ncl_react_rate_scale = 0;
 
 int ncl_react_backoff = 0;
+unsigned ncl_react_lat_win = 0, ncl_react_lat_pct = 0;
+/* Latency trigger: this node's tournament acquisition time over all locks (EWMA, ns),
+ * the reference for locks that have not been in tournament mode yet. */
+static _Atomic uint64_t rx_node_tns;
 
 int ncl_react_parse(const char *s)
 {
@@ -1201,7 +1229,7 @@ int ncl_react_parse(const char *s)
         return 0;
     }
     int cost = s[0] == 'c';
-    unsigned u, d, w = 64, ra = 0, rt = 0;
+    unsigned u, d, w = 64, ra = 0, rt = 0, ta = 0, tp = 0;
     int rs = 0, bo = 0;
     const char *plus = strchr(s, '+');
     for (const char *p = plus; p; p = strchr(p + 1, '+')) {
@@ -1216,6 +1244,15 @@ int ncl_react_parse(const char *s)
                     return -1;
                 bo = (int)kb;
             }
+        } else if (p[1] == 't' && !ta) {
+            char tok[32], extra = 0;
+            if (len >= sizeof tok)
+                return -1;
+            memcpy(tok, p, len);
+            tok[len] = 0;
+            if (sscanf(tok, "+t%u:%u%c", &ta, &tp, &extra) != 2 || ta < 16 || ta > 4096 ||
+                tp == 0 || tp > 1000)
+                return -1;
         } else if (p[1] == 'r' && !ra) {
             char tok[32], flag = 0, extra = 0;
             if (len >= sizeof tok)
@@ -1248,6 +1285,8 @@ int ncl_react_parse(const char *s)
     ncl_react_rate_milli = rt;
     ncl_react_rate_scale = rs;
     ncl_react_backoff = bo;
+    ncl_react_lat_win = ta;
+    ncl_react_lat_pct = tp;
     ncl_react_off = 0;
     return 0;
 }
@@ -1262,11 +1301,14 @@ const char *ncl_react_describe(char *buf, size_t n)
     if (ncl_react_rate_win)
         snprintf(rate, sizeof rate, "+r%u:%u%s", ncl_react_rate_win, ncl_react_rate_milli,
                  ncl_react_rate_scale ? "n" : "");
+    char lat[24] = "";
+    if (ncl_react_lat_win)
+        snprintf(lat, sizeof lat, "+t%u:%u", ncl_react_lat_win, ncl_react_lat_pct);
     char bo[16] = "";
     if (ncl_react_backoff)
         snprintf(bo, sizeof bo, "+b%d", ncl_react_backoff);
-    snprintf(buf, n, "%s%u:%u:%u%s%s", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
-             ncl_react_dwell, rate, bo);
+    snprintf(buf, n, "%s%u:%u:%u%s%s%s", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
+             ncl_react_dwell, rate, lat, bo);
     return buf;
 }
 /* Rate trigger: retries per window of ncl_react_rate_win Lamport acquisitions that
@@ -1315,11 +1357,12 @@ static void rx_lamport_epoch_end(struct ncl_base *b)
 static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
 {
     int m, path;
-    uint64_t c0, r0;
+    uint64_t c0, r0, s0, t0 = 0;
     for (;;) {
         m = b->rx_guess;
         c0 = st->contended;
         r0 = st->retried;
+        s0 = st->react_slow_ns;
         if (m == 0) {
             /* g1: give back kept levels first. A node waiting in Lamport holds its
              * submutex, so its sweeper cannot drop them, while a Lamport holder
@@ -1332,6 +1375,8 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
             b->rx_guess = 1;
         } else {
             path = NCL_PATH_TOURNAMENT;
+            if (ncl_react_lat_win)
+                t0 = mono_ns();
             if (ncl_retain) {
                 rx_tour_lock(b, i, st);
                 if (b->rx_seen == 1 || (ncl_debug_react & 2))
@@ -1349,6 +1394,15 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
     }
     b->rx_held = 1 << m;
     b->rx_inval = 0;
+    if (m == 1 && t0) {
+        /* Latency trigger's reference: this lock's tournament acquisition time. */
+        uint64_t dt = mono_ns() - t0;
+        b->rx_tns = b->rx_tns ? b->rx_tns - b->rx_tns / 16 + dt / 16 : dt;
+        uint64_t nt = atomic_load_explicit(&rx_node_tns, memory_order_relaxed);
+        atomic_store_explicit(&rx_node_tns, nt ? nt - nt / 16 + dt / 16 : dt, memory_order_relaxed);
+        st->react_tour_ns += dt;
+        st->react_tour_acqs++;
+    }
     if (m != b->rx_lastm) {
         /* Another node switched since our last acquisition: our history and
          * dwell count describe the other mode. */
@@ -1358,6 +1412,8 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_cost = 0;
         b->rx_rn = 0;
         b->rx_rsum = 0;
+        b->rx_tn = 0;
+        b->rx_tsum = 0;
         b->rx_n = 0;
         b->rx_lastm = m;
     }
@@ -1374,6 +1430,17 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
             b->rx_rsum = 0;
         }
     }
+    int lat_up = 0;
+    if (ncl_react_lat_win && m == 0) {
+        b->rx_tsum += st->react_slow_ns - s0;
+        st->react_lam_acqs++;
+        if (++b->rx_tn >= ncl_react_lat_win) {
+            uint64_t ref = b->rx_tns ? b->rx_tns : atomic_load_explicit(&rx_node_tns, memory_order_relaxed);
+            lat_up = ref && b->rx_tsum * 100 >= (uint64_t)ncl_react_lat_pct * ref * ncl_react_lat_win;
+            b->rx_tn = 0;
+            b->rx_tsum = 0;
+        }
+    }
     if (b->rx_n < 1000000)
         b->rx_n++;
     int to = m;
@@ -1381,7 +1448,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         ;
     else if (ncl_debug_react & 8)
         to = 1 - m;
-    else if (m == 0 && (rate_up ||
+    else if (m == 0 && (rate_up || lat_up ||
                         (ncl_react_cost ? nibble_sum(b->rx_cost) >= ncl_react_up
                                         : __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)))
         to = 1;
@@ -1422,6 +1489,8 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_cost = 0;
         b->rx_rn = 0;
         b->rx_rsum = 0;
+        b->rx_tn = 0;
+        b->rx_tsum = 0;
         b->rx_n = 0;
     }
     return path;

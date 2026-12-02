@@ -656,6 +656,12 @@ def reactup(d):
     out.append("mode switches per run (median)\n" + sw.round(0).to_string())
     ff = r.pivot_table(index=key, columns="variant", values="fast_frac", aggfunc="median")
     out.append("Lamport fast-path share of acquisitions (~ time in Lamport mode)\n" + ff.round(2).to_string())
+    if "react_tour_ns" in r.columns and (r.react_tour_ns > 0).any():
+        lt = r[r.react.astype(str).str.contains(r"\+t")]
+        for col, title in (("react_lam_slow_ns", "latency trigger: Lamport slow time per Lamport-mode acquisition (ns, median)"),
+                           ("react_tour_ns", "latency trigger: tournament acquisition time (ns, median)")):
+            p = lt.pivot_table(index=key, columns="variant", values=col, aggfunc="median")
+            out.append(title + "\n" + p.round(0).to_string())
     return "\n\n".join(out)
 
 

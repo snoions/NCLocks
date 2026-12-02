@@ -137,11 +137,11 @@
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive, the bakery, the 16-hottest
 #              map on g1+g2 and the candidate; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
-#   reactup    reactive's switch rules at each RUP_THR (default: 12:4:64 alone, with a long
-#              dwell, with the down-switch backoff +b[K], and backoff + rate trigger; the
-#              cost rule and the rate trigger alone were measured 2026-12-01 22:18 / 22:48),
+#   reactup    reactive's switch rules at each RUP_THR (default: 12:4:64 with the down-switch
+#              backoff +b16, alone and with the latency trigger +tA:F; the cost rule, the
+#              rate trigger and the backoff were measured 2026-12-01 22:18 / 22:48 / 23:43),
 #              with Lamport and the tournament; robust's locks cells. CSV columns react,
-#              react_switches
+#              react_switches, react_lam_slow_ns, react_tour_ns
 #   kvreactup  the same in the KV store (2a, ROB_KV_NT, ROB_KV_KEYS, L = 64 and 1024, workload
 #              A) with the Lamport map and the 16-hottest map as references
 #   g2bypass   cost of g2's root bypass (design §4g g2 (a)): the tournament with --hot-probe
@@ -222,7 +222,7 @@ ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
 # phases reactup, kvreactup: the bit-count rule alone, with a fixed long dwell, and with
 # the down-switch backoff (+b[K]: double a node's dwell when a Lamport epoch ends in a
 # switch up within K x 64 of its acquisitions), alone and with the rate trigger
-RUP_THR=${RUP_THR:-"12:4:64 12:4:256 12:4:64+b4 12:4:64+b16 12:4:64+b64 12:4:64+r128:220n+b16"}
+RUP_THR=${RUP_THR:-"12:4:64+b16 12:4:64+t128:50+b16 12:4:64+t128:75+b16 12:4:64+t128:100+b16 12:4:64+t64:75+b16"}
 ROB_KV_KEYS=${ROB_KV_KEYS:-"-d@uniform -z@0.99 -z@0.99@-F@0.9 -z@0.99@-F@0.9@--share@2:adj"}
 G2GRP_NT=${G2GRP_NT:-"16x3 32x2"}                # phase g2grp
 G2GRP_GROUPS=${G2GRP_GROUPS:-"1:adj 2:adj 2:far 2:ring 4:adj 4:far 8:adj all"} # phase g2grp

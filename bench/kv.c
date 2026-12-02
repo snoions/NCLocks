@@ -411,6 +411,9 @@ static void usage(const char *a0)
             "                (<= 15 each); up when their sum over the last 16 >= U\n"
             "                +rA:T[n] (suffix): also up when, over A Lamport acquisitions, retries\n"
             "                reach T/1000 per acquisition (n: T at 32 nodes, scaled by levels/N)\n"
+            "                +tA:F (suffix): also up when, over A Lamport acquisitions, the mean\n"
+            "                slow time (first retry or slow path to success) >= F%% of the lock's\n"
+            "                tournament acquisition time (EWMA, measured in tournament mode)\n"
             "                +b[K] (suffix): double a node's tournament dwell when a Lamport epoch\n"
             "                ends in a switch up within K*W of its acquisitions (K 16, cap 16384)\n"
             "  --full        conservative data maintenance (whole stripe) instead of precise\n"
@@ -756,7 +759,7 @@ int main(int argc, char **argv)
     double fair = nmax ? (double)nmin / (double)nmax : 1.0;
     double lh = tot->acquires ? (double)tot->local_handoffs / (double)tot->acquires : 0;
     double tf = tot->global_acq ? (double)tot->tour_acq / (double)tot->global_acq : 0;
-    char react[24] = "-";
+    char react[48] = "-";
     if (cfg.alg == NCL_ALG_REACTIVE)
         ncl_react_describe(react, sizeof react);
     const struct hist *hl = &tot->h[H_LOCK], *ho = &tot->h[H_OP];

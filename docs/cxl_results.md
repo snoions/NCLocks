@@ -1648,3 +1648,47 @@ above 10%). `12:4:64` alone and with the rate trigger `+rA:T[n]` (A = 128 or 256
   epoch ends quickly in an up switch (double the dwell, reset after a long Lamport epoch),
   with the old up rule. Control: a fixed long dwell (12:4:256).
 - Default unchanged (12:4:64).
+
+## Reactive down-switch backoff (`reactup`, `kvreactup`, 2026-12-01 23:43)
+
+`results/cxl_20261201_2343/`: commit f4740e3, cf + clwb, CXL node 2, 2 reps (1 s), 640 +
+256 runs, no errors, KV checks clean; rep spread median 0.7% / 0.8% (3 microbench cells
+above 10%, all `12:4:64` at 32x2 L=16, which flips between 0.17 and 0.56 of the
+tournament). `12:4:64` with the down-switch backoff `+b[K]` (K = 4, 16, 64), against a fixed
+long dwell (`12:4:256`) and the backoff combined with the rate trigger.
+
+| | 12:4:64 | 12:4:256 | +b4 | +b16 | +b64 | +r128:220n+b16 |
+|---|---|---|---|---|---|---|
+| microbench min / median, cells < 0.9 of 40 | 0.33 / 0.98, 5 | 0.33 / 0.98, 2 | 0.33 / 0.98, 2 | 0.33 / 0.98, 2 | 0.33 / 0.98, 2 | 0.66 / 0.98, 4 |
+| KV min / median, cells < 0.9 of 16 | 0.83 / 1.00, 2 | 0.79 / 0.99, 2 | 0.82 / 0.99, 2 | 0.82 / 1.00, 2 | 0.81 / 0.99, 3 | 0.78 / 0.99, 2 |
+
+- **The backoff fixes the oscillating cells.** 32x2 L=16 goes from 0.36 (2a) / 0.77 (P1)
+  to 0.96-0.99 at every K, with 16-32 switches per run instead of 134-332. 16x3 P1 L=64
+  goes from 0.77 to 0.95 (switches 1446 -> 505-528).
+- **The fixed dwell does the same.** `12:4:256` matches the backoff in every microbench
+  cell (32x2 L=16: 0.97; 16x3 P1 L=64: 0.92). This sweep has no phase changes, so it
+  cannot show the backoff's advantage: a lock that does not oscillate keeps the short
+  64-acquisition dwell and leaves the tournament soon after it cools.
+- **No regressions at K <= 16.** The risk cells hold: 8x3 L=64, where Lamport is best,
+  stays at 0.95 in both modes (Lamport share 0.85). KV affinity L=64 is 1.05-1.06 at
+  16x3 and 1.00 at 32x2. **K = 64 overshoots:** KV zipf+aff0.9 L=64 falls to 0.94 (16x3)
+  and 0.87 (32x2); the tournament share there rises from 0.08-0.14 to 0.33-0.46.
+- **32x2 L=64 is not oscillation; the earlier diagnosis (22:48) was wrong for this cell.**
+  It stays at 0.48 (2a) / 0.33 (P1) with every backoff setting and with `12:4:256`.
+  It switches 250-320 times per run over 64 locks: about 4 switches per lock in 1 s. Each
+  lock goes up at the start, comes down once after its dwell, and then stays on Lamport,
+  where the bit count rarely reaches 12 of 16. A Lamport-only run of this cell takes the
+  fast path on 92% of acquisitions with 0.22 retries per acquisition, yet runs at 0.40x
+  (2a) / 0.22x (P1) of the tournament. Every acquisition is slow at 32 nodes, including
+  uncontended ones, but few count as contended. Backoff needs an up switch to end the
+  Lamport epoch, and that never comes.
+- **Rate trigger + backoff** is the only variant that raises 32x2 L=64, to 0.79 / 0.66
+  (Lamport share 0.11-0.13). It over-promotes 32x2 L=256, which falls to 0.76-0.77 with
+  about 1000 switches per run. The rates are 0.22-0.29 vs 0.16 retries per acquisition,
+  too close for any threshold over 128-acquisition windows. Without the backoff (22:48),
+  this L=256 loss was 0.80-0.91; with it, wrong promotions are held longer.
+- **Verdict:** `+b16` is the candidate default. It matches `12:4:256` here and keeps the
+  short dwell for locks that do not oscillate. A sweep with phase changes would separate
+  the two. 32x2 L=64 needs a different up signal: retries and contended acquisitions do
+  not measure what Lamport costs at 32 nodes. Comparing measured acquisition latency in
+  each mode would.

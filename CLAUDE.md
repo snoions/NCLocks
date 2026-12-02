@@ -157,8 +157,13 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   the bit count, retries per Lamport acquisition >= T/1000 over windows of A, n = T at 32 nodes
   scaled by levels/N (neither fixed the 32x2 cells: they oscillate, the down rule sends
   them back to Lamport); suffix `+b[K]`: down-switch backoff, a node doubles its tournament
-  dwell when a Lamport epoch ends in a switch up within K x W of its acquisitions; sweep
-  phases `reactup`, `kvreactup`; default still 8:4:64 in the library, 12:4:64 in sweeps). Lamport's `y`
+  dwell when a Lamport epoch ends in a switch up within K x W of its acquisitions (fixes
+  the oscillating cells, as does a fixed dwell of 256; 32x2 L=64 does not oscillate: Lamport
+  looks uncontended there but its rare retries cost ~100 us each); suffix `+tA:F`: latency
+  trigger, up when the mean Lamport slow time (first retry or slow path to success, timed
+  only when contended) over A acquisitions is >= F% of the lock's tournament acquisition
+  time (EWMA kept in tournament mode; CSV columns `react_lam_slow_ns`, `react_tour_ns`);
+  sweep phases `reactup`, `kvreactup`; default still 8:4:64 in the library, 12:4:64 in sweeps). Lamport's `y`
   holds INVALID while the tournament is active, so a Lamport fast-path acquisition needs no
   `mode` read; a slow-path success re-reads `mode`, and a tournament acquisition reads it
   in the root's entry check, ordered after the root's flag and turn (`ncl_fence_ll`;
