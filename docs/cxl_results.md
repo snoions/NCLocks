@@ -2013,3 +2013,70 @@ against the best other variant:
   (k4) remains the choice where a few nodes share a lock; the plain three-mode reactive lock
   is the library default.
 
+
+## Skewed and phased access (`skew`, 2026-12-03 20:59)
+
+`results/cxl_20261203_2059/skew.csv`: commit 0146ccb, cf + clwb, CXL node 2, 2 reps (1 s), 768
+runs, no errors; rep spread of the dominant node's throughput median 1.7% (22 of 318 cells above
+10%, up to 71%: mostly reactive in Phase 1 at one lock, which settles in the bakery or the
+tournament mode from run to run). One node at a time is dominant (`ncl_bench --bg-rate`:
+it runs closed loop, the other nodes send Poisson background traffic, R req/s in total; part
+open: `--skew F` of `-r`); `--phase US:next|far` moves the role. Variants: Lamport, the
+tournament, the flat bakery, reactive (the three-mode default), tournament + g2 and react+g2
+(k4). Metric: the dominant node's throughput; background lock p99.
+
+**Static dominant node (part dom).** Reactive against the best variant, min / median: 2a 0.79
+/ 0.95, Phase 1 0.59 / 0.82 (react+g2: 0.79 / 0.93 and 0.52 / 0.83).
+
+| 16x3, k req/s (bg = background req/s) | Lamport | tour | bakery | react | tour+g2 | react+g2 |
+|---|---|---|---|---|---|---|
+| 2a, L=1, bg 0 / 100k / 400k | 1564 / 200 / 110 | 1482 / 1329 / 811 | 1640 / 1292 / 631 | 1657 / 1262 / 785 | 1562 / 1247 / 775 | 1658 / 1240 / 761 |
+| 2a, L=16, bg 0 / 100k / 400k | 789 / 776 / 695 | 399 / 400 / 386 | 846 / 830 / 802 | 785 / 768 / 677 | 959 / 428 / 382 | 786 / 758 / 673 |
+| P1, L=1, bg 0 / 100k / 400k | 260 / 2 / 2 | 127 / 109 / 40 | 296 / 202 / 14 | 249 / 133 / 39 | 312 / 110 / 40 | 258 / 106 / 36 |
+
+- **Lamport collapses under any background traffic at one lock** (2a: 200k -> 110k from 1.56M;
+  Phase 1: 2k, background p99 0.7-0.8 s, half to all of the open-loop arrivals unserved). Every
+  adaptive lock avoids it.
+- **The flat bakery collapses under heavy background in Phase 1** (bg 400k: 14k at 16 nodes,
+  6k at 32, background p99 ~0.5 s); the tournament and reactive keep 30-40k.
+- **Gap 1, Phase 1, one lock, light background (100k): the flat bakery is 1.5-1.9x reactive**
+  (16x3: 202k vs 133k; 32x2: 160k vs 94k), with the same background p99 (19-21 us vs 22-24 us).
+  Reactive runs in tournament mode for 72-99.9% of its acquisitions: it climbs Lamport ->
+  bakery -> tournament once (Lamport's contended acquisitions take 0.4-1.6 ms) and the +l rule
+  does not bring it back to the bakery, although the bakery is 1.8x faster there. At 32 nodes
+  the bakery mode is off by design (+k16). The phase part shows the same (P1: 0.54-0.89 of the
+  bakery at 16 nodes, 0.57-0.73 at 32). In 2a the tournament leads there instead, and reactive is
+  at 0.93-0.97.
+- **Gap 2, one dominant node over 16 locks without background: tournament + g2 is 1.2x**
+  (16x3 2a 959k vs 785k, 32x2 651k vs 517k; react+g2 = reactive): the known one-node-per-lock
+  gap (reactive stays in Lamport or bakery mode, so g1/g2 never engage). With any background
+  (100k) tournament + g2 drops to the tournament (428k vs bakery 830k) and reactive is at
+  0.88-0.99.
+- **Background latency in 2a at one lock** is the cohort cap's cost, as in the `mt` phase:
+  p99 92-230 us (bakery 92 us at 100k) against 19-24 us in Phase 1, for every lock but Lamport.
+
+**Moving dominant node (part phase, L=1, background 100k).** Reactive against the best variant,
+min / median: 2a 0.88 / 0.98, Phase 1 0.54 / 0.60 (gap 1 above).
+
+- **Adaptation is not the problem.** In 2a the dominant node's throughput over the first
+  eighth of a phase, relative to the phase's mean, is 0.91-1.00 for every lock at phases of
+  1 ms and longer; reactive and react+g2 are within 0.03 of the fixed tournament. At 100 us
+  phases every lock, fixed or adaptive, loses 15-20% of throughput (16x3 2a: tournament 1054-1100k
+  against 1252-1291k at longer phases) and runs at 0.4-0.7 in the first eighth: the cost of
+  moving the hot spot itself (the new node's first global acquisition, the old node's queued
+  local waiters), not of a policy lagging behind. Far moves cost no more than next moves.
+- In Phase 1 the first eighth of a 100 us phase runs at 2.1-2.6x the phase mean for every lock
+  but Lamport (1.0-1.15 at 1 ms); not explained yet.
+
+**Open loop (16x3, 2a, L=1; dominant share 0.5 / 0.9, static or moving every 1 ms to a far
+node).** Nothing is unserved except with Lamport (up to 90%). Dominant lock p99 at 1M req/s,
+share 0.9, moving: react+g2 56 us, tournament + g2 61, tournament 250, reactive 377, bakery 465;
+static: 34-43 us for all but Lamport. At 500k all but Lamport stay at 14-64 us.
+
+**Summary.** With one dominant node, the reactive default is at 0.95 (2a) of the best lock and
+adapts to a moving dominant node as fast as the fixed locks (1 ms phases: no measurable lag).
+Two gaps: in Phase 1 at one lock with light background, the flat bakery is up to 1.9x
+(reactive settles in tournament mode and +l does not return it to the bakery; at 32 nodes the
+bakery mode is off); and a single node cycling over many uncontended locks is 1.2x faster on
+tournament + g2 (the known g2 gap). With a moving dominant node in open loop at high load,
+react+g2 has the best tail (56 us p99 vs 377 us for plain reactive).
