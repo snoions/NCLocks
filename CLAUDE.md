@@ -222,7 +222,14 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   (sleep in the kernel). **Lock cost only:** lock state follows the non-coherent rules,
   program data is coherent and not maintained. `NCL_IP_EXE=name` keeps it inactive in
   other executables (run scripts). Report on stderr (`--stats FILE`). Test program
-  `ncl_ip_test`, ctests `ip_*`. PARSEC 3.0 (with SPLASH-2x) is in /scratch/simon/CXL/parsec.
+  `ncl_ip_test`, ctests `ip_*`. `--real`: real mutexes with the same thread placement (the
+  baseline); the report has `setup_s` and `run_s` (time after setup: compare that).
+  `scripts/ncl_app.sh APP SIZE THREADS WORKDIR OPTS|plain` runs one SPLASH-2x program and
+  prints a CSV row; sweep phase `apps` (`APPS`, `APPS_SIZE`, `APPS_NT`). PARSEC 3.0 (with
+  SPLASH-2x, sim and native inputs) is in /scratch/simon/CXL/parsec (env `PARSEC`, default
+  `../parsec/parsec-3.0` next to the repo); build with `bin/parsecmgmt -a build -p
+  splash2x.APP -c gcc-pthreads` after applying `scripts/parsec_patches/*.patch` (fmm: `gets`
+  is undeclared in current glibc headers and segfaults on 64-bit).
 - Not yet implemented: home migration/NACK (2c), partial-write stress test (§5).
 
 Emulated nodes are separate processes, launched by `scripts/ncl_run.sh` (no fork; preparing

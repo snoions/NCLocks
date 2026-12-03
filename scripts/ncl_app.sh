@@ -1,0 +1,112 @@
+#!/bin/bash
+# Run one SPLASH-2x program once, plain or on our locks (interpose/ncl_interpose.c),
+# and print one CSV row (header with -H).
+#
+#   ncl_app.sh APP SIZE THREADS WORKDIR NCL_OPTS...
+#   ncl_app.sh -H
+#
+# APP: barnes fmm ocean_cp ocean_ncp radiosity raytrace volrend water_nsquared
+# water_spatial. SIZE: a PARSEC input size (test simdev simsmall simmedium simlarge
+# native). NCL_OPTS: "plain" (no library: unpinned real mutexes), or the library's
+# options, e.g. "--real -n 4 -t 4" (real mutexes, same thread placement) or "-a reactive
+# -b cached-flush -M local -n 4 -t 4 --mem-node 2". WORKDIR/APP.SIZE.THREADS holds the
+# unpacked input (made once). The program must exit 0 within APP_TIMEOUT (600 s).
+# Environment: PARSEC (default ../parsec/parsec-3.0 next to this repo), NCL_LIB
+# (default build/libncl_interpose.so), NUMA (a command prefix, e.g. "numactl
+# --cpunodebind=0 --membind=0").
+#
+# Only lock cost is measured: the program's data stays in ordinary coherent memory.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+FIELDS="real alg backend mode nodes threads mutexes real_mutexes early_real acquires global local_handoff_frac try_ok try_busy timedlock cond_waits foreign_unlocks react_lamport react_tour react_bakery switches setup_s run_s threads_per_node"
+if [ "${1:-}" = -H ]; then
+  echo "app,size,nthreads,opts,secs,rc,$(echo $FIELDS | tr ' ' ,)"
+  exit 0
+fi
+[ $# -ge 5 ] || { echo "usage: $0 APP SIZE THREADS WORKDIR NCL_OPTS... | -H" >&2; exit 2; }
+APP=$1 SIZE=$2 NT=$3 WORK=$4; shift 4
+OPTS="$*"
+PARSEC=${PARSEC:-$ROOT/../parsec/parsec-3.0}
+NCL_LIB=${NCL_LIB:-$ROOT/build/libncl_interpose.so}
+APP_TIMEOUT=${APP_TIMEOUT:-600}
+D=$PARSEC/ext/splash2x/apps/$APP
+BIN=$D/inst/amd64-linux.gcc-pthreads/bin/$APP
+[ -x "$BIN" ] || { echo "ncl_app: $BIN not built" >&2; exit 2; }
+
+# Arguments per input size, as in PARSEC's run.sh of each program.
+args() {
+  case $APP in
+    barnes|fmm|water_nsquared|water_spatial) echo "$NT < input_$NT" ;;
+    ocean_cp|ocean_ncp)
+      case $SIZE in
+        test|simdev) echo "-n258 -p$NT -e1e-07 -r20000 -t28800" ;;
+        simsmall) echo "-n514 -p$NT -e1e-07 -r20000 -t28800" ;;
+        simmedium) echo "-n1026 -p$NT -e1e-07 -r20000 -t28800" ;;
+        simlarge) echo "-n2050 -p$NT -e1e-07 -r20000 -t28800" ;;
+        native) echo "-n4098 -p$NT -e1e-07 -r10000 -t14400" ;;
+      esac ;;
+    radiosity)
+      case $SIZE in
+        test) echo "-bf 1.5e-1 -batch -room -p $NT" ;;
+        simdev|simsmall) echo "-bf 1.5e-1 -batch -room -p $NT" ;;
+        simmedium) echo "-bf 1.5e-2 -batch -room -p $NT" ;;
+        simlarge) echo "-bf 1.5e-3 -batch -room -p $NT" ;;
+        native) echo "-bf 1.5e-4 -batch -largeroom -p $NT" ;;
+      esac ;;
+    raytrace)
+      case $SIZE in
+        test|simdev) echo "-s -p$NT -a4 teapot.env" ;;
+        simsmall) echo "-s -p$NT -a8 teapot.env" ;;
+        simmedium) echo "-s -p$NT -a2 balls4.env" ;;
+        simlarge) echo "-s -p$NT -a8 balls4.env" ;;
+        native) echo "-s -p$NT -a128 car.env" ;;
+      esac ;;
+    volrend)
+      case $SIZE in
+        test|simdev) echo "$NT head-scaleddown4 4" ;;
+        simsmall) echo "$NT head-scaleddown4 20" ;;
+        simmedium) echo "$NT head-scaleddown2 50" ;;
+        simlarge) echo "$NT head-scaleddown2 100" ;;
+        native) echo "$NT head 1000" ;;
+      esac ;;
+    *) echo "ncl_app: unknown app $APP" >&2; exit 2 ;;
+  esac
+}
+A=$(args) || exit 2
+[ -n "$A" ] || { echo "ncl_app: no arguments for $APP $SIZE" >&2; exit 2; }
+
+RUN=$WORK/$APP.$SIZE.$NT
+if [ ! -e "$RUN/.ready" ]; then
+  mkdir -p "$RUN"
+  if [ -f "$D/inputs/input_$SIZE.tar" ]; then
+    tar xf "$D/inputs/input_$SIZE.tar" -C "$RUN" || exit 2
+  fi
+  if [ -f "$RUN/input.template" ]; then
+    sed "s/NUMPROCS/$NT/" "$RUN/input.template" > "$RUN/input_$NT"
+  fi
+  touch "$RUN/.ready"
+fi
+
+cd "$RUN" || exit 2
+STATS=$(mktemp)
+LOG=$RUN/last.log
+t0=$(date +%s.%N)
+if [ "$OPTS" = plain ]; then
+  timeout "$APP_TIMEOUT" ${NUMA:-} bash -c "exec $BIN $A" >"$LOG" 2>&1
+else
+  timeout "$APP_TIMEOUT" ${NUMA:-} env LD_PRELOAD="$NCL_LIB" NCL_IP_EXE="$APP" \
+    NCL_OPTS="$OPTS --stats $STATS" bash -c "exec $BIN $A" >"$LOG" 2>&1
+fi
+rc=$?
+t1=$(date +%s.%N)
+secs=$(echo "$t1 - $t0" | bc)
+# The report's key=value fields, in FIELDS order ("" if absent).
+rep=$(grep -h "ncl_interpose: report" "$STATS" 2>/dev/null | tail -1)
+rm -f "$STATS"
+vals=""
+for k in $FIELDS; do
+  v=$(echo "$rep" | tr ' ' '\n' | sed -n "s/^$k=//p" | head -1)
+  vals="$vals,$v"
+done
+echo "$APP,$SIZE,$NT,\"$OPTS\",$secs,$rc$vals"
+[ $rc -eq 0 ] || echo "ncl_app: $APP exited $rc (log $LOG)" >&2

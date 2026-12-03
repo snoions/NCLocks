@@ -3,7 +3,7 @@
 
 Usage: scripts/cxl_summary.py results/cxl_<date>/ [phase ...]
 Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso kvg2
-kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost react3 kvreact3 skew (default: those whose CSV exists).
+kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost react3 kvreact3 skew apps (default: those whose CSV exists).
 Closed loop: throughput in k acq/s (median over reps), node fairness (min/max
 completions, median) and the rep spread (max-min)/min in %. Open loop: achieved
 rate, unserved fraction and sojourn p50/p99 in us.
@@ -640,6 +640,58 @@ def skew(d):
     return "\n\n".join(out)
 
 
+def app_variant(opts):
+    """Label an apps row by its library options."""
+    o = opts.strip('"').split()
+    if o == ["plain"]:
+        return "plain"
+    if "--real" in o:
+        return "real"
+    alg = o[o.index("-a") + 1]
+    alg = {"tournament": "tour", "reactive": "react"}.get(alg, alg)
+    if "--hot" in o:
+        alg += "+g2"
+    return alg
+
+
+def apps(d):
+    """Phase apps: SPLASH-2x through the interposition library. Run time after the
+    library's setup (run_s; plain: whole process), median over reps, per nodes x
+    threads and app; slowdown against real pthread mutexes with the same thread
+    placement (real = 1.00), best lock, reactive / react+g2 against it."""
+    d = d.copy()
+    d["variant"] = d.opts.map(app_variant)
+    d["NT"] = d.config.str.split(":").str[-1]
+    d["t"] = d.run_s.where(d.variant != "plain", d.secs)
+    d["mode"] = d["mode"].fillna("-").replace({"phase1": "P1", "local": "2a"})
+    d.loc[d.variant.isin(["plain", "real"]), "mode"] = "-"
+    bad = d[d.rc != 0]
+    out = []
+    if len(bad):
+        out.append("FAILED runs (rc != 0)\n" + bad[["NT", "app", "variant", "mode", "rc"]].to_string())
+    d = d[d.rc == 0]
+    t = d.pivot_table(index=["NT", "app"], columns=["mode", "variant"], values="t", aggfunc="median")
+    out.append("run time, s (median over reps)\n" + t.round(3).to_string())
+    real = t[("-", "real")]
+    rel = t.div(real, axis=0)
+    out.append("slowdown against real pthread mutexes, same thread placement\n" + rel.round(2).to_string())
+    for m in ("P1", "2a"):
+        if m not in t.columns.get_level_values(0):
+            continue
+        tm = t[m]
+        r = pd.DataFrame(index=tm.index)
+        locks = [c for c in tm.columns if c not in ("react", "react+g2")]
+        r["best"] = tm[locks].idxmin(axis=1)
+        for v in ("react", "react+g2"):
+            if v in tm.columns:
+                r[v + "/best"] = (tm[locks].min(axis=1) / tm[v]).round(2)
+        out.append(f"{m}: best fixed lock and the adaptive ones against it (time ratio, 1 = as fast)\n" + r.to_string())
+    a = d[~d.variant.isin(["plain", "real"])]
+    rate = a.assign(rate=a.acquires / a.t).pivot_table(index=["NT", "app"], columns="mode", values="rate", aggfunc="median")
+    out.append("lock acquisitions per second of run time (median over variants)\n" + (rate / 1e3).round(0).to_string())
+    return "\n\n".join(out)
+
+
 def bkhost(d):
     """Phase bkhost: flat bakery vs trees. Part open: lock p50 / p99 (us), unserved
     fraction and achieved rate by offered rate. Part lat: closed-loop k acq/s by injected
@@ -913,7 +965,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     phases = sys.argv[2:] or ["p1", "abl", "2a", "2b", "own", "ho", "locks", "base", "open", "dram",
-                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost", "react3", "kvreact3", "skew"]
+                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost", "react3", "kvreact3", "skew", "apps"]
     for ph in phases:
         f = os.path.join(root, ph + ".csv")
         if not os.path.exists(f):
@@ -956,6 +1008,8 @@ def main():
             print(bkhost(d))
         elif ph == "skew":
             print(skew(d))
+        elif ph == "apps":
+            print(apps(d))
         elif ph == "kviso":
             print(kviso(d))
         elif ph == "kvbase":

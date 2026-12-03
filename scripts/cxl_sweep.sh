@@ -155,6 +155,15 @@
 #              L=1, open loop at SKEW_RATES with the dominant node issuing SKEW_F of it,
 #              static or moving every 1 ms to a far node). CSV columns skew, bg_rate, phase,
 #              dom_frac, dom_lock_*, bg_lock_*, dom_phase_bins
+#   apps       SPLASH-2x programs (APPS, input APPS_SIZE) through the pthread interposition
+#              library (scripts/ncl_app.sh; all nodes in one process, block thread map),
+#              at APPS_NT: real pthread mutexes unpinned (plain) and with our thread
+#              placement (--real), then Lamport, the tournament, the flat bakery, reactive
+#              (REACT_BEST) and react+g2 (ROB_K slots), Phase 1 and 2a. Lock cost only: the
+#              programs' data stays in coherent memory on the CPU node; lock state on
+#              MEMNODE. Needs PARSEC (default ../parsec/parsec-3.0 next to the repo) with the
+#              splash2x programs built (gcc-pthreads) and their inputs. CSV columns from
+#              scripts/ncl_app.sh -H; compare run_s (time after the library's setup).
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive, the bakery, the 16-hottest
 #              map on g1+g2 and the candidate; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
@@ -256,6 +265,10 @@ ROB_LOCKS=${ROB_LOCKS:-"1 4 16 64 256"}          # phase robust, part locks
 ROB_T1_NT=${ROB_T1_NT:-"16x1 32x1"}              # phase robust, part t1 (Phase 1)
 ROB_THINK=${ROB_THINK:-"0 2000"}                 # phase robust, part sub
 ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
+APPS=${APPS:-"barnes fmm ocean_cp ocean_ncp radiosity raytrace volrend water_nsquared water_spatial"}
+APPS_SIZE=${APPS_SIZE:-simlarge}                 # phase apps: PARSEC input size
+APPS_NT=${APPS_NT:-"4x4 8x4 16x2"}               # phase apps: nodes x threads per node
+APPS_POOL=${APPS_POOL:-16384}                    # phase apps: max mutexes (library -l)
 SKEW_NT=${SKEW_NT:-"16x3 32x2"}                  # phase skew, parts dom / phase
 SKEW_BG=${SKEW_BG:-"0 100k 400k"}                # phase skew, part dom: background req/s in total
 SKEW_PHASES=${SKEW_PHASES:-"100 1000 10000 100000"} # phase skew, part phase: phase length, us
@@ -1169,6 +1182,39 @@ skew() {
   done; done
 }
 
+# One SPLASH-2x run through scripts/ncl_app.sh: CSV APP THREADS CONFIG NCL_OPTS...
+app_run() {
+  local csv=$1 rep=$2 cfg=$3 app=$4 nt=$5; shift 5
+  local o e
+  e=$(mktemp)
+  o=$(NUMA="${NUMA[*]}" "$ROOT/scripts/ncl_app.sh" "$app" "$APPS_SIZE" "$nt" "$OUT/apps_work" "$@" 2>"$e")
+  if [ -z "$o" ] || grep -q "exited\|not built\|WARNING" "$e"; then
+    { echo "FAILED: $app $nt $*"; cat "$e"; } >>"$ERR"
+  fi
+  [ -n "$o" ] && echo "$rep,$cfg,$o" >>"$csv"
+  rm -f "$e"
+}
+
+apps() {
+  local csv=$OUT/apps.csv
+  [ -s "$csv" ] || echo "rep,config,$("$ROOT/scripts/ncl_app.sh" -H)" >"$csv"
+  mkdir -p "$OUT/apps_work"
+  local A=("-a lamport" "-a tournament" "-a bakery" "-a reactive --react $REACT_BEST"
+           "-a reactive --react $REACT_BEST --retain --hot $ROB_K")
+  local app m a
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $APPS_NT; do nt_split "$nt"
+      for app in $APPS; do
+        app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) plain
+        app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) --real -n "$N" -t "$T"
+        for m in phase1 local; do for a in "${A[@]}"; do
+          app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" ${CFG[$c]}
+        done; done
+      done
+    done
+  done; done
+}
+
 kvrobust() {
   [ -x "$KV" ] || die "$KV not built"
   local csv=$OUT/kvrobust.csv
@@ -1291,6 +1337,7 @@ for ph in $PHASES; do
     kvreactup) kvreactup ;;
     kvrobust) kvrobust ;;
     skew) skew ;;
+    apps) apps ;;
     g2) g2 ;;
     g2grp) g2grp ;;
     kvg2) kvg2 ;;

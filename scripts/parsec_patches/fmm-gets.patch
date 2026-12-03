@@ -1,0 +1,10 @@
+--- a/ext/splash2x/apps/fmm/src/fmm.C
++++ b/ext/splash2x/apps/fmm/src/fmm.C
+@@ -71,6 +71,7 @@
+ #include <errno.h>
+ #include <stdlib.h>
+ #include <string.h>
++char *gets(char *); /* NCLocks patch: removed from glibc headers; undeclared, its pointer was truncated to int */
+ #include "defs.h"
+ #include "memory.h"
+ #include "particle.h"
