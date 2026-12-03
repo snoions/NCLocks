@@ -491,7 +491,7 @@ Interposition requirements: thread-to-slot mapping; protected-data writeback (in
 
 - Node count N
 - Contention level (arrival rate) and arrival burstiness at fixed rate
-- Access skew: uniform, one dominant node, phased (dominant node changes over time)
+- Access skew: uniform, one dominant node, phased (dominant node changes over time). *Implemented:* `ncl_bench --skew F` (open loop) / `--bg-rate R` (closed loop: the dominant node runs closed loop, the others send Poisson background traffic) and `--phase US[:next|far|rand]`; sweep phase `skew`.
 - Critical-section length and data footprint
 - Ratio of shared vs node-local memory accesses inside critical sections
 - Threads per node and how evenly they are spread

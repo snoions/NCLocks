@@ -141,7 +141,13 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   time, so there is no coordinated omission. Throughput counts completions in the measured
   window, and arrivals that never started are reported as `unserved` (= saturated).
   `bench/hist.h` is a log-linear histogram (<=6.25% overestimate). `-C`/`-H` give CSV, and
-  `scripts/sweep_load.sh` sweeps offered load.
+  `scripts/sweep_load.sh` sweeps offered load. Skewed and phased access (design §6.2): one
+  active node at a time is dominant; `--skew F` (open loop: it issues F of `-r`, the others
+  share the rest) or `--bg-rate R` (closed loop: it runs closed loop, the others send Poisson
+  traffic at R in total); `--phase US[:next|far|rand]` moves the role every US us. CSV
+  columns `skew`, `bg_rate`, `phase`, `dom_frac`, `dom_lock_*`, `bg_lock_*`,
+  `dom_phase_bins` (dominant completions per eighth of a phase: adaptation after a move);
+  sweep phase `skew`.
 - Phase 2a local handoff: `NCL_MODE_LOCAL` (`-M local`, cap `-K`), for all variants; see
   `docs/local_handoff.md`. `ncl_bench` reports per-node fairness (min/max completions) and
   takes `-B` for the base algorithms' spin backoff cap and `-Y next|sibling` for (c)/(e)
@@ -205,7 +211,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   (affinity to the partition of a group of G nodes). Every read and the final state are verified; `--debug ...` knobs must FAIL
   on emu (ctests `kv_*`). Sweep phase `kv`.
 - Not yet implemented: home migration/NACK (2c), partial-write
-  stress test (§5), skewed/phased access in `ncl_bench`, LiTL interposition.
+  stress test (§5), LiTL interposition.
 
 Emulated nodes are separate processes, launched by `scripts/ncl_run.sh` (no fork; preparing
 for nodes on separate hosts). They share only a file (`/dev/shm/ncl.*`, the "device")

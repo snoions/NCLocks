@@ -145,6 +145,16 @@
 #              subsets one / near2 / far2 / near4 / far4 (ROB_NT with N >= 8, think
 #              ROB_THINK, Phase 1 and 2a), open (MT_MAIN, 2a, L=1 and 256 at MT_RATES1 /
 #              MT_RATES256)
+#   skew       skewed and phased access (design §6.2; ncl_bench --bg-rate, --skew, --phase):
+#              one dominant node runs closed loop, the other nodes send Poisson background
+#              traffic. Variants: Lamport, the tournament, the flat bakery, reactive
+#              (REACT_BEST), tournament + g2 and react+g2 (ROB_K slots). Parts: dom (static
+#              dominant node, background SKEW_BG in total, L = 1 and 16, Phase 1 and 2a, at
+#              SKEW_NT), phase (the dominant node moves every SKEW_PHASES us to the next or a
+#              far node, background SKEW_PHASE_BG, L=1, Phase 1 and 2a), open (MT_MAIN, 2a,
+#              L=1, open loop at SKEW_RATES with the dominant node issuing SKEW_F of it,
+#              static or moving every 1 ms to a far node). CSV columns skew, bg_rate, phase,
+#              dom_frac, dom_lock_*, bg_lock_*, dom_phase_bins
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive, the bakery, the 16-hottest
 #              map on g1+g2 and the candidate; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
@@ -246,6 +256,12 @@ ROB_LOCKS=${ROB_LOCKS:-"1 4 16 64 256"}          # phase robust, part locks
 ROB_T1_NT=${ROB_T1_NT:-"16x1 32x1"}              # phase robust, part t1 (Phase 1)
 ROB_THINK=${ROB_THINK:-"0 2000"}                 # phase robust, part sub
 ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
+SKEW_NT=${SKEW_NT:-"16x3 32x2"}                  # phase skew, parts dom / phase
+SKEW_BG=${SKEW_BG:-"0 100k 400k"}                # phase skew, part dom: background req/s in total
+SKEW_PHASES=${SKEW_PHASES:-"100 1000 10000 100000"} # phase skew, part phase: phase length, us
+SKEW_PHASE_BG=${SKEW_PHASE_BG:-100k}             # phase skew, part phase: background req/s
+SKEW_RATES=${SKEW_RATES:-"500k 1000k"}           # phase skew, part open: offered req/s
+SKEW_F=${SKEW_F:-"0.5 0.9"}                      # phase skew, part open: dominant share
 # phases reactup, kvreactup: the bit-count rule alone, with a fixed long dwell, and with
 # the down-switch backoff (+b[K]: double a node's dwell when a Lamport epoch ends in a
 # switch up within K x 64 of its acquisitions), alone and with the rate trigger
@@ -1128,6 +1144,31 @@ robust() {
   done; done
 }
 
+skew() {
+  local csv=$OUT/skew.csv; header "$csv"
+  local MODES=("-M phase1" "-M local -K 64")
+  local V=("-a lamport" "-a tournament" "-a bakery" "-a reactive --react $REACT_BEST"
+           "-a tournament --retain --hot $ROB_K" "-a reactive --react $REACT_BEST --retain --hot $ROB_K")
+  local m v l b ph lay r f MN MT
+  MN=${MT_MAIN%x*}; MT=${MT_MAIN#*x}
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $SKEW_NT; do nt_split "$nt"
+      # dom: the dominant node (node 0) never changes
+      for b in $SKEW_BG; do for l in 1 16; do for m in "${MODES[@]}"; do for v in "${V[@]}"; do
+        run "$csv" "$rep" "$c:dom" $v $m -n "$N" -t "$T" -l "$l" --bg-rate "$b" ${CFG[$c]} "${COMMON[@]}"
+      done; done; done; done
+      # phase: the dominant node moves every ph us
+      for ph in $SKEW_PHASES; do for lay in next far; do for m in "${MODES[@]}"; do for v in "${V[@]}"; do
+        run "$csv" "$rep" "$c:phase" $v $m -n "$N" -t "$T" -l 1 --bg-rate "$SKEW_PHASE_BG" --phase "$ph:$lay" ${CFG[$c]} "${COMMON[@]}"
+      done; done; done; done
+    done
+    # open: open loop, the dominant node issues f of the offered load
+    for r in $SKEW_RATES; do for f in $SKEW_F; do for ph in "" "--phase 1000:far"; do for v in "${V[@]}"; do
+      run "$csv" "$rep" "$c:open" $v -M local -K 64 -n "$MN" -t "$MT" -l 1 -r "$r" -A poisson --skew "$f" $ph ${CFG[$c]} "${COMMON[@]}"
+    done; done; done; done
+  done; done
+}
+
 kvrobust() {
   [ -x "$KV" ] || die "$KV not built"
   local csv=$OUT/kvrobust.csv
@@ -1249,6 +1290,7 @@ for ph in $PHASES; do
     reactup) reactup ;;
     kvreactup) kvreactup ;;
     kvrobust) kvrobust ;;
+    skew) skew ;;
     g2) g2 ;;
     g2grp) g2grp ;;
     kvg2) kvg2 ;;

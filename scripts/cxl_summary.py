@@ -3,7 +3,7 @@
 
 Usage: scripts/cxl_summary.py results/cxl_<date>/ [phase ...]
 Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso kvg2
-kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost react3 kvreact3 (default: those whose CSV exists).
+kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost react3 kvreact3 skew (default: those whose CSV exists).
 Closed loop: throughput in k acq/s (median over reps), node fairness (min/max
 completions, median) and the rep spread (max-min)/min in %. Open loop: achieved
 rate, unserved fraction and sojourn p50/p99 in us.
@@ -589,6 +589,57 @@ def robust(d):
     return "\n\n".join(out)
 
 
+def skew(d):
+    """Phase skew: one dominant node (closed loop) with Poisson background traffic, static
+    (part dom) or moving every `phase` us (part phase); open loop with a dominant share
+    (part open). Closed: the dominant node's throughput (k req/s), reactive's and the
+    candidate's ratio to the best variant, background lock p99 (us), and the dominant
+    throughput in the first eighth of a phase and in the weakest eighth (1 = even)."""
+    d = d.copy()
+    d["variant"] = d.apply(robust_variant, axis=1)
+    d["part"] = d.config.str.split(":").str[-1]
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["mode"] = d["mode"].replace({"phase1": "P1", "local": "2a"})
+    d["dom_rps"] = d.dom_frac * d.achieved_rps
+    bins = d.dom_phase_bins.where(d.dom_phase_bins != "-")
+    d["bin0"] = bins.str.split(";").str[0].astype(float)
+    d["binmin"] = bins.map(lambda b: min(float(x) for x in b.split(";")) if isinstance(b, str) else float("nan"))
+    order = [c for c in ("lamport", "tour", "bakery", "react", "tour+g2", CAND) if c in set(d.variant)]
+    out = []
+    c = d[d.part != "open"]
+    key = ["part", "NT", "mode", "locks", "bg_rate", "phase"]
+
+    def piv(col, scale=1.0, frame=c, k=key):
+        t = frame.pivot_table(index=k, columns="variant", values=col, aggfunc="median") / scale
+        return t[[o for o in order if o in t.columns]]
+
+    if len(c):
+        t = piv("dom_rps")
+        out.append("dominant node, k req/s (median over reps)\n" + (t / 1e3).round(0).to_string())
+        rel = pd.DataFrame(index=t.index)
+        for v in ("react", CAND):
+            if v in t.columns:
+                others = [o for o in t.columns if o != v]
+                rel[v + "/best"] = t[v] / t[others].max(axis=1)
+        rel["best"] = t.idxmax(axis=1)
+        out.append("ratios to the best other variant\n" + rel.round(2).to_string())
+        s = rel.drop(columns="best").groupby(level=["part", "mode"]).agg(["min", "median", "max"])
+        out.append("ratios by part and mode (min / median / max)\n" + s.round(2).to_string())
+        out.append("background lock p99, us (median)\n" + piv("bg_lock_p99", 1e3).round(0).to_string())
+        ph = c[c.part == "phase"]
+        if len(ph):
+            out.append("phase: dominant throughput in the first eighth of a phase (1 = even)\n"
+                       + piv("bin0", frame=ph).round(2).to_string())
+            out.append("phase: weakest eighth of a phase\n" + piv("binmin", frame=ph).round(2).to_string())
+    o = d[d.part == "open"]
+    if len(o):
+        k = ["target_rps", "skew", "phase"]
+        out.append("open: dominant lock p99, us (median)\n" + piv("dom_lock_p99", 1e3, o, k).round(1).to_string())
+        out.append("open: background lock p99, us (median)\n" + piv("bg_lock_p99", 1e3, o, k).round(1).to_string())
+        out.append("open: unserved fraction (median)\n" + piv("unserved_frac", 1.0, o, k).round(3).to_string())
+    return "\n\n".join(out)
+
+
 def bkhost(d):
     """Phase bkhost: flat bakery vs trees. Part open: lock p50 / p99 (us), unserved
     fraction and achieved rate by offered rate. Part lat: closed-loop k acq/s by injected
@@ -862,7 +913,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     phases = sys.argv[2:] or ["p1", "abl", "2a", "2b", "own", "ho", "locks", "base", "open", "dram",
-                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost", "react3", "kvreact3"]
+                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost", "react3", "kvreact3", "skew"]
     for ph in phases:
         f = os.path.join(root, ph + ".csv")
         if not os.path.exists(f):
@@ -903,6 +954,8 @@ def main():
             print(kvreact3(d))
         elif ph == "bkhost":
             print(bkhost(d))
+        elif ph == "skew":
+            print(skew(d))
         elif ph == "kviso":
             print(kviso(d))
         elif ph == "kvbase":

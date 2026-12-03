@@ -69,6 +69,27 @@ add_test(NAME bench_rejects_groups_lock_count
 add_test(NAME bench_rejects_groups_active
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -n 4 -l 2 --groups 2 --active 0,1 -s 0.3 -W 0.1)
 set_tests_properties(bench_rejects_groups_lock_count bench_rejects_groups_active PROPERTIES WILL_FAIL TRUE)
+# Skewed / phased access (--skew open loop, --bg-rate closed loop, --phase): each phase
+# layout, g1+g2 under fast role changes on emu, a single active node; bad combinations
+# are rejected.
+add_test(NAME bench_cached-flush_skew_open
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b cached-flush -n 4 -t 2 -l 2 -r 200k --skew 0.7 -s 0.3 -W 0.1 -P -C)
+foreach(lay next far rand)
+  add_test(NAME bench_cached-flush_bg_phase_${lay}
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b cached-flush -n 5 -t 2 --bg-rate 50k --phase 2000:${lay} -s 0.3 -W 0.1 -P)
+endforeach()
+add_test(NAME bench_emu_bg_phase_hot
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive --retain --hot 2 -b emu -M local -n 6 -t 2 --bg-rate 20k --phase 500:far -s 0.3 -W 0.1 -P)
+add_test(NAME bench_cached-flush_skew_phase_one_active
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a tournament -b cached-flush -n 4 -t 2 --active 2 -r 100k --skew 1 --phase 1000 -s 0.3 -W 0.1 -P)
+add_test(NAME bench_rejects_skew_closed
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -n 4 --skew 0.5 -s 0.3 -W 0.1)
+add_test(NAME bench_rejects_bg_rate_open
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -n 4 -r 100k --bg-rate 10k -s 0.3 -W 0.1)
+add_test(NAME bench_rejects_phase_alone
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -n 4 --phase 1000 -s 0.3 -W 0.1)
+set_tests_properties(bench_rejects_skew_closed bench_rejects_bg_rate_open bench_rejects_phase_alone
+  PROPERTIES WILL_FAIL TRUE)
 add_test(NAME bench_cached-flush_bakery_open
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a bakery -b cached-flush -n 4 -t 2 -l 4 -s 0.3 -W 0.1 -r 200k -P)
 add_test(NAME bench_emu_server_local

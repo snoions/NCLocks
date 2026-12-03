@@ -34,8 +34,22 @@
  * Nodes are separate processes (bench/harness.h): run it with
  * scripts/ncl_run.sh ncl_bench [options]. Node 0 prints the report.
  *
- * Not yet implemented: skew/phased access across nodes, node-local vs shared
- * access ratio.
+ * Skewed and phased access (design §6.2): one active node at a time is
+ * "dominant".
+ *   --skew F (open loop)    the dominant node issues fraction F of -r; the other
+ *                           active nodes split the rest evenly (Poisson thinning)
+ *   --bg-rate R (closed)    the dominant node runs closed loop; the others issue
+ *                           Poisson arrivals at R req/s in total (0: idle), whose
+ *                           latency is measured from the scheduled time
+ *   --phase US[:next|far|rand]  the dominant role moves every US microseconds
+ *                           (default: never; first dominant = first active node)
+ * The role is a function of time since each node's start (t0, within a few us
+ * across nodes). A thread serves its own late background arrivals before
+ * running dominant requests. Reported per role: completions, lock latency,
+ * and the dominant role's completions in 8 bins across each phase (how fast a
+ * lock adapts after the dominant node changes).
+ *
+ * Not yet implemented: node-local vs shared access ratio.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -85,7 +99,21 @@ static size_t footprint = 64, stride;
 static uint64_t cs_cycles, think_cycles;
 static double cyc_per_ns;
 
+/* Skewed / phased access (--skew, --bg-rate, --phase). */
+#define DOM_BINS 8
+static double skew = 0;       /* --skew F: dominant share of -r (open loop) */
+static double bg_rate = -1;   /* --bg-rate R: background total (closed loop); < 0 = off */
+static int dom_on;            /* --skew or --bg-rate */
+static double phase_us = 0;   /* --phase: 0 = the dominant node never changes */
+static char phase_layout = 'n'; /* n(ext) | f(ar) | r(and) */
+static uint64_t phase_cycles;
+static int active_list[NCL_MAX_NODES];
+static double lam_dom, lam_bg, lam_max; /* per-thread arrival rates, req/s */
+
 struct result {
+    uint64_t dom_completed; /* completed in the window, issued as the dominant node */
+    uint64_t dom_bins[DOM_BINS]; /* the same by position in the phase */
+    struct hist h_dom, h_bg;     /* lock latency by role (--skew / --bg-rate) */
     uint64_t ops;      /* recorded requests (scheduled in measured window) */
     uint64_t completed; /* requests finishing inside the measured window,
                            whenever scheduled: the throughput numerator */
@@ -140,10 +168,9 @@ struct sched {
     double period, on;
 };
 
-static void sched_init(struct sched *s, uint64_t seed)
+static void sched_init(struct sched *s, uint64_t seed, double per_thread /* req/s */)
 {
     s->rng = splitmix64(seed);
-    double per_thread = rate / (double)(nactive * nthreads); /* req/s */
     double gap = 1e9 * cyc_per_ns / per_thread;              /* cycles */
     if (arrival == ARR_ONOFF) {
         s->period = onoff_period_us * 1e3 * cyc_per_ns;
@@ -162,6 +189,58 @@ static uint64_t sched_next(struct sched *s)
     if (arrival == ARR_ONOFF)
         t = floor(t / s->on) * s->period + fmod(t, s->on);
     return (uint64_t)t;
+}
+
+/* ---- dominant role ------------------------------------------------------- */
+
+/* Dominant node per phase, precomputed for the run (dom_seq_init). next:
+ * active nodes in order; far: 0, h, 1, h+1, ... (h = half the active nodes:
+ * successive dominants in different halves of the tree); rand: a fixed-seed
+ * sequence, never the same node twice in a row. */
+static int *dom_seq;
+static uint64_t dom_nphases;
+
+static void dom_seq_init(void)
+{
+    dom_nphases = phase_cycles ? (uint64_t)(secs * 1e9 * cyc_per_ns) / phase_cycles + 2 : 1;
+    dom_seq = malloc(dom_nphases * sizeof *dom_seq);
+    const uint64_t na = (uint64_t)nactive, h = (na + 1) / 2;
+    uint64_t rng = splitmix64(0xd0d0d0d0ull);
+    int prev = 0;
+    for (uint64_t k = 0; k < dom_nphases; k++) {
+        const uint64_t j = k % na;
+        int i = (int)j;
+        if (phase_layout == 'f')
+            i = (int)(j % 2 == 0 ? j / 2 : h + j / 2);
+        else if (phase_layout == 'r')
+            i = k == 0 || na < 2 ? 0 : ((int)(xorshift(&rng) % (na - 1)) + prev + 1) % (int)na;
+        dom_seq[k] = active_list[i];
+        prev = i;
+    }
+}
+
+static inline int dom_node(uint64_t t, uint64_t t0)
+{
+    uint64_t k = phase_cycles && t > t0 ? (t - t0) / phase_cycles : 0;
+    return dom_seq[k < dom_nphases ? k : dom_nphases - 1];
+}
+
+/* Next arrival at or after the stream's position whose role (dominant or not at
+ * its scheduled time) accepts it: Poisson thinning from lam_max to the role's
+ * rate. Returns >= tend when there is none before the end. */
+static uint64_t next_arrival(struct sched *s, int node, uint64_t t0, uint64_t tend,
+                             double ld, double lb, int *dom)
+{
+    const double lm = ld > lb ? ld : lb;
+    for (;;) {
+        const uint64_t t = t0 + sched_next(s);
+        *dom = dom_on && dom_node(t, t0) == node;
+        if (!dom_on || t >= tend)
+            return t;
+        const double p = (*dom ? ld : lb) / lm;
+        if (p >= 1.0 || (p > 0 && unif01(&s->rng) < p))
+            return t;
+    }
 }
 
 /* ---- worker -------------------------------------------------------------- */
@@ -204,6 +283,65 @@ static void record(struct result *r, uint64_t sched, uint64_t start, uint64_t ac
     hist_add(&r->h[H_SOJOURN], (uint64_t)((double)(done - sched) / cyc_per_ns));
 }
 
+/* Count a finished request: throughput (completions in the window), latency
+ * (requests scheduled in the window) and, with --skew / --bg-rate, its role. */
+static void account(struct result *r, int dom, uint64_t sched, uint64_t start, uint64_t acq,
+                    uint64_t done, uint64_t t0, uint64_t twarm, uint64_t tend)
+{
+    if (done >= twarm && done < tend) {
+        r->completed++;
+        if (dom) {
+            r->dom_completed++;
+            const uint64_t pos = phase_cycles && start > t0 ? (start - t0) % phase_cycles : 0;
+            r->dom_bins[phase_cycles ? pos * DOM_BINS / phase_cycles : 0]++;
+        }
+    }
+    if (sched >= twarm) {
+        record(r, sched, start, acq, done);
+        r->offered++;
+        if (dom_on)
+            hist_add(dom ? &r->h_dom : &r->h_bg, (uint64_t)((double)(acq - sched) / cyc_per_ns));
+    }
+}
+
+/* --bg-rate: closed loop while this node is dominant, Poisson arrivals at lam_bg
+ * otherwise (none fall in its dominant phases). Late background arrivals are
+ * served first, so a node that becomes dominant still serves its backlog. */
+static void run_bg_closed(struct worker *w, struct ncl_thread *t, uint64_t *rng, uint64_t seed,
+                          uint64_t t0, uint64_t twarm, uint64_t tend)
+{
+    struct result *r = &w->r;
+    struct sched s;
+    int d;
+    uint64_t sched = UINT64_MAX;
+    if (lam_bg > 0) {
+        sched_init(&s, seed ^ 0x5bd1e9955bd1e995ull, lam_bg);
+        sched = next_arrival(&s, w->node, t0, tend, 0, lam_bg, &d);
+    }
+    uint64_t now = __rdtsc();
+    while (now < tend) {
+        uint64_t acq;
+        if (sched <= now) { /* background arrival due (or late) */
+            do_request(t, w->node, rng, &acq);
+            account(r, 0, sched, now, acq, __rdtsc(), t0, twarm, tend);
+            sched = next_arrival(&s, w->node, t0, tend, 0, lam_bg, &d);
+        } else if (dom_node(now, t0) == w->node) {
+            do_request(t, w->node, rng, &acq);
+            account(r, 1, now, now, acq, __rdtsc(), t0, twarm, tend);
+            if (think_cycles)
+                ncl_lat_spin_cycles(think_cycles);
+        } else {
+            ncl_cpu_relax(); /* idle until an arrival or the dominant role */
+        }
+        now = __rdtsc();
+    }
+    for (; sched < tend; sched = next_arrival(&s, w->node, t0, tend, 0, lam_bg, &d))
+        if (sched >= twarm) {
+            r->offered++;
+            r->unserved++;
+        }
+}
+
 static void *worker_main(void *arg)
 {
     struct worker *w = arg;
@@ -224,7 +362,9 @@ static void *worker_main(void *arg)
     const uint64_t twarm = t0 + (uint64_t)(warmup * 1e9 * cyc_per_ns);
     const uint64_t tend = t0 + (uint64_t)(secs * 1e9 * cyc_per_ns);
 
-    if (arrival == ARR_CLOSED) {
+    if (arrival == ARR_CLOSED && dom_on) {
+        run_bg_closed(w, &t, &rng, seed, t0, twarm, tend);
+    } else if (arrival == ARR_CLOSED) {
         uint64_t now = t0;
         while (now < tend) {
             uint64_t start = __rdtsc(), acq;
@@ -242,8 +382,10 @@ static void *worker_main(void *arg)
         }
     } else {
         struct sched s;
-        sched_init(&s, seed ^ 0x5bd1e9955bd1e995ull);
-        uint64_t sched = t0 + sched_next(&s);
+        int dom = 0;
+        sched_init(&s, seed ^ 0x5bd1e9955bd1e995ull,
+                   dom_on ? lam_max : rate / (double)(nactive * nthreads));
+        uint64_t sched = next_arrival(&s, w->node, t0, tend, lam_dom, lam_bg, &dom);
         while (sched < tend) {
             uint64_t now = __rdtsc();
             while (now < sched) { /* idle until the next arrival */
@@ -254,16 +396,10 @@ static void *worker_main(void *arg)
                 break; /* behind schedule at the end: rest is unserved */
             uint64_t acq;
             do_request(&t, w->node, &rng, &acq);
-            uint64_t done = __rdtsc();
-            if (done >= twarm && done < tend)
-                r->completed++;
-            if (sched >= twarm) {
-                record(r, sched, now, acq, done);
-                r->offered++;
-            }
-            sched = t0 + sched_next(&s);
+            account(r, dom, sched, now, acq, __rdtsc(), t0, twarm, tend);
+            sched = next_arrival(&s, w->node, t0, tend, lam_dom, lam_bg, &dom);
         }
-        for (; sched < tend; sched = t0 + sched_next(&s))
+        for (; sched < tend; sched = next_arrival(&s, w->node, t0, tend, lam_dom, lam_bg, &dom))
             if (sched >= twarm) {
                 r->offered++;
                 r->unserved++;
@@ -293,6 +429,11 @@ static int node_main(int node)
         tot->unserved += ws[i].r.unserved;
         for (int h = 0; h < H__COUNT; h++)
             hist_merge(&tot->h[h], &ws[i].r.h[h]);
+        tot->dom_completed += ws[i].r.dom_completed;
+        for (int b = 0; b < DOM_BINS; b++)
+            tot->dom_bins[b] += ws[i].r.dom_bins[b];
+        hist_merge(&tot->h_dom, &ws[i].r.h_dom);
+        hist_merge(&tot->h_bg, &ws[i].r.h_bg);
     }
     ncl_node_detach(); /* all nodes done; servers stopped */
     struct ncl_node_stats st;
@@ -442,6 +583,12 @@ static void usage(const char *argv0)
             "                far: node n in group n %% (N/G); rand: fixed shuffle) or ring: N\n"
             "                overlapping windows {w..w+G-1}, each node in G of them. -l must be\n"
             "                a multiple of the group count (N/G, ring: N). Not with --active\n"
+            "  --skew F      open loop: one dominant node issues fraction F of -r (Poisson), the\n"
+            "                other active nodes share the rest\n"
+            "  --bg-rate R   closed loop: the dominant node runs closed loop, the other active\n"
+            "                nodes issue Poisson arrivals at R req/s in total (0 = idle)\n"
+            "  --phase US[:next|far|rand]  with --skew / --bg-rate: the dominant role moves every\n"
+            "                US microseconds (next active node; far: 0, h, 1, h+1, ...; rand)\n"
             "  --react U:D[:W] -a reactive: to the tournament when >= U of the last 16 global\n"
             "                acquisitions met another node, back when <= D of the last 64, after >= W\n"
             "                acquisitions on the tournament (default\n"
@@ -466,7 +613,8 @@ static void usage(const char *argv0)
     "no_submutex,mode,local_cap,spin_backoff,server_backoff,arrival,target_rps,offered_rps,achieved_rps,unserved_frac,"                          \
     "lock_mean,lock_p50,lock_p90,lock_p99,lock_p999,lock_max,"                             \
     "svc_mean,svc_p50,svc_p99,svc_p999,soj_p50,soj_p99,soj_p999,"                          \
-    "fast_frac,meta_memtype,meta_load_ns,node_min_max_ratio,server_place,scan_loads_per_acq,lamport_retries_per_acq,fast_release,announce,pick,global_handoff_frac,local_handoff_frac,missed_announce_per_acq,owner_polls_per_acq,gate_entries_per_acq,announce_loads_per_acq,chain_window,meta_batch,wb_overlap,meta_layout,mem_node,uc_pool_node,wb,cpus,wait,grant_polls_per_acq,ho_opts,gate_skips_per_acq,bakery_arity,bakery_poll,bakery_wait,active,retain,ret_hits_per_acq,ret_skipped_per_acq,ret_drops_per_acq,ret_sweep_drops_per_acq,ret_policy_skips_per_acq,ret_cap_lowers_per_acq,ret_cap_raises_per_acq,hot_probe,hot,hot_path_frac,hot_r_frac,hot_claims_per_acq,hot_frees_per_acq,groups,react,react_switches,react_lam_slow_ns,react_tour_ns,react_tour_frac,react_bak_frac"
+    "fast_frac,meta_memtype,meta_load_ns,node_min_max_ratio,server_place,scan_loads_per_acq,lamport_retries_per_acq,fast_release,announce,pick,global_handoff_frac,local_handoff_frac,missed_announce_per_acq,owner_polls_per_acq,gate_entries_per_acq,announce_loads_per_acq,chain_window,meta_batch,wb_overlap,meta_layout,mem_node,uc_pool_node,wb,cpus,wait,grant_polls_per_acq,ho_opts,gate_skips_per_acq,bakery_arity,bakery_poll,bakery_wait,active,retain,ret_hits_per_acq,ret_skipped_per_acq,ret_drops_per_acq,ret_sweep_drops_per_acq,ret_policy_skips_per_acq,ret_cap_lowers_per_acq,ret_cap_raises_per_acq,hot_probe,hot,hot_path_frac,hot_r_frac,hot_claims_per_acq,hot_frees_per_acq,groups,react,react_switches,react_lam_slow_ns,react_tour_ns,react_tour_frac,react_bak_frac,"                                     \
+    "skew,bg_rate,phase,dom_frac,dom_lock_p50,dom_lock_p99,bg_lock_p50,bg_lock_p99,dom_phase_bins"
 
 int main(int argc, char **argv)
 {
@@ -486,6 +634,9 @@ int main(int argc, char **argv)
         {"bakery-arity", required_argument, 0, 1008},
         {"active", required_argument, 0, 1010},
         {"groups", required_argument, 0, 1022},
+        {"skew", required_argument, 0, 1023},
+        {"bg-rate", required_argument, 0, 1024},
+        {"phase", required_argument, 0, 1025},
         {"retain", no_argument, 0, 1011},
         {"retain-check", required_argument, 0, 1012},
         {"retain-poll", required_argument, 0, 1013},
@@ -589,6 +740,37 @@ int main(int argc, char **argv)
         case 1019: if (ncl_hot_opt(&cfg, "window", optarg) < 0) return 2; break;
         case 1020: if (ncl_hot_opt(&cfg, "lease", optarg) < 0) return 2; break;
         case 1021: if (ncl_hot_opt(&cfg, "admit", optarg) < 0) return 2; break;
+        case 1023:
+            skew = atof(optarg);
+            if (!(skew > 0 && skew <= 1)) {
+                fprintf(stderr, "--skew: 0 < F <= 1\n");
+                return 2;
+            }
+            break;
+        case 1024:
+            bg_rate = parse_rate(optarg);
+            if (!(bg_rate >= 0)) {
+                fprintf(stderr, "--bg-rate: R >= 0 (req/s; k, M suffixes)\n");
+                return 2;
+            }
+            break;
+        case 1025: {
+            char *end;
+            phase_us = strtod(optarg, &end);
+            if (*end == ':') {
+                if (!strcmp(end + 1, "next")) phase_layout = 'n';
+                else if (!strcmp(end + 1, "far")) phase_layout = 'f';
+                else if (!strcmp(end + 1, "rand")) phase_layout = 'r';
+                else end = (char *)"x";
+            } else if (*end) {
+                end = (char *)"x";
+            }
+            if (*end == 'x' || !(phase_us >= 1)) {
+                fprintf(stderr, "--phase: US[:next|far|rand], US >= 1\n");
+                return 2;
+            }
+            break;
+        }
         case 1022: {
             char *e;
             group_g = (int)strtol(optarg, &e, 10);
@@ -693,6 +875,41 @@ int main(int argc, char **argv)
         return 2;
     }
     nactive = __builtin_popcountll(active_mask);
+    for (int n = 0, k = 0; n < nnodes; n++)
+        if (node_active(n))
+            active_list[k++] = n;
+    dom_on = skew > 0 || bg_rate >= 0;
+    if (skew > 0 && bg_rate >= 0) {
+        fprintf(stderr, "--skew (open loop) and --bg-rate (closed loop): one or the other\n");
+        return 2;
+    }
+    if (skew > 0 && (arrival != ARR_POISSON)) {
+        fprintf(stderr, "--skew needs Poisson open loop (-r RATE, -A poisson)\n");
+        return 2;
+    }
+    if (bg_rate >= 0 && arrival != ARR_CLOSED) {
+        fprintf(stderr, "--bg-rate is for closed loop (no -r); use --skew in open loop\n");
+        return 2;
+    }
+    if (phase_us > 0 && !dom_on) {
+        fprintf(stderr, "--phase needs --skew or --bg-rate\n");
+        return 2;
+    }
+    if (dom_on && group_g) {
+        fprintf(stderr, "--skew / --bg-rate: not with --groups\n");
+        return 2;
+    }
+    if (skew > 0 && skew < 1 && nactive < 2) {
+        fprintf(stderr, "--skew F < 1 needs at least 2 active nodes\n");
+        return 2;
+    }
+    if (skew > 0) {
+        lam_dom = skew * rate / nthreads;
+        lam_bg = nactive > 1 ? (1 - skew) * rate / ((nactive - 1) * nthreads) : 0;
+    } else if (bg_rate >= 0) {
+        lam_bg = nactive > 1 ? bg_rate / ((nactive - 1) * nthreads) : 0;
+    }
+    lam_max = lam_dom > lam_bg ? lam_dom : lam_bg;
     if (group_g) {
         if (nactive < nnodes) {
             fprintf(stderr, "--groups: not with --active\n");
@@ -752,6 +969,10 @@ int main(int argc, char **argv)
     cs_cycles = ncl_ns_to_cycles(cs_ns);
     think_cycles = ncl_ns_to_cycles(think_ns);
     cyc_per_ns = (double)ncl_ns_to_cycles(1000000) / 1e6;
+    if (dom_on) {
+        phase_cycles = (uint64_t)(phase_us * 1e3 * cyc_per_ns);
+        dom_seq_init();
+    }
 
     int rc = node_main(harness.node);
     if (rc || harness.node != 0) {
@@ -782,6 +1003,11 @@ int main(int argc, char **argv)
         }
         for (int h = 0; h < H__COUNT; h++)
             hist_merge(&tot->h[h], &nr->h[h]);
+        tot->dom_completed += nr->dom_completed;
+        for (int b = 0; b < DOM_BINS; b++)
+            tot->dom_bins[b] += nr->dom_bins[b];
+        hist_merge(&tot->h_dom, &nr->h_dom);
+        hist_merge(&tot->h_bg, &nr->h_bg);
     }
 
     double window = secs - warmup;
@@ -828,12 +1054,28 @@ int main(int argc, char **argv)
         if (*q == ',')
             *q = ';';
     char ret_buf[64], hot_buf[64], react_buf[48];
+    /* --skew / --bg-rate: role columns ("-" when off). */
+    char skew_s[16] = "-", bgr_s[24] = "-", phase_s[32] = "-", bins_s[96] = "-";
+    double dom_frac = tot->completed ? (double)tot->dom_completed / (double)tot->completed : 0;
+    if (skew > 0)
+        snprintf(skew_s, sizeof skew_s, "%g", skew);
+    if (bg_rate >= 0)
+        snprintf(bgr_s, sizeof bgr_s, "%.0f", bg_rate);
+    if (dom_on && phase_us > 0) {
+        snprintf(phase_s, sizeof phase_s, "%g:%s", phase_us,
+                 phase_layout == 'f' ? "far" : phase_layout == 'r' ? "rand" : "next");
+        size_t o = 0;
+        for (int b = 0; b < DOM_BINS && o < sizeof bins_s; b++)
+            o += (size_t)snprintf(bins_s + o, sizeof bins_s - o, "%s%.3f", b ? ";" : "",
+                                  tot->dom_completed ? (double)tot->dom_bins[b] * DOM_BINS / (double)tot->dom_completed : 0.0);
+    }
     char bak_arity[16] = "-"; /* BAKERY: 0 = flat */
     if (cfg.alg == NCL_ALG_BAKERY)
         snprintf(bak_arity, sizeof bak_arity, "%d", ncl_bakery_arity);
     if (csv) {
         printf("%s,%s,%d,%d,%d,%u,%u,%zu,%u,%d,%s,%d,%u,%u,%s,%.0f,%.0f,%.0f,%.5f,"
-               "%.0f,%lu,%lu,%lu,%lu,%lu,%.0f,%lu,%lu,%lu,%lu,%lu,%lu,%.4f,%s,%.1f,%.3f,%s,%.3f,%.3f,%s,%s,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%s,%s,%s,%d,%d,%s,%s,%s,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s,%.4f,%.4f,%.5f,%.5f,%s,%s,%llu,%.0f,%.0f,%.4f,%.4f\n",
+               "%.0f,%lu,%lu,%lu,%lu,%lu,%.0f,%lu,%lu,%lu,%lu,%lu,%lu,%.4f,%s,%.1f,%.3f,%s,%.3f,%.3f,%s,%s,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%s,%s,%s,%d,%d,%s,%s,%s,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s,%.4f,%.4f,%.5f,%.5f,%s,%s,%llu,%.0f,%.0f,%.4f,%.4f,"
+               "%s,%s,%s,%.4f,%lu,%lu,%lu,%lu,%s\n",
                ncl_alg_name(cfg.alg), ncl_backend_name(cfg.backend), nnodes, nthreads, nlocks,
                cs_ns, think_ns, footprint, cfg.dev_lat_ns, cfg.no_submutex, ncl_mode_name(cfg.mode),
                cfg.mode != NCL_MODE_PHASE1 ? (cfg.local_cap > 0 ? cfg.local_cap : 64) : 0, ncl_backoff_cap,
@@ -878,7 +1120,11 @@ int main(int argc, char **argv)
                (unsigned long long)(tot->base.react_up + tot->base.react_down),
                tot->base.react_lam_acqs ? (double)tot->base.react_slow_ns / (double)tot->base.react_lam_acqs : 0.0,
                tot->base.react_tour_acqs ? (double)tot->base.react_tour_ns / (double)tot->base.react_tour_acqs : 0.0,
-               RX_FRAC(1), RX_FRAC(2));
+               RX_FRAC(1), RX_FRAC(2),
+               skew_s, bgr_s, phase_s, dom_on ? dom_frac : 0.0,
+               (unsigned long)hist_pct(&tot->h_dom, 0.5), (unsigned long)hist_pct(&tot->h_dom, 0.99),
+               (unsigned long)hist_pct(&tot->h_bg, 0.5), (unsigned long)hist_pct(&tot->h_bg, 0.99),
+               bins_s);
     } else {
         printf("alg=%s backend=%s mode=%s%s nodes=%d threads/node=%d locks=%d cs=%uns "
                "footprint=%zuB lat=%uns secs=%.2f warmup=%.2f\n",
@@ -889,6 +1135,18 @@ int main(int argc, char **argv)
             printf("active nodes: %s (%d of %d)\n", active_desc, nactive, nnodes);
         if (group_g)
             printf("groups: %s, %d groups, %d locks each\n", groups_desc, ngroups, nlocks / ngroups);
+        if (dom_on) {
+            printf("dominant: %s%s%s phase=%s  dominant share=%.3f (%.0f req/s)  lock p50/p99 ns: "
+                   "dominant %lu/%lu, background %lu/%lu (%lu requests)\n",
+                   skew > 0 ? "skew=" : "bg_rate=", skew > 0 ? skew_s : bgr_s,
+                   skew > 0 ? "" : " req/s", phase_s, dom_frac,
+                   (double)tot->dom_completed / (secs - warmup),
+                   (unsigned long)hist_pct(&tot->h_dom, 0.5), (unsigned long)hist_pct(&tot->h_dom, 0.99),
+                   (unsigned long)hist_pct(&tot->h_bg, 0.5), (unsigned long)hist_pct(&tot->h_bg, 0.99),
+                   (unsigned long)tot->h_bg.n);
+            if (phase_us > 0)
+                printf("dominant completions by eighth of the phase (1 = even): %s\n", bins_s);
+        }
         printf("mem: %s\n", ncl_mem_describe());
         printf("cpus: %s\n", pin ? ncl_cpus_describe() : "unpinned");
         if (arrival == ARR_CLOSED)
