@@ -399,9 +399,6 @@ static void usage(const char *argv0)
             "  -R LINES    server handoff: chain window = succ[] lines per lock (power of two;\n"
             "              default 4N rounded up)\n"
             "  -O on|off   handoff: overlap the release's data writeback with its loads (on)\n"
-            "  -Q MODE     multi-line metadata reads (scans, server poll): batch (cached-flush:\n"
-            "              flush all, one mfence, parallel loads) | probe (scans: first candidate\n"
-            "              alone, batch the rest on a miss; default) | serial\n"
             "  -U LAYOUT   metadata layout: uniform (default) | split (uc, emu: scanned arrays\n"
             "              b[], present[], announce[], server queues in a cached region with\n"
             "              batched reads; single words stay uncached)\n"
@@ -418,13 +415,10 @@ static void usage(const char *argv0)
             "  --bakery-arity K  -a bakery: tree of K-way nodes (0 = one flat node, default)\n"
             "  --bakery-poll pred|all  -a bakery wait: poll the predecessor (default) or re-read\n"
             "                every blocker on each poll (ablation)\n"
-            "  --bakery-wait classic|strict  -a bakery: a blocker once seen not choosing is\n"
-            "                waited on by its ticket only (classic, default), or waited on\n"
-            "                while choosing on every read (strict)\n"
             "  --retain      tournament: prefix retention (design.md §4g g1; phase1/local): keep\n"
             "                the levels below the lowest one with a waiter; a per-node\n"
             "                sweeper drops them on a waiter or lease expiry\n"
-            "  --retain-check both|acquire|release|none  where kept levels are checked for\n"
+            "  --retain-check acquire|release|none  where kept levels are checked for\n"
             "                waiters besides the sweeper (acquire)\n"
             "  --retain-poll US  sweeper poll period (10; 0 = yield)\n"
             "  --retain-lease US  drop kept levels this long after they were kept (1000)\n"
@@ -452,10 +446,6 @@ static void usage(const char *argv0)
             "                acquisitions met another node, back when <= D of the last 64, after >= W\n"
             "                acquisitions on the tournament (default\n"
             "                12:4:64+t128:75+b16+k16+l110+f8)\n"
-            "                cU:D[:W]: weigh each Lamport acquisition by its retries + slow path\n"
-            "                (<= 15 each); up when their sum over the last 16 >= U\n"
-            "                +rA:T[n] (suffix): also up when, over A Lamport acquisitions, retries\n"
-            "                reach T/1000 per acquisition (n: T at 32 nodes, scaled by levels/N)\n"
             "                +tA:F (suffix): also up when, over A Lamport acquisitions, the mean\n"
             "                slow time (first retry or slow path to success) >= F%% of the lock's\n"
             "                tournament acquisition time (EWMA, measured in tournament mode)\n"
@@ -494,7 +484,6 @@ int main(int argc, char **argv)
         {"react", required_argument, 0, 1006},
         {"bakery-poll", required_argument, 0, 1007},
         {"bakery-arity", required_argument, 0, 1008},
-        {"bakery-wait", required_argument, 0, 1009},
         {"active", required_argument, 0, 1010},
         {"groups", required_argument, 0, 1022},
         {"retain", no_argument, 0, 1011},
@@ -515,7 +504,7 @@ int main(int argc, char **argv)
         {0, 0, 0, 0},
     };
     int wait_set = 0;
-    while ((c = getopt_long(argc, argv, "n:t:l:a:b:L:s:W:c:T:f:r:A:S:M:K:B:Y:F:G:X:R:Q:O:U:mCHPh", lopts,
+    while ((c = getopt_long(argc, argv, "n:t:l:a:b:L:s:W:c:T:f:r:A:S:M:K:B:Y:F:G:X:R:O:U:mCHPh", lopts,
                             NULL)) != -1) {
         switch (c) {
         case 'n': nnodes = atoi(optarg); break;
@@ -539,18 +528,6 @@ int main(int argc, char **argv)
         case 'K': cfg.local_cap = atoi(optarg); break;
         case 'R': cfg.chain_lines = atoi(optarg); break;
         case 'O': ncl_wb_overlap = strcmp(optarg, "off") != 0; break;
-        case 'Q':
-            if (!strcmp(optarg, "batch"))
-                ncl_meta_batch = NCL_META_BATCH;
-            else if (!strcmp(optarg, "serial"))
-                ncl_meta_batch = NCL_META_SERIAL;
-            else if (!strcmp(optarg, "probe"))
-                ncl_meta_batch = NCL_META_PROBE;
-            else {
-                fprintf(stderr, "-Q: batch|probe|serial\n");
-                return 2;
-            }
-            break;
         case 'U':
             if (!strcmp(optarg, "split"))
                 cfg.meta_split = 1;
@@ -600,11 +577,6 @@ int main(int argc, char **argv)
             else if (strcmp(optarg, "clflushopt")) { usage(argv[0]); return 2; }
             break;
         case 1008: ncl_bakery_arity = atoi(optarg); break;
-        case 1009:
-            if (!strcmp(optarg, "classic")) ncl_bakery_wait_classic = 1;
-            else if (!strcmp(optarg, "strict")) ncl_bakery_wait_classic = 0;
-            else { fprintf(stderr, "--bakery-wait: strict|classic\n"); return 2; }
-            break;
 
         case 1011: cfg.retain = 1; break;
         case 1012: if (ncl_retain_opt("check", optarg) < 0) return 2; break;
@@ -883,7 +855,7 @@ int main(int argc, char **argv)
                PER(tot->paths[NCL_PATH_GLOBAL_HANDOFF]), PER(tot->paths[NCL_PATH_LOCAL_HANDOFF]),
                PER(tot->ho.missed_announce), PER(tot->ho.owner_polls), PER(tot->ho.gate_entries),
                PER(tot->ho.announce_loads),
-               ncl_chain_window(), !ncl_meta_batching() ? "serial" : ncl_meta_batch == NCL_META_PROBE ? "probe" : "batch",
+               ncl_chain_window(), !ncl_meta_batching() ? "serial" : "probe",
                cfg.mode != NCL_MODE_HANDOFF ? "-" : ncl_wb_overlap ? "on" : "off",
                cfg.meta_split ? "split" : "uniform", ncl_mem_node(),
                cfg.backend == NCL_BACKEND_UC ? ncl_mem.uc_pool_node : -1, ncl_wb_mode_name(),
@@ -891,7 +863,7 @@ int main(int argc, char **argv)
                cfg.mode != NCL_MODE_HANDOFF || cfg.alg == NCL_ALG_SERVER ? "-" : WAIT_NAME(cfg.handoff_wait),
                PER(tot->ho.grant_polls), ho_desc, PER(tot->ho.gate_skips), bak_arity,
                cfg.alg != NCL_ALG_BAKERY ? "-" : ncl_bakery_poll_all ? "all" : "pred",
-               cfg.alg != NCL_ALG_BAKERY ? "-" : ncl_bakery_wait_classic ? "classic" : "strict",
+               cfg.alg != NCL_ALG_BAKERY ? "-" : "classic",
                active_desc, ncl_retain_describe(ret_buf, sizeof ret_buf),
                PER(tot->base.ret_hits), PER(tot->base.ret_levels_skipped),
                PER(tot->base.ret_acq_drops + tot->base.ret_rel_drops + tot->base.ret_sweep_drops +

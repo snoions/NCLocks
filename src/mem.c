@@ -24,7 +24,6 @@
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 
-int ncl_meta_batch = NCL_META_PROBE;
 struct ncl_mem ncl_mem;
 static int wb_mode = NCL_WB_CLFLUSHOPT; /* survives ncl_mem_init's reset */
 

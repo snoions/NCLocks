@@ -32,7 +32,8 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
     that the old layout loses grants. Use it to check correctness.
   - Multi-line metadata reads (scans, server poll) go through `ncl_uc_load_many` /
     `ncl_uc_scan_first`: batched on cached-flush (all flushes, one mfence, parallel loads;
-    scans probe the first, hinted slot alone first: `-Q probe`, default; `batch`, `serial`), serial with early exit elsewhere. Loads within a batch are
+    scans probe the first, hinted slot alone, then batch the rest; the `-Q batch|serial`
+    alternatives were removed after measurement), serial with early exit elsewhere. Loads within a batch are
     unordered. 2b and the (c) chain issue the release's data writeback without a fence
     and rely on their fence before the handoff store (`-O on|off`). Notes and uc vs
     cached-flush measurements: `docs/backends.md`.
@@ -64,12 +65,12 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   (FCFS convoys under oversubscription). `--debug-bakery 1|2` with `--bakery-delay` must
   FAIL. `--bakery-arity K` (g5b): a tree of K-way bakery nodes instead (fewer lines read per
   acquisition; the flat bakery hits the CXL device's read bandwidth at 16-32 nodes),
-  released root to leaf (`--debug-bakery 4` = leaf first, must FAIL). `--bakery-wait classic`
-  (g3, default): once a blocker was seen not choosing after our ticket was visible, wait on
-  its ticket only (`strict` = the spec's first pseudocode; `--debug-bakery 8` with classic
-  must FAIL).
-  CSV columns `bakery_arity`, `bakery_wait`; sweep phases `bakery`, `kvbakery`, `bktree`,
-  `kvbktree`, `bkwait`, `kvbkwait`, `bkhost` (multi-host questions: open loop below the
+  released root to leaf (`--debug-bakery 4` = leaf first, must FAIL). Wait rule: classic
+  (g3): once a blocker was seen not choosing after our ticket was visible, wait on its
+  ticket only (`--debug-bakery 8` must FAIL; the spec's strict rule, `--bakery-wait strict`,
+  was removed after measurement: never better).
+  CSV columns `bakery_arity`, `bakery_wait` (always `classic`); sweep phases `bakery`, `kvbakery`, `bktree`,
+  `kvbktree`, `bkhost` (multi-host questions: open loop below the
   device's read-bandwidth cap at 16-32 nodes; flat vs tree under injected latency `-L`). Not model-checked.
   Biased tournaments g7, g8 are not implemented.
 - `-a tournament --retain --hot K` (design §4g g2, not model-checked): hot-slot subtree H
@@ -87,7 +88,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
 - `-a tournament --retain` (design §4g g1, not model-checked): prefix retention. A global
   release keeps the levels below the lowest one with a waiter (`kept_levels`, node-local); the
   next acquisition starts above them. Waiters on kept levels are found by the acquire check (default;
-  `--retain-check both` adds the release check, measured not to pay) and a per-node sweeper thread (`--retain-poll`,
+  `--retain-check release|none` for tests; both together were measured not to pay and removed) and a per-node sweeper thread (`--retain-poll`,
   `--retain-lease`, `--retain-max`), which drops only after try-locking the lock's submutex
   (the submutex is the lease; `ncl_sub_trylock`). The sweeper is required for liveness
   (cross-lock deadlock without it). Learned keep height, `--retain-probe` (default 16; 0 =
@@ -153,13 +154,9 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
 - `-a reactive` (design §4f): per-lock switch between Lamport and the tournament on the
   rate of cross-node contention (`--react U:D[:W]`: up when >= U of the node's
   last 16 global acquisitions met another node, down when <= D of the last 64, after >= W
-  acquisitions in tournament mode; `--react cU:D[:W]`: the up rule weighs each Lamport
-  acquisition by its retries + slow path, capped at 15, and switches when their sum over the last 16
-  is >= U, since a contended Lamport acquisition costs more at large N: fixes 32x2 L=16-64 but
-  over-promotes cold locks, not the default; suffix `+rA:T[n]`: a second up trigger next to
-  the bit count, retries per Lamport acquisition >= T/1000 over windows of A, n = T at 32 nodes
-  scaled by levels/N (neither fixed the 32x2 cells: they oscillate, the down rule sends
-  them back to Lamport); suffix `+b[K]`: down-switch backoff, a node doubles its tournament
+  acquisitions in tournament mode; a cost-weighted up rule (`cU:D`) and a retry-rate
+  trigger (`+rA:T`) were measured and removed: neither fixed the 32x2 cells, which
+  oscillate because the down rule sends them back to Lamport); suffix `+b[K]`: down-switch backoff, a node doubles its tournament
   dwell when a Lamport epoch ends in a switch up within K x W of its acquisitions (fixes
   the oscillating cells, as does a fixed dwell of 256; 32x2 L=64 does not oscillate: Lamport
   looks uncontended there but its rare retries cost ~100 us each); suffix `+tA:F`: latency
@@ -174,8 +171,8 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   `react3`, `kvreact3` (base `REACT3_BASE`, without the bakery mode), CSV columns
   `react_tour_frac`, `react_bak_frac`, KV `bakery_acq_frac`; sweep phases `reactup`,
   `kvreactup`; default `12:4:64+t128:75+b16+k16+l110+f8` in the library and in sweeps
-  (`REACT_BEST`): measured 2026-12-03, at 4-16 nodes no cell below 0.91 (microbench) / 0.90
-  (KV) of the best of Lamport, the tournament and the flat bakery; at 32 nodes the bakery
+  (`REACT_BEST`): measured 2026-12-03 (with the trimmed timing: TSC, sampled node-wide EWMAs), at
+  4-16 nodes no cell below 0.91 (microbench) / 0.93 (KV) of the best of Lamport, the tournament and the flat bakery; at 32 nodes the bakery
   mode is off (`12:4:64+t128:75+b16`, measured 2026-12-02: no microbench cell below 0.94 of
   the better of Lamport and the tournament). Lamport's `y`
   holds INVALID while the tournament is active, so a Lamport fast-path acquisition needs no

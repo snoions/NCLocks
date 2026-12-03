@@ -40,7 +40,8 @@ writeback that real non-coherent hardware would not pay.
   - the Peterson wait (`flag[other]` and `turn` together);
   - 2b `pick_waiter` with `-X scan`;
   - the lock server's poll round (all N queue slots).
-- `-Q probe|batch|serial` (bench and stress; default `probe`, see below) for A/B; CSV column `meta_batch`.
+- Scans probe first (below). The A/B switch `-Q probe|batch|serial` was removed after these
+  measurements; CSV column `meta_batch` is `probe` where reads are batched, else `serial`.
 - Server poll on serial backends keeps load-then-process per slot. A first version loaded
   all N slots before processing any; on `uc` at N=8 that delayed each grant by up to 7
   uncached loads (about 500 ns) and cost 35% capacity (1.21 -> 0.80M).
@@ -113,9 +114,9 @@ Raw data: `results/backends_batch_uc_cf.csv` (`variant` column; `cf` = cached-fl
   and padding to the host's writeback granularity. Implemented as `-U split`; see
   "Per-region memory types" below.
 
-## Probe first, then batch (`-Q probe`, the default)
+## Probe first, then batch (formerly `-Q probe`; now the only mode)
 
-`ncl_uc_scan_first` with `-Q probe` reads the first candidate alone (one `flushopt; mfence;
+`ncl_uc_scan_first` reads the first candidate alone (one `flushopt; mfence;
 load`). If that slot is 0, it batches the rest. The first candidate is the hinted or next
 slot (`reset_hint`, me+1). Under contention it usually decides, so a saturated scan costs
 one load as in serial mode; an empty scan costs one load plus one batch. Only scans

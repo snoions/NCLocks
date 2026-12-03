@@ -75,11 +75,6 @@
 #              CSV column bakery_arity.
 #   kvbktree   KV store at KV_NT, 2a: bakery at each BKTREE_K vs the Lamport map, the 16-hottest
 #              map and reactive (REACT_BEST); uniform, Zipf 0.99, Zipf 0.99 + affinity 0.9, L=1024
-#   bkwait     bakery wait rule, --bakery-wait strict vs classic, at each BKWAIT_K (0 = flat),
-#              with the tournament as reference. Parts: nt (BAKERY_NT, L=1 and 16, Phase 1
-#              and 2a), t1 (BAKERY_T1_NT, Phase 1, L=1). CSV column bakery_wait.
-#   kvbkwait   KV store at KV_NT, 2a, L=1024: bakery strict vs classic at each BKWAIT_K;
-#              uniform, Zipf 0.99, Zipf 0.99 + affinity 0.9
 #   react3     the bakery as reactive's third mode (--react ...+k[+l][+f]): reactive (REACT3_BASE)
 #              without and with each suffix in REACT3_KS, and react+g2 (ROB_K slots) without
 #              and with each in REACT3_G2_KS, against Lamport, the tournament and the flat
@@ -109,7 +104,7 @@
 #              (REACT_BEST) and the bounds, now on the same CPUs as the subset they bound
 #              (--cpus: the bound's node k runs where the subset's k-th node runs). Variants
 #              G1_VARIANTS (retain = defaults: acquire check, learned keep height;
-#              retain_both = plus the release check; retain_always = keep at every
+#              retain_always = keep at every
 #              release; retain_acq = explicit acquire check), Phase 1
 #              and 2a, L=1, think G1_THINK, at G1_NT. Part all (think 0): every node active,
 #              L = 1, 16, 256: what retention costs when contended or spread over many locks.
@@ -226,7 +221,6 @@ BAKERY_T1_NT=${BAKERY_T1_NT:-"16x1 32x1"}       # phase bakery, part t1
 BAKERY_POLL_NT=${BAKERY_POLL_NT:-"16x3 32x2"}   # phase bakery, parts poll_pred / poll_all
 REACT_BEST=${REACT_BEST:-12:4:64+t128:75+b16+k16+l110+f8}                # reactive threshold in bakery / kvbakery
 BKTREE_K=${BKTREE_K:-"0 2 4 8"}                  # phases bktree / kvbktree: bakery arities (0 = flat)
-BKWAIT_K=${BKWAIT_K:-"0 2 4"}                     # phases bkwait / kvbkwait
 REACT3_BASE=${REACT3_BASE:-12:4:64+t128:75+b16}   # phases react3 / kvreact3: reactive without the bakery mode
 REACT3_KS=${REACT3_KS:-"+k +k+l +k+f +k+l+f"}    # phases react3 / kvreact3: bakery-mode suffixes
 REACT3_G2_KS=${REACT3_G2_KS:-"+k+l+f"}           # the same, with g2
@@ -263,7 +257,7 @@ G2GRP_LPG=${G2GRP_LPG:-1}                        # phase g2grp: locks per group
 G2GRP_THINK=${G2GRP_THINK:-"0 2000"}             # phase g2grp: closed-loop think time, ns
 # phase kvg2: key distributions (@ = space)
 KVG2_KEYS=${KVG2_KEYS:-"-d@uniform -z@0.99 -z@0.99@-F@0.9 -z@0.99@-F@0.9@--share@2:adj -z@0.99@-F@0.9@--share@2:far -z@0.99@-F@0.9@--share@2:rand -z@0.99@-F@0.9@--share@4:adj"}
-G1_VARIANTS=${G1_VARIANTS:-"retain retain_both retain_always"} # phase g1: retention variants (g1_variant)
+G1_VARIANTS=${G1_VARIANTS:-"retain retain_always"} # phase g1: retention variants (g1_variant)
 KV=${KV:-$ROOT/build/ncl_kv}
 KV_NT=${KV_NT:-16x3}
 # U:D[:W]: up when >= U of the last 16 contended; down when <= D of the last 64, after
@@ -838,33 +832,6 @@ kvbktree() {
   done; done
 }
 
-# Bakery variants for bkwait: the tournament, then strict and classic at each
-# BKWAIT_K below $1 (0 = flat).
-bkwait_variants() {
-  BKV=("-a tournament")
-  local k w
-  for k in $BKWAIT_K; do
-    [ "$k" = 0 ] || [ "$k" -lt "$1" ] || continue
-    for w in strict classic; do BKV+=("-a bakery --bakery-arity $k --bakery-wait $w"); done
-  done
-}
-
-bkwait() {
-  local csv=$OUT/bkwait.csv; header "$csv"
-  local MODES=("-M phase1" "-M local -K 64")
-  local v m l
-  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
-    for nt in $BAKERY_NT; do nt_split "$nt"; bkwait_variants "$N"; for l in 1 16; do
-      for m in "${MODES[@]}"; do for v in "${BKV[@]}"; do
-        run "$csv" "$rep" "$c:nt" $v $m -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
-      done; done
-    done; done
-    for nt in $BAKERY_T1_NT; do nt_split "$nt"; bkwait_variants "$N"; for v in "${BKV[@]}"; do
-      run "$csv" "$rep" "$c:t1" $v -n "$N" -t "$T" -l 1 ${CFG[$c]} "${COMMON[@]}"
-    done; done
-  done; done
-}
-
 # The bakery as reactive's third mode: reactive and react+g2, without and with the
 # suffixes in REACT3_KS / REACT3_G2_KS.
 react3() {
@@ -928,25 +895,6 @@ bkhost() {
   done; done
 }
 
-kvbkwait() {
-  [ -x "$KV" ] || die "$KV not built"
-  local csv=$OUT/kvbkwait.csv
-  [ -s "$csv" ] || echo "rep,config,$("$KV" -H)" >"$csv"
-  local RUNBIN=$KV N T c v k w
-  N=${KV_NT%x*}; T=${KV_NT#*x}
-  local KC=(-n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C)
-  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
-    for v in "-d uniform" "-z 0.99" "-z 0.99 -F 0.9"; do
-      for k in $BKWAIT_K; do
-        [ "$k" = 0 ] || [ "$k" -lt "$N" ] || continue
-        for w in strict classic; do
-          run "$csv" "$rep" "$c:closed" $v -l 1024 -a bakery --bakery-arity "$k" --bakery-wait "$w" -M local ${CFG[$c]} "${KC[@]}"
-        done
-      done
-    done
-  done; done
-}
-
 g1bound() {
   local csv=$OUT/g1bound.csv; header "$csv"
   local MODES=("-M phase1" "-M local -K 64")
@@ -990,7 +938,6 @@ g1_variant() {
   case $1 in
     retain) echo "-a tournament --retain" ;;
     retain_acq) echo "-a tournament --retain --retain-check acquire" ;;
-    retain_both) echo "-a tournament --retain --retain-check both" ;;
     retain_always) echo "-a tournament --retain --retain-probe 0" ;;
     *) die "unknown G1_VARIANTS entry $1" ;;
   esac
@@ -1203,8 +1150,8 @@ kvrobust() {
   done; done
 }
 
-# Reactive's switch-up rule: the bit-count rule (U:D:W) against the cost-weighted one
-# (cU:D:W) at each RUP_THR, with Lamport and the tournament as references. Same cells as
+# Reactive's switch rules at each RUP_THR, with Lamport and the tournament as
+# references. Same cells as
 # robust's part locks (ROB_NT x ROB_LOCKS, Phase 1 and 2a). CSV columns react,
 # react_switches.
 reactup() {
@@ -1292,8 +1239,6 @@ for ph in $PHASES; do
     kvbakery) kvbakery ;;
     bktree) bktree ;;
     kvbktree) kvbktree ;;
-    bkwait) bkwait ;;
-    kvbkwait) kvbkwait ;;
     bkhost) bkhost ;;
     react3) react3 ;;
     kvreact3) kvreact3 ;;

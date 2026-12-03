@@ -404,17 +404,12 @@ static void usage(const char *a0)
             "  --hot K [--hot-window US --hot-lease US --hot-admit cap|always]  with --retain:\n"
             "                hot-slot subtree on the tournament locks (§4g g2; as ncl_bench)\n"
             "  --bakery-arity K  -a bakery: tree of K-way nodes (0 = flat, default)\n"
-            "  --bakery-wait classic|strict  -a bakery wait rule (as ncl_bench; classic default)\n"
             "  -M MODE -K CAP -b BACKEND -U LAYOUT --wb clwb --mem-node N --cpus LIST: as ncl_bench\n"
             "  --react U:D[:W] -a reactive: to the tournament when >= U of the last 16 global\n"
             "                acquisitions met another node, back when <= D of the last 64, after >= W\n"
             "                acquisitions on the tournament (default\n"
             "                12:4:64+t128:75+b16+k16+l110+f8);\n"
             "                off: never switch\n"
-            "                cU:D[:W]: weigh each Lamport acquisition by its retries + slow path\n"
-            "                (<= 15 each); up when their sum over the last 16 >= U\n"
-            "                +rA:T[n] (suffix): also up when, over A Lamport acquisitions, retries\n"
-            "                reach T/1000 per acquisition (n: T at 32 nodes, scaled by levels/N)\n"
             "                +tA:F (suffix): also up when, over A Lamport acquisitions, the mean\n"
             "                slow time (first retry or slow path to success) >= F%% of the lock's\n"
             "                tournament acquisition time (EWMA, measured in tournament mode)\n"
@@ -470,7 +465,6 @@ int main(int argc, char **argv)
                                  {"pad-lines", required_argument, 0, 1009},
                                  {"raw-layout", no_argument, 0, 1010},
                                  {"bakery-arity", required_argument, 0, 1011},
-                                 {"bakery-wait", required_argument, 0, 1012},
                                  {"share", required_argument, 0, 1013},
                                  {"retain", no_argument, 0, 1014},
                                  {"retain-check", required_argument, 0, 1015},
@@ -534,11 +528,6 @@ int main(int argc, char **argv)
         case 1009: cfg.pad_lines = atoi(optarg); break;
         case 1010: cfg.raw_layout = 1; break;
         case 1011: ncl_bakery_arity = atoi(optarg); break;
-        case 1012:
-            if (!strcmp(optarg, "classic")) ncl_bakery_wait_classic = 1;
-            else if (!strcmp(optarg, "strict")) ncl_bakery_wait_classic = 0;
-            else { fprintf(stderr, "--bakery-wait: strict|classic\n"); return 2; }
-            break;
         case 1013: {
             char *e;
             share_g = (int)strtol(optarg, &e, 10);
@@ -804,7 +793,7 @@ int main(int argc, char **argv)
                tot->global_acq ? (double)tot->lamport_slow / (double)tot->global_acq : 0.0,
                tot->global_acq ? (double)tot->slow_mode_reads / (double)tot->global_acq : 0.0,
                lines_per_lock, cfg.raw_layout, bak_arity,
-               cfg.alg != NCL_ALG_BAKERY ? "-" : ncl_bakery_wait_classic ? "classic" : "strict",
+               cfg.alg != NCL_ALG_BAKERY ? "-" : "classic",
                share, ret_buf, hot_buf, PER_T(tot->ret_hits), PER_T(tot->ret_skipped),
                PER_T(tot->hot_acqs), PER_T(tot->hot_r_acqs), PER_T(tot->hot_claims),
                PER_T(tot->hot_frees),

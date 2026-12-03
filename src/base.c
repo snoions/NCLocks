@@ -1234,9 +1234,6 @@ static uint64_t tournament_lock_mode(struct ncl_base *b, int i, struct ncl_base_
 unsigned ncl_react_up = 12, ncl_react_down = 4, ncl_react_dwell = 64;
 int ncl_react_layout = 1; /* [x][y][mode]: measured faster (docs/cxl_results.md) */
 int ncl_react_off = 0;
-int ncl_react_cost = 0;
-unsigned ncl_react_rate_win = 0, ncl_react_rate_milli = 0;
-int ncl_react_rate_scale = 0;
 
 int ncl_react_backoff = 16;
 unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
@@ -1264,9 +1261,8 @@ int ncl_react_parse(const char *s)
         ncl_react_off = 1;
         return 0;
     }
-    int cost = s[0] == 'c';
-    unsigned u, d, w = 64, ra = 0, rt = 0, ta = 0, tp = 0;
-    int rs = 0, bo = 0, bk = 0, bf = 0;
+    unsigned u, d, w = 64, ta = 0, tp = 0;
+    int bo = 0, bk = 0, bf = 0;
     unsigned bl = 0;
     const char *plus = strchr(s, '+');
     for (const char *p = plus; p; p = strchr(p + 1, '+')) {
@@ -1317,17 +1313,6 @@ int ncl_react_parse(const char *s)
             if (sscanf(tok, "+t%u:%u%c", &ta, &tp, &extra) != 2 || ta < 16 || ta > 4096 ||
                 tp == 0 || tp > 1000)
                 return -1;
-        } else if (p[1] == 'r' && !ra) {
-            char tok[32], flag = 0, extra = 0;
-            if (len >= sizeof tok)
-                return -1;
-            memcpy(tok, p, len);
-            tok[len] = 0;
-            int kr = sscanf(tok, "+r%u:%u%c%c", &ra, &rt, &flag, &extra);
-            if (kr < 2 || kr > 3 || (kr == 3 && flag != 'n') || ra < 16 || ra > 4096 || rt == 0 ||
-                rt > 15000)
-                return -1;
-            rs = kr == 3;
         } else {
             return -1;
         }
@@ -1341,16 +1326,12 @@ int ncl_react_parse(const char *s)
     /* +l and +f refine the bakery mode: they need +k, and +f's N at most +k's. */
     if ((bl || bf) && (!bk || bf > bk))
         return -1;
-    int k = sscanf(head + cost, "%u:%u:%u", &u, &d, &w);
-    if (k < 2 || u > (cost ? 240u : 16u) || (cost && u == 0) || d > 64 || w < 64 || w > 1000000)
+    int k = sscanf(head, "%u:%u:%u", &u, &d, &w);
+    if (k < 2 || u > 16 || d > 64 || w < 64 || w > 1000000)
         return -1;
     ncl_react_up = u;
     ncl_react_down = d;
     ncl_react_dwell = w;
-    ncl_react_cost = cost;
-    ncl_react_rate_win = ra;
-    ncl_react_rate_milli = rt;
-    ncl_react_rate_scale = rs;
     ncl_react_backoff = bo;
     ncl_react_lat_win = ta;
     ncl_react_lat_pct = tp;
@@ -1367,10 +1348,6 @@ const char *ncl_react_describe(char *buf, size_t n)
         snprintf(buf, n, "off");
         return buf;
     }
-    char rate[32] = "";
-    if (ncl_react_rate_win)
-        snprintf(rate, sizeof rate, "+r%u:%u%s", ncl_react_rate_win, ncl_react_rate_milli,
-                 ncl_react_rate_scale ? "n" : "");
     char lat[24] = "";
     if (ncl_react_lat_win)
         snprintf(lat, sizeof lat, "+t%u:%u", ncl_react_lat_win, ncl_react_lat_pct);
@@ -1384,32 +1361,9 @@ const char *ncl_react_describe(char *buf, size_t n)
         snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+l%u", ncl_react_bak_lat);
     if (ncl_react_bak_floor)
         snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+f%d", ncl_react_bak_floor);
-    snprintf(buf, n, "%s%u:%u:%u%s%s%s%s", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
-             ncl_react_dwell, rate, lat, bo, bk);
+    snprintf(buf, n, "%u:%u:%u%s%s%s", ncl_react_up, ncl_react_down, ncl_react_dwell, lat, bo, bk);
     return buf;
 }
-/* Rate trigger: retries per window of ncl_react_rate_win Lamport acquisitions that
- * switch up, x1000 (threshold x window), for P participants. */
-static uint64_t rate_limit_x1000(int P)
-{
-    uint64_t t = (uint64_t)ncl_react_rate_milli * ncl_react_rate_win;
-    if (!ncl_react_rate_scale)
-        return t;
-    int d = 0;
-    while ((1 << d) < P)
-        d++;
-    /* t * (d / P) / (5 / 32) = t * 32 d / (5 P) */
-    return P > 1 ? t * 32 * (uint64_t)d / (5 * (uint64_t)P) : UINT64_MAX;
-}
-
-/* Sum of the 16 4-bit fields of x (<= 240). */
-static unsigned nibble_sum(uint64_t x)
-{
-    const uint64_t m = 0x0f0f0f0f0f0f0f0fULL;
-    x = (x & m) + ((x >> 4) & m);                       /* 8 bytes, each <= 30 */
-    return (unsigned)((x * 0x0101010101010101ULL) >> 56); /* <= 240: no carry out */
-}
-
 /* With g1/g2 (ncl_retain), reactive's tournament mode is g1's tournament (with g2:
  * the hot-slot subtree), defined below. */
 static void rx_tour_lock(struct ncl_base *b, int i, struct ncl_base_stats *st);
@@ -1436,11 +1390,10 @@ static void rx_lamport_epoch_end(struct ncl_base *b)
 static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
 {
     int m, path;
-    uint64_t c0, r0, s0, t0 = 0;
+    uint64_t c0, s0, t0 = 0;
     for (;;) {
         m = b->rx_guess;
         c0 = st->contended;
-        r0 = st->retried;
         s0 = st->react_slow_ns;
         if (m == 0) {
             /* g1: give back kept levels first. A node waiting in Lamport holds its
@@ -1532,9 +1485,6 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         if (b->rx_lastm == 0)
             rx_lamport_epoch_end(b);
         b->rx_hist = 0;
-        b->rx_cost = 0;
-        b->rx_rn = 0;
-        b->rx_rsum = 0;
         b->rx_tn = 0;
         b->rx_tsum = 0;
         b->rx_ln = 0;
@@ -1543,18 +1493,6 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_lastm = m;
     }
     b->rx_hist = (b->rx_hist << 1) | (st->contended != c0);
-    uint64_t ev = st->contended - c0;
-    b->rx_cost = (b->rx_cost << 4) | (ev > 15 ? 15 : ev);
-    int rate_up = 0;
-    if (ncl_react_rate_win && m == 0) {
-        uint64_t rr = st->retried - r0;
-        b->rx_rsum += rr > 15 ? 15 : (unsigned)rr;
-        if (++b->rx_rn >= ncl_react_rate_win) {
-            rate_up = (uint64_t)b->rx_rsum * 1000 >= rate_limit_x1000(b->P);
-            b->rx_rn = 0;
-            b->rx_rsum = 0;
-        }
-    }
     int lat_up = 0;
     if (ncl_react_lat_win && m == 0) {
         b->rx_tsum += st->react_slow_ns - s0;
@@ -1599,9 +1537,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         to = b->bak ? (m + 1 + (int)(b->rx_dbg++ & 1)) % 3 : 1 - m;
     else if (m == 0 && floor2)
         to = 2; /* +f: leave Lamport at once */
-    else if (m == 0 && (rate_up || lat_up ||
-                        (ncl_react_cost ? nibble_sum(b->rx_cost) >= ncl_react_up
-                                        : __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)))
+    else if (m == 0 && (lat_up || __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up))
         to = up1;
     else if (lat_sw == 1)
         to = 3 - m; /* +l: the other mode was faster */
@@ -1647,9 +1583,6 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_guess = to;
         b->rx_lastm = to;
         b->rx_hist = 0;
-        b->rx_cost = 0;
-        b->rx_rn = 0;
-        b->rx_rsum = 0;
         b->rx_tn = 0;
         b->rx_tsum = 0;
         b->rx_ln = 0;
@@ -1712,14 +1645,14 @@ void ncl_base_reactive_set_mode(ncl_line_t *lines, int P, int mode)
  * re-read the remaining blockers in one batch. "Changes", not "becomes 0":
  * the predecessor may release and re-enter between two polls. NOT
  * model-checked.
- * --bakery-wait classic (default): a blocker j once seen with choosing == 0
+ * Classic wait rule (design §4g g3): a blocker j once seen with choosing == 0
  * (any read after our round-3 fence) is waited on by ticket only; seeing it
  * choosing again drops it (its new doorway started after t was visible, so it
- * draws a larger ticket, and a choosing slot holds ticket 0). --bakery-wait
- * strict (the spec's first pseudocode) keeps waiting until j's new ticket is
- * published. */
+ * draws a larger ticket, and a choosing slot holds ticket 0). The strict rule
+ * (the spec's first pseudocode: wait until j's new ticket is published) was
+ * removed after measurement: classic was never worse beyond noise
+ * (docs/cxl_results.md, "Bakery wait rule"). */
 
-int ncl_bakery_wait_classic = 1;
 int ncl_debug_bakery = 0;
 uint64_t ncl_debug_bakery_delay = 0;
 int ncl_bakery_poll_all = 0;
@@ -1798,7 +1731,7 @@ static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats 
     ncl_uc_load_many(ls, n, v);                       /* round 2 */
     uint64_t t = 0;
     for (int k = 0; k < n; k++) {
-        /* DEBUG 8 (UNSAFE, classic only): clear j from this read, made before
+        /* DEBUG 8 (UNSAFE): clear j from this read, made before
          * our ticket was visible. */
         clr[k] = (ncl_debug_bakery & 8) && !(v[k] & BAK_CHOOSING);
         uint64_t tk = v[k] & ~BAK_CHOOSING;
@@ -1817,7 +1750,7 @@ static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats 
     /* Keep the blockers, with the value last seen. */
     int m = 0, saw_choosing = 0;
     for (int k = 0; k < n; k++) {
-        int c = ncl_bakery_wait_classic && (clr[k] || !(v[k] & BAK_CHOOSING));
+        int c = clr[k] || !(v[k] & BAK_CHOOSING);
         if (bak_blocks(v[k], idx[k], t, i, c)) {
             saw_choosing |= (v[k] & BAK_CHOOSING) != 0;
             ls[m] = ls[k];
@@ -1872,10 +1805,10 @@ static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats 
                 saw_choosing |= (v[k] & BAK_CHOOSING) != 0;
                 ls[m2] = ls[k];
                 idx[m2] = idx[k];
-                clr[m2] = clr[k] || (ncl_bakery_wait_classic && !(v[k] & BAK_CHOOSING));
+                clr[m2] = clr[k] || !(v[k] & BAK_CHOOSING);
                 v[m2++] = v[k];
             } else if (clr[k] && (v[k] & BAK_CHOOSING)) {
-                NCL_STAT(st->bak_classic_drops++); /* strict would have waited */
+                NCL_STAT(st->bak_classic_drops++); /* the strict rule would have waited */
             }
         }
         m = m2;

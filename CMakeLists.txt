@@ -91,7 +91,7 @@ foreach(alg lamport tournament hybrid server fastsrv ak)
     add_test(NAME stress_${alg}_emu_nosub
       COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a ${alg} -b emu -n 3 -t 3 -l 2 -i 10000 -m)
   endif()
-  # Batched multi-line reads (cached-flush only; default -Q batch): N=8 with the
+  # Batched multi-line reads (cached-flush; scans probe first): N=8 with the
   # scan-heavy options. Exercises the batch index logic on a coherent host;
   # it cannot expose missing flushes or fences (see include/ncl/mem.h).
   add_test(NAME stress_${alg}_cached-flush_batch_n8
@@ -144,12 +144,8 @@ set_tests_properties(emu_detects_missing_writeback_handoff PROPERTIES WILL_FAIL 
 add_test(NAME emu_detects_missing_invalidate_handoff
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a hybrid -b emu -n 4 -t 3 -l 1 -i 5000 -M handoff -K 1 --skip-inv)
 set_tests_properties(emu_detects_missing_invalidate_handoff PROPERTIES WILL_FAIL TRUE)
-add_test(NAME stress_hybrid_cached-flush_probe_n8
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a hybrid -b cached-flush -n 8 -t 2 -l 2 -i 10000 -Q probe)
-add_test(NAME stress_lamport_cached-flush_probe_n8
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a lamport -b cached-flush -n 8 -t 2 -l 2 -i 10000 -Q probe)
 add_test(NAME stress_tournament_cached-flush_probe_handoff_scan
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b cached-flush -n 8 -t 2 -l 2 -i 10000 -M handoff -X scan -K 1 -Q probe)
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b cached-flush -n 8 -t 2 -l 2 -i 10000 -M handoff -X scan -K 1)
 add_test(NAME stress_tournament_cached-flush_batch_handoff_scan
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament -b cached-flush -n 8 -t 2 -l 2 -i 10000 -M handoff -X scan -K 1)
 add_test(NAME stress_tournament_cached-flush_handoff_own_n8
@@ -276,7 +272,7 @@ foreach(be emu uc)
     COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a hybrid -b ${be} -U split -n 4 -t 2 -l 2 -i 10000 -M handoff --wait owner -K 1 --timeout 100)
   list(APPEND split_tests_${be} stress_hybrid_${be}_split_handoff_owner_cap1)
   add_test(NAME stress_hybrid_${be}_split_n8_batch
-    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a hybrid -b ${be} -U split -n 8 -t 2 -l 2 -i 10000 -Q batch --timeout 100)
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a hybrid -b ${be} -U split -n 8 -t 2 -l 2 -i 10000 --timeout 100)
   add_test(NAME stress_lamport_${be}_split_local
     COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a lamport -b ${be} -U split -n 4 -t 3 -l 2 -i 10000 -M local -H --timeout 100)
   list(APPEND split_tests_${be} stress_hybrid_${be}_split_n8_batch stress_lamport_${be}_split_local)
@@ -387,32 +383,17 @@ foreach(m phase1 local handoff)
   add_test(NAME stress_reactive_cf_${m}_fast_mode
     COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b cached-flush -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 0:64 --mode-delay 3000 --timeout 90)
 endforeach()
-# Cost-weighted switch-up (--react cU:D:W): a low threshold switches often under
-# contention; safe in every mode, on emu and cached-flush. Bad syntax is rejected.
-foreach(be emu cached-flush)
-  foreach(m phase1 local handoff)
-    add_test(NAME stress_reactive_cost_${be}_${m}
-      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react c2:8:64 --timeout 90)
-  endforeach()
-endforeach()
-add_test(NAME bench_rejects_react_cost_zero
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react c0:4)
-add_test(NAME bench_rejects_react_cost_over
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react c241:4)
-# Rate trigger (+rA:T[n]): a tiny window and threshold switch up on almost any retry.
-foreach(be emu cached-flush)
-  foreach(m phase1 local handoff)
-    add_test(NAME stress_reactive_rate_${be}_${m}
-      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 16:8:64+r16:1 --timeout 90)
-  endforeach()
-endforeach()
-add_test(NAME stress_reactive_rate_scaled_emu
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -l 2 -i 20000 -d 2000 -M local --react 12:4:64+r16:50n --timeout 90)
+# The cost-weighted up rule (prefix c) and the rate trigger (+r) were removed after
+# measurement; their syntax is rejected.
+add_test(NAME bench_rejects_react_cost
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react c4:4:64)
+add_test(NAME bench_rejects_react_rate
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+r128:190)
 # Down-switch backoff (+b[K]): a low up threshold switches often; safe in every mode.
 foreach(be emu cached-flush)
   foreach(m phase1 local handoff)
     add_test(NAME stress_reactive_backoff_${be}_${m}
-      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 4:8:64+r16:50n+b64 --timeout 90)
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 4:8:64+b64 --timeout 90)
   endforeach()
 endforeach()
 # Latency trigger (+tA:F): F = 1% switches up on almost any contended window, D = 64
@@ -429,12 +410,7 @@ add_test(NAME bench_rejects_react_lat_pct
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+t128:0)
 add_test(NAME bench_rejects_react_backoff_k
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+b0)
-add_test(NAME bench_rejects_react_rate_window
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+r8:190)
-add_test(NAME bench_rejects_react_rate_flag
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+r128:190x)
-set_tests_properties(bench_rejects_react_cost_zero bench_rejects_react_cost_over
-  bench_rejects_react_rate_window bench_rejects_react_rate_flag bench_rejects_react_backoff_k
+set_tests_properties(bench_rejects_react_cost bench_rejects_react_rate bench_rejects_react_backoff_k
   bench_rejects_react_lat_window bench_rejects_react_lat_pct
   PROPERTIES WILL_FAIL TRUE)
 # Bakery as a third mode (+k): maximal switching across all three modes (--debug-react 8
@@ -686,11 +662,6 @@ foreach(be emu uc)
     endif()
   endforeach()
 endforeach()
-add_test(NAME stress_bakery_strict_emu_doorway
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-wait strict -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --bakery-delay 3000 --timeout 200)
-add_test(NAME bakery_strict_emu_detects_ignore_choosing
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-wait strict -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --bakery-delay 3000 --debug-bakery 2 --timeout 40)
-set_tests_properties(bakery_strict_emu_detects_ignore_choosing PROPERTIES WILL_FAIL TRUE)
 foreach(m phase1 local handoff)
   add_test(NAME stress_bakery_emu_${m}_doorway
     COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 -M ${m} --bakery-delay 3000 --timeout 200)
@@ -737,27 +708,13 @@ add_test(NAME bakery_tree_detects_no_choosing
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-arity 4 -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --bakery-delay 3000 --debug-bakery 1 --timeout 60)
 set_tests_properties(bakery_tree_detects_no_choosing PROPERTIES WILL_FAIL TRUE)
 add_test(NAME kv_emu_bakery_tree_local COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a bakery --bakery-arity 2 -M local ${KV_ARGS})
-# Classic wait rule (--bakery-wait classic): flat and tree, doorway widened, 2a, cf, KV.
-# It must still need the choosing store (--debug-bakery 1), and clearing j from the
-# round-2 read, before our ticket is visible (--debug-bakery 8), must FAIL.
+# Classic wait rule (design §4g g3, the only rule): clearing j from the round-2 read,
+# made before our ticket is visible (--debug-bakery 8), must FAIL, flat and tree.
 foreach(k 0 2)
-  add_test(NAME stress_bakery_classic_emu_k${k}_doorway
-    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-arity ${k} --bakery-wait classic -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --bakery-delay 3000 --timeout 200)
-  add_test(NAME bakery_classic_k${k}_detects_no_choosing
-    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-arity ${k} --bakery-wait classic -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --bakery-delay 3000 --debug-bakery 1 --timeout 60)
   add_test(NAME bakery_classic_k${k}_detects_early_clear
-    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-arity ${k} --bakery-wait classic -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --bakery-delay 3000 --debug-bakery 8 --timeout 60)
-  set_tests_properties(bakery_classic_k${k}_detects_no_choosing bakery_classic_k${k}_detects_early_clear
-    PROPERTIES WILL_FAIL TRUE)
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-arity ${k} -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --bakery-delay 3000 --debug-bakery 8 --timeout 60)
+  set_tests_properties(bakery_classic_k${k}_detects_early_clear PROPERTIES WILL_FAIL TRUE)
 endforeach()
-add_test(NAME stress_bakery_classic_emu_split_local
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-wait classic -b emu -U split -n 6 -t 2 -l 3 -i 20000 -d 2000 -M local -K 1 --timeout 200)
-add_test(NAME stress_bakery_classic_cached-flush_n8
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-wait classic -b cached-flush -n 8 -t 2 -l 2 -i 10000 --timeout 100)
-add_test(NAME stress_bakery_classic_uc_n8
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --bakery-wait classic -b uc -n 8 -t 2 -l 2 -i 10000 --timeout 100)
-set_tests_properties(stress_bakery_classic_uc_n8 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ncl_uc_device)
-add_test(NAME kv_emu_bakery_classic_local COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a bakery --bakery-wait classic -M local ${KV_ARGS})
 
 # Tournament prefix retention (design §4g g1, --retain): stress in Phase 1 and
 # 2a, with a busy sweeper and zero lease (maximal dropping) and a widened window
@@ -766,12 +723,12 @@ add_test(NAME kv_emu_bakery_classic_local COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_k
 # dropping without the submutex (--debug-retain 1), a non-contiguous drop
 # (--debug-retain 2), and no sweeper with several locks (cross-lock deadlock,
 # caught by --timeout).
-# Tests keep levels at every release (--retain-probe 0, with both checks: with the
-# acquire check alone a waiter depends on the sweeper, slow when ctest oversubscribes
-# the CPUs) so the retention paths run on every acquisition; _check_acquire covers
-# the acquire-only default with it; stress_retain_emu_adaptive runs the default learned
+# Tests keep levels at every release (--retain-probe 0) so the retention paths run on
+# every acquisition, with the release check (with the acquire check alone a waiter
+# depends on the sweeper: about 2x slower when ctest oversubscribes the CPUs);
+# _check_acquire, cached-flush and uc cover the acquire-check default; stress_retain_emu_adaptive runs the default learned
 # keep height, and _probe1 the shortest probe interval (cap lowerings and probes).
-set(RETAIN_ARGS -a tournament --retain --retain-probe 0 --retain-check both -b emu -n 8 -t 2 -d 2000)
+set(RETAIN_ARGS -a tournament --retain --retain-probe 0 --retain-check release -b emu -n 8 -t 2 -d 2000)
 add_test(NAME stress_retain_emu
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${RETAIN_ARGS} -l 4 -i 30000 --timeout 200)
 add_test(NAME stress_retain_emu_adaptive
@@ -789,13 +746,13 @@ add_test(NAME stress_retain_emu_check_acquire
 add_test(NAME stress_retain_emu_check_release_max1
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${RETAIN_ARGS} -l 4 -i 20000 --retain-check release --retain-max 1 --timeout 200)
 add_test(NAME stress_retain_emu_n5_t3
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --retain --retain-probe 0 --retain-check both -b emu -n 5 -t 3 -l 2 -i 20000 -d 2000 --timeout 200)
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --retain --retain-probe 0 --retain-check release -b emu -n 5 -t 3 -l 2 -i 20000 -d 2000 --timeout 200)
 add_test(NAME stress_retain_emu_mix_algs
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${RETAIN_ARGS} -l 4 -i 20000 --mix-algs --timeout 200)
 add_test(NAME stress_retain_cached-flush_n8
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --retain --retain-probe 0 --retain-check both -b cached-flush -n 8 -t 2 -l 2 -i 10000 --timeout 100)
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --retain --retain-probe 0 -b cached-flush -n 8 -t 2 -l 2 -i 10000 --timeout 100)
 add_test(NAME stress_retain_uc_n8
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --retain --retain-probe 0 --retain-check both -b uc -n 8 -t 2 -l 2 -i 10000 --timeout 100)
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --retain --retain-probe 0 -b uc -n 8 -t 2 -l 2 -i 10000 --timeout 100)
 set_tests_properties(stress_retain_uc_n8 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ncl_uc_device)
 add_test(NAME retain_detects_sweeper_without_submutex
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${RETAIN_ARGS} -l 1 -i 20000 --retain-poll 0 --retain-lease 0 --retain-delay 2000 --debug-retain 1 --timeout 60)

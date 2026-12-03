@@ -284,8 +284,8 @@ struct ncl_node_stats {
  * Poll < 0 (--retain-poll off) runs without it: a negative test (must hang with
  * several locks). */
 extern int ncl_retain_poll_us, ncl_retain_lease_us;
-/* Command-line helper shared by the binaries: --retain-check acquire|release|both|none
- * (sets ncl_retain_check), --retain-poll US|off, --retain-lease US, --retain-max N,
+/* Command-line helper shared by the binaries: --retain-check acquire|release|none
+ * (sets ncl_retain_check; both checks together were removed: measured not to pay), --retain-poll US|off, --retain-lease US, --retain-max N,
  * --retain-probe P (learned keep height, 0 = always keep). opt: "check", "poll",
  * "lease", "max", "probe". 0 or -1 (message printed). */
 int ncl_retain_opt(const char *opt, const char *arg);

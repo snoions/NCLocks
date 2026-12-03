@@ -257,7 +257,6 @@ static void usage(const char *argv0)
             "  -O on|off     handoff: overlap release data writeback with its loads (default on)\n"
             "  -U LAYOUT     metadata layout: uniform (default) | split (scanned arrays in a\n"
             "                cached region; uc, emu)\n"
-            "  -Q MODE       multi-line reads of cached metadata (cached-flush, split): probe (default) | batch | serial\n"
             "  -F MODE       ak: fair (default, our fairness variant) | always (as published)\n"
             "  -H            precise dirty-range hints on release\n"
             "  -p            pin threads to CPUs\n"
@@ -279,10 +278,6 @@ static void usage(const char *argv0)
             "                acquisitions met another node, back when <= D of the last 64, after >= W\n"
             "                acquisitions on the tournament (default\n"
             "                12:4:64+t128:75+b16+k16+l110+f8)\n"
-            "                cU:D[:W]: weigh each Lamport acquisition by its retries + slow path\n"
-            "                (<= 15 each); up when their sum over the last 16 >= U\n"
-            "                +rA:T[n] (suffix): also up when, over A Lamport acquisitions, retries\n"
-            "                reach T/1000 per acquisition (n: T at 32 nodes, scaled by levels/N)\n"
             "                +tA:F (suffix): also up when, over A Lamport acquisitions, the mean\n"
             "                slow time (first retry or slow path to success) >= F%% of the lock's\n"
             "                tournament acquisition time (EWMA, measured in tournament mode)\n"
@@ -305,12 +300,9 @@ static void usage(const char *argv0)
             "                4 = leaf-first tree release, 8 = classic wait clears j before our ticket\n"
             "  --bakery-arity K  bakery: tree of K-way nodes (0 = flat)\n"
             "  --bakery-poll pred|all  bakery wait: predecessor poll (default) or all blockers\n"
-            "  --bakery-wait classic|strict  bakery: once j was seen not choosing after our ticket\n"
-            "                was visible, wait on its ticket only (classic, default), or wait\n"
-            "                while j is choosing on every read (strict)\n"
             "  --bakery-delay NS  DEBUG: bakery spins between reading tickets and publishing its own\n"
             "  --retain      tournament: prefix retention (design.md §4g g1) with a per-node sweeper\n"
-            "  --retain-check both|acquire|release|none  where kept levels are checked for\n"
+            "  --retain-check acquire|release|none  where kept levels are checked for\n"
             "                waiters (default acquire)\n"
             "  --retain-poll US|off  sweeper poll period (10; 0 = yield; off = no sweeper: UNSAFE,\n"
             "                cross-lock deadlock, must hang with several locks)\n"
@@ -389,7 +381,6 @@ int main(int argc, char **argv)
         {"bakery-delay", required_argument, 0, 18},
         {"bakery-poll", required_argument, 0, 19},
         {"bakery-arity", required_argument, 0, 20},
-        {"bakery-wait", required_argument, 0, 21},
         {"retain", no_argument, 0, 22},
         {"retain-check", required_argument, 0, 23},
         {"retain-poll", required_argument, 0, 24},
@@ -404,7 +395,7 @@ int main(int argc, char **argv)
     };
     int c;
     int wait_set = 0;
-    while ((c = getopt_long(argc, argv, "n:t:l:i:w:d:a:b:L:M:K:F:G:X:R:Q:O:U:mHph", lopts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "n:t:l:i:w:d:a:b:L:M:K:F:G:X:R:O:U:mHph", lopts, NULL)) != -1) {
         switch (c) {
         case 'n': nnodes = atoi(optarg); break;
         case 't': nthreads = atoi(optarg); break;
@@ -426,10 +417,6 @@ int main(int argc, char **argv)
         case 'K': cfg.local_cap = atoi(optarg); break;
         case 'R': cfg.chain_lines = atoi(optarg); break;
         case 'O': ncl_wb_overlap = strcmp(optarg, "off") != 0; break;
-        case 'Q':
-            ncl_meta_batch = !strcmp(optarg, "serial") ? NCL_META_SERIAL
-                             : !strcmp(optarg, "probe") ? NCL_META_PROBE : NCL_META_BATCH;
-            break;
         case 'G':
             if (!strcmp(optarg, "before"))
                 cfg.announce_place = NCL_ANNOUNCE_BEFORE;
@@ -502,11 +489,6 @@ int main(int argc, char **argv)
         case 34: if (ncl_hot_opt(&cfg, "admit", optarg) < 0) return 2; break;
         case 35: if (ncl_hot_opt(&cfg, "debug", optarg) < 0) return 2; break;
         case 36: if (ncl_hot_opt(&cfg, "delay", optarg) < 0) return 2; break;
-        case 21:
-            if (!strcmp(optarg, "classic")) ncl_bakery_wait_classic = 1;
-            else if (!strcmp(optarg, "strict")) ncl_bakery_wait_classic = 0;
-            else { fprintf(stderr, "--bakery-wait: strict|classic\n"); return 2; }
-            break;
 
         case 19:
             if (!strcmp(optarg, "all")) ncl_bakery_poll_all = 1;

@@ -116,8 +116,6 @@ struct ncl_base {
     uint64_t rx_hist;  /* REACTIVE, holder: contended? per global acquisition (bit 0 = last) */
     unsigned rx_dwell; /* REACTIVE, holder, ncl_react_backoff: this node's tournament dwell
                           (0 = ncl_react_dwell) */
-    unsigned rx_rn;    /* REACTIVE, holder, rate trigger: Lamport acquisitions in the window */
-    unsigned rx_rsum;  /* REACTIVE, holder, rate trigger: their retries (<= 15 each) */
     unsigned rx_tn;    /* REACTIVE, holder, latency trigger: Lamport acquisitions in the window */
     uint64_t rx_tsum;  /* REACTIVE, holder, latency trigger: their slow time (ns) */
     uint64_t rx_ens[3]; /* REACTIVE, holder: acquisition time per mode (EWMA, ns; [1] =
@@ -127,8 +125,6 @@ struct ncl_base {
                             per mode (EWMA, 1/256 units: a geometric mean; 0 = none yet) */
     unsigned rx_ln;    /* REACTIVE, holder, ncl_react_bak_lat: acquisitions in the window */
     uint64_t rx_lsum;  /* REACTIVE, holder, ncl_react_bak_lat: sum of their log2 times (1/256) */
-    uint64_t rx_cost;  /* REACTIVE, holder, ncl_react_cost: contention events (Lamport retries +
-                          slow paths, capped at 15) per global acquisition, 4 bits each, last 16 */
     unsigned rx_n;     /* REACTIVE, holder: global acquisitions in the current mode */
     uint64_t rx_seen;  /* REACTIVE with g1/g2 (ncl_retain): `mode` as read in the entry check
                           that admitted this tournament acquisition (C's top, or R) */
@@ -342,29 +338,11 @@ int ncl_alg_parse(const char *s, ncl_alg_t *out);
  * ncl_react_dwell acquisitions in tournament mode (>= 64). Default 12:4:64+t128:75+b16+k16+l110+f8
  * (with the latency trigger and backoff below); a --react string sets every part,
  * so "12:4:64" alone turns both off.
- * ncl_react_cost (prefix "c", e.g. "c4:4:64"): the up rule weighs each Lamport-mode
- * acquisition by its contention events instead (retries after seeing y taken, plus
- * the slow path; each capped at 15) and switches when their sum over the last 16 is
- * >= ncl_react_up (<= 240). A contended Lamport acquisition costs more as N grows
- * (waiters herd on y, the slow path waits on all N b[]), and so does the number of
- * events per contended acquisition; a bit per acquisition misses it (32x2, L=16-64:
- * ~25% of acquisitions contended, below 12/16, while Lamport runs at 0.1-0.4x of the
- * tournament). The down rule is unchanged. Measured: it fixes those cells but
- * over-promotes cold locks (a 16-acquisition window cannot tell 0.15 from 0.25 retries
- * per acquisition), docs/cxl_results.md.
- *
- * Rate trigger (suffix "+rA:T[n]", e.g. "12:4:64+r128:190n"), in addition to the up rule
- * above (either switches): over tumbling windows of A Lamport-mode acquisitions
- * (16..4096), switch when retries (after seeing y taken; <= 15 per acquisition) reach
- * T/1000 per acquisition. With "n" T is the threshold at 32 participants, scaled by
- * (d/P) / (5/32) for P participants and d = ceil(log2 P) tree levels: a retry costs
- * more as more nodes herd on y (~P), the tournament it is weighed against costs ~d.
- * On the CXL host (2026-12-01) Lamport won at <= 0.20 retries per acquisition at 8
- * nodes and <= 0.16 at 32, and lost 2-5x at >= 0.22 at 32 nodes. */
+ * Removed after measurement (docs/cxl_results.md, 2026-12-01 22:18 / 22:48): a
+ * cost-weighted up rule (prefix "c": each Lamport acquisition weighted by its retries +
+ * slow path; fixed 32x2 L=16-64 but over-promoted cold locks) and a retry-rate trigger
+ * ("+rA:T[n]"; did not fix the oscillating cells, the down-switch backoff below did). */
 extern unsigned ncl_react_up, ncl_react_down, ncl_react_dwell;
-extern int ncl_react_cost;
-extern unsigned ncl_react_rate_win, ncl_react_rate_milli; /* 0: no rate trigger */
-extern int ncl_react_rate_scale;
 /* Down-switch backoff (suffix "+b[K]", K default 16): per lock, each node keeps its own
  * tournament dwell. When it sees a Lamport epoch end in a switch up after fewer than
  * K x ncl_react_dwell of its own acquisitions in it, it doubles the dwell (up to
@@ -422,11 +400,11 @@ extern int ncl_react_off; /* 1: never switch (modes stay as initialized) */
  * [x][y][mode][tree] (Lamport's x, y at the offsets of a plain Lamport block),
  * 0 = [mode][x][y][tree]. */
 extern int ncl_react_layout;
-/* "[c]U:D[:W][+rA:T[n]][+tA:F][+b[K]][+k[N]][+l[F]][+f[N]]" -> ncl_react_cost/up/down/dwell (W default 64),
- * the rate and latency triggers, the down-switch backoff and the bakery mode, or "off"; 0 or
+/* "U:D[:W][+tA:F][+b[K]][+k[N]][+l[F]][+f[N]]" -> ncl_react_up/down/dwell (W default 64),
+ * the latency trigger, the down-switch backoff and the bakery mode, or "off"; 0 or
  * -1 (bad). */
 int ncl_react_parse(const char *s);
-/* The current setting in ncl_react_parse's syntax ("off", "12:4:64", "c4:4:64"). */
+/* The current setting in ncl_react_parse's syntax ("off", "12:4:64+b16"). */
 const char *ncl_react_describe(char *buf, size_t n);
 /* DEBUG bits (ncl_stress --debug-react): 1 = switch to the tournament without
  * taking it, 2 = no `mode` re-read after a tournament acquisition, 4 = release
@@ -453,18 +431,14 @@ extern uint64_t ncl_debug_lamport_delay, ncl_debug_mode_delay;
  * (--bakery-delay): cycles spun between reading the tickets (round 2) and
  * publishing ours (round 3), which widens the doorway, and between the levels
  * of a tree release. */
-/* (bit 8, with --bakery-wait classic: also treat j as seen not choosing from the
- * round-2 read, made before our ticket was visible.) */
+/* (bit 8: also treat j as seen not choosing from the round-2 read, made before
+ * our ticket was visible.) */
 extern int ncl_debug_bakery;
 extern uint64_t ncl_debug_bakery_delay;
 /* BAKERY wait (ncl_bench/ncl_stress --bakery-poll): 0 = poll the predecessor
  * (default, design §4g g6), 1 = re-read every remaining blocker on each poll
  * (ablation). */
 extern int ncl_bakery_poll_all;
-/* BAKERY wait rule (--bakery-wait): 1 = classic (default; once j was seen not
- * choosing after our ticket was visible, only its ticket matters; design §4g
- * g3), 0 = strict (wait while j is choosing, on every read). */
-extern int ncl_bakery_wait_classic;
 /* BAKERY tree arity (design §4g, g5): 0 (default) or >= P = one flat node over
  * all P participants; 2 <= k < P = a tree of k-way merged-bakery nodes (each
  * as wide as its existing children), climbed leaf to root, released root to

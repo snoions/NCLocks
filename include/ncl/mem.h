@@ -392,7 +392,7 @@ static inline void ncl_uc_store(ncl_line_t *l, uint64_t v) { ncl_uc_store_w(l, 0
  * line, ONE mfence, then all loads, which miss in parallel (about 2 round trips
  * instead of n). On uc (UC loads execute one at a time), emu and coherent the
  * loads stay serial, with early exit where the caller allows it, so behavior
- * there is unchanged. ncl_meta_batch = 0 forces serial everywhere (A/B).
+ * there is unchanged.
  * All lines of one call must be in the same region (callers pass one array). 
  *
  * Ordering: the batch starts after earlier fences, so it is ordered after
@@ -401,21 +401,20 @@ static inline void ncl_uc_store(ncl_line_t *l, uint64_t v) { ncl_uc_store_w(l, 0
  * (it relies on snoops). A caller that needs one read before another must use
  * separate calls with ncl_fence() between them. Injected device latency
  * (dev_lat_ns) is charged once per batch: the accesses overlap. */
-/* 0 = serial, 1 = batch, 2 = probe (scans only: load the first candidate
- * alone and batch the rest only if it is 0; under contention the first,
- * hinted, slot usually decides). Default 2 (probe). */
-enum { NCL_META_SERIAL = 0, NCL_META_BATCH = 1, NCL_META_PROBE = 2 };
-extern int ncl_meta_batch;
+/* Scans (ncl_uc_scan_first_v) probe: they load the first candidate alone and
+ * batch the rest only if it is 0; under contention the first, hinted, slot
+ * usually decides. (Scanning in one batch, or serially, was the former -Q
+ * batch|serial; probe was measured best on CXL, docs/backends.md.) */
 
 /* Batched reads happen anywhere (cached-flush, or a split layout). */
 static inline int ncl_meta_batching(void)
 {
-    return (ncl_mem.backend == NCL_BACKEND_CACHED_FLUSH || ncl_mem.split) && ncl_meta_batch;
+    return ncl_mem.backend == NCL_BACKEND_CACHED_FLUSH || ncl_mem.split;
 }
 /* Reads of l's region are batched. */
 static inline int ncl_meta_batching_for(const ncl_line_t *l)
 {
-    return ncl_meta_batch && ncl_meta_cached(l);
+    return ncl_meta_cached(l);
 }
 
 /* out[k] = *ls[k] for k < n (all n loads, any backend). */
@@ -458,7 +457,8 @@ static inline void ncl_uc_load_many_ordered(ncl_line_t *const *ls, int n, uint64
 }
 
 /* First j = (start + k) % n, k < count, j != skip, with arr[j] != 0 (*val = arr[j]); -1 if none.
- * Serial backends stop at the first hit; batched reads all candidates.
+ * Serial backends stop at the first hit; batched ones load the first candidate
+ * alone and, if it is 0, the rest in one batch.
  * *nloads += metadata loads issued. */
 static inline int ncl_uc_scan_first_v(ncl_line_t *arr, int n, int start, int count, int skip,
                                       uint64_t *nloads, uint64_t *val)
@@ -469,19 +469,17 @@ static inline int ncl_uc_scan_first_v(ncl_line_t *arr, int n, int start, int cou
         int idx[NCL_MAX_PARTICIPANTS];
         uint64_t v[NCL_MAX_PARTICIPANTS];
         int m = 0, k0 = 0;
-        if (ncl_meta_batch == NCL_META_PROBE) {
-            for (; k0 < count; k0++) {
-                int j = (start + k0) % n;
-                if (j == skip)
-                    continue;
-                NCL_STAT(++*nloads);
-                if ((x = ncl_uc_load(&arr[j]))) {
-                    *val = x;
-                    return j;
-                }
-                k0++;
-                break;
+        for (; k0 < count; k0++) {
+            int j = (start + k0) % n;
+            if (j == skip)
+                continue;
+            NCL_STAT(++*nloads);
+            if ((x = ncl_uc_load(&arr[j]))) {
+                *val = x;
+                return j;
             }
+            k0++;
+            break;
         }
         for (int k = k0; k < count; k++) {
             int j = (start + k) % n;

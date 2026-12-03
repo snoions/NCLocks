@@ -496,11 +496,10 @@ int ncl_retain_opt(const char *opt, const char *arg)
 {
     char *end;
     if (!strcmp(opt, "check")) {
-        if (!strcmp(arg, "both")) ncl_retain_check = NCL_RETAIN_CHECK_ACQUIRE | NCL_RETAIN_CHECK_RELEASE;
-        else if (!strcmp(arg, "acquire")) ncl_retain_check = NCL_RETAIN_CHECK_ACQUIRE;
+        if (!strcmp(arg, "acquire")) ncl_retain_check = NCL_RETAIN_CHECK_ACQUIRE;
         else if (!strcmp(arg, "release")) ncl_retain_check = NCL_RETAIN_CHECK_RELEASE;
         else if (!strcmp(arg, "none")) ncl_retain_check = 0;
-        else { fprintf(stderr, "--retain-check: both|acquire|release|none\n"); return -1; }
+        else { fprintf(stderr, "--retain-check: acquire|release|none\n"); return -1; }
         return 0;
     }
     if (!strcmp(opt, "poll") && !strcmp(arg, "off")) {
@@ -564,7 +563,7 @@ const char *ncl_retain_describe(char *buf, size_t n)
         snprintf(buf, n, "-");
         return buf;
     }
-    static const char *const ck[] = {"none", "acquire", "release", "both"};
+    static const char *const ck[] = {"none", "acquire", "release", "both"}; /* both: library only */
     char poll[16];
     if (ncl_retain_poll_us < 0)
         snprintf(poll, sizeof poll, "off");
