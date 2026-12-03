@@ -466,8 +466,31 @@ add_test(NAME bench_cached-flush_reactive_bak
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive --react 12:4:64+t128:75+b16+k -b cached-flush -n 4 -t 2 -l 16 -s 0.3 -W 0.1 -P -C)
 add_test(NAME bench_rejects_react_bak_n
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+k1)
+# +l (bakery <-> tournament on time) and +f (the bakery as the bottom mode): the policy
+# runs (each node's first acquisition of a lock switches Lamport -> bakery under +f) on emu
+# and cached-flush; with --debug-react 8 (+f does not change the switch path); with g1/g2.
+# +l/+f without +k, and +f above +k's N, must be rejected.
+foreach(be emu cached-flush)
+  foreach(m phase1 local)
+    add_test(NAME stress_reactive_baklf_${be}_${m}
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 12:4:64+t128:75+b16+k+l+f --timeout 90)
+    add_test(NAME stress_reactive_bakl_${be}_${m}
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 12:4:64+t128:75+b16+k+l101 --timeout 90)
+  endforeach()
+endforeach()
+add_test(NAME stress_reactive_baklf_emu_local_toggle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 6 -t 2 -l 3 -i 20000 -d 2000 -M local --react 12:4:64+k+l+f --debug-react 8 --timeout 90)
+add_test(NAME stress_reactive_baklf_hot_emu_local
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --retain --hot 2 -b emu -n 8 -t 2 -l 3 -i 20000 -d 2000 -M local -K 4 --react 12:4:64+t128:75+b16+k+l+f8 --timeout 200)
+add_test(NAME bench_cached-flush_reactive_baklf
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive --react 12:4:64+t128:75+b16+k+l+f -b cached-flush -n 4 -t 2 -l 16 -s 0.3 -W 0.1 -P -C)
+add_test(NAME bench_rejects_react_l_without_k
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+l)
+add_test(NAME bench_rejects_react_f_above_k
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+k8+f9)
 set_tests_properties(reactive_bak_emu_detects_no_mode_check reactive_bak_emu_detects_mode_first
-  bench_rejects_react_bak_n PROPERTIES WILL_FAIL TRUE)
+  bench_rejects_react_bak_n bench_rejects_react_l_without_k bench_rejects_react_f_above_k
+  PROPERTIES WILL_FAIL TRUE)
 # The xy-first block layout ([x][y][mode][tree]): safe variants and two unsafe ones.
 foreach(be emu cached-flush)
   foreach(m phase1 local)

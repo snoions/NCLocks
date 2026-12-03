@@ -629,11 +629,11 @@ def bkhost(d):
 
 
 def r3_label(r):
-    """react3 / kvreact3 variant: reactive [+g2] [+k], or the fixed reference."""
+    """react3 / kvreact3 variant: reactive [+g2] [+k[+l][+f]], or the fixed reference."""
     if r.alg == "reactive":
         hot = str(getattr(r, "hot", "-"))
-        return ("react" + ("+g2" if hot not in ("-", "0", "nan", "off") else "")
-                + ("+k" if "+k" in str(r.react) else ""))
+        sfx = "".join("+" + t[0] for t in str(r.react).split("+")[1:] if t[:1] in ("k", "l", "f"))
+        return "react" + ("+g2" if hot not in ("-", "0", "nan", "off") else "") + sfx
     if r.alg == "bakery":
         return "bakery"
     if r.alg == "map":
@@ -642,18 +642,20 @@ def r3_label(r):
 
 
 def r3_tables(d, key, refs, unit, extra):
-    order = [c for c in ("lamport", "top16", "tour", "bakery", "react", "react+k", "react+g2", "react+g2+k")
-             if c in set(d.variant)]
+    have = set(d.variant)
+    rx = sorted((v for v in have if v.startswith("react")), key=lambda v: ("+g2" in v, len(v), v))
+    order = [c for c in ("lamport", "top16", "tour", "bakery") if c in have] + rx
     t = d.pivot_table(index=key, columns="variant", values="achieved_rps", aggfunc="median")[order]
     out = [unit + ", median over reps\n" + (t / 1e3).round(0).to_string()]
     rel, sm = rup_table(t, [x for x in refs if x in t.columns], key)
     out.append("ratio to the best fixed lock (" + " / ".join(refs) + ")\n" + rel.round(2).to_string())
     out.append("summary over cells\n" + sm.round(2).to_string())
     k = pd.DataFrame(index=t.index)
-    for a in ("react", "react+g2"):
-        if a in t.columns and a + "+k" in t.columns:
-            k[a + ": +k / without"] = t[a + "+k"] / t[a]
-    out.append("+k against the same lock without it\n" + k.round(2).to_string()
+    for v in rx:
+        base = "react+g2" if "+g2" in v else "react"
+        if v != base and base in t.columns:
+            k[v + " / " + base] = t[v] / t[base]
+    out.append("bakery-mode variants against the same lock without them\n" + k.round(2).to_string()
                + "\n\nsummary\n" + k.agg(["min", "median", "max"]).round(2).to_string())
     f = d.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")[order]
     out.append("node fairness (min/max, median)\n" + f.round(2).to_string())
@@ -666,7 +668,7 @@ def r3_tables(d, key, refs, unit, extra):
 
 
 def react3(d):
-    """Phase react3: reactive / react+g2 with and without the bakery mode (+k)."""
+    """Phase react3: reactive / react+g2 with and without the bakery mode (+k[+l][+f])."""
     d = d.copy()
     d["variant"] = d.apply(r3_label, axis=1)
     d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)

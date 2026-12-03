@@ -1158,7 +1158,9 @@ void ncl_aksrv_server_reset(struct ncl_base *b, struct ncl_base_stats *st)
  * mode 2 (ncl_react_bak, "+k"): the flat bakery, a third mode between the two
  * (ladder 0 <-> 2 <-> 1). (I) reads "Lamport is acquirable only while mode ==
  * 0"; a bakery acquisition reads mode in its admitting batch (bak_node_lock);
- * the argument above holds for any pair of modes (design.md §4f). */
+ * the argument above holds for any pair of modes (design.md §4f). "+l" (time
+ * decides bakery <-> tournament) and "+f" (the bakery as the bottom mode) only
+ * change when a holder switches, not how. */
 
 /* Tournament acquisition that also reads `mode` in the root's entry check,
  * after the root's flag and turn loads in load order (ncl_fence_ll: free on
@@ -1232,10 +1234,22 @@ int ncl_react_rate_scale = 0;
 int ncl_react_backoff = 16;
 unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
 int ncl_react_bak = 0; /* off until measured */
-/* Latency trigger: this node's acquisition time in the mode above Lamport (the
- * tournament, or with ncl_react_bak the bakery) over all locks (EWMA, ns),
- * the reference for locks that have not been in tournament mode yet. */
-static _Atomic uint64_t rx_node_tns;
+unsigned ncl_react_bak_lat = 0;
+int ncl_react_bak_floor = 0;
+/* This node's acquisition time per mode (tournament [1], bakery [2]) over all
+ * locks (EWMA, ns): the reference for locks that have not been in that mode yet
+ * (latency trigger: the mode above Lamport; ncl_react_bak_lat: the other one). */
+static _Atomic uint64_t rx_node_ens[3];
+/* ncl_react_bak_lat: the same as log2 (1/256 units), and the margin in those units. */
+static _Atomic uint64_t rx_node_lens[3];
+static uint64_t rx_lg(uint64_t ns)
+{
+    if (ns < 2)
+        return 1; /* nonzero: 0 means "not measured" */
+    int e = 63 - __builtin_clzll(ns);
+    uint64_t frac = e >= 8 ? (ns >> (e - 8)) & 255 : (ns << (8 - e)) & 255; /* linear in [1, 2) */
+    return (uint64_t)e * 256 + frac;
+}
 
 int ncl_react_parse(const char *s)
 {
@@ -1245,7 +1259,8 @@ int ncl_react_parse(const char *s)
     }
     int cost = s[0] == 'c';
     unsigned u, d, w = 64, ra = 0, rt = 0, ta = 0, tp = 0;
-    int rs = 0, bo = 0, bk = 0;
+    int rs = 0, bo = 0, bk = 0, bf = 0;
+    unsigned bl = 0;
     const char *plus = strchr(s, '+');
     for (const char *p = plus; p; p = strchr(p + 1, '+')) {
         const char *q = strchr(p + 1, '+');
@@ -1267,6 +1282,24 @@ int ncl_react_parse(const char *s)
                 if ((size_t)(end - p) != len || kn < 2 || kn > NCL_MAX_PARTICIPANTS)
                     return -1;
                 bk = (int)kn;
+            }
+        } else if (p[1] == 'l' && !bl) {
+            char *end;
+            bl = 110;
+            if (len > 2) {
+                unsigned long kl = strtoul(p + 2, &end, 10);
+                if ((size_t)(end - p) != len || kl < 101 || kl > 1000)
+                    return -1;
+                bl = (unsigned)kl;
+            }
+        } else if (p[1] == 'f' && !bf) {
+            char *end;
+            bf = 8;
+            if (len > 2) {
+                unsigned long kf = strtoul(p + 2, &end, 10);
+                if ((size_t)(end - p) != len || kf < 2 || kf > NCL_MAX_PARTICIPANTS)
+                    return -1;
+                bf = (int)kf;
             }
         } else if (p[1] == 't' && !ta) {
             char tok[32], extra = 0;
@@ -1298,6 +1331,9 @@ int ncl_react_parse(const char *s)
         return -1;
     memcpy(head, s, hl);
     head[hl] = 0;
+    /* +l and +f refine the bakery mode: they need +k, and +f's N at most +k's. */
+    if ((bl || bf) && (!bk || bf > bk))
+        return -1;
     int k = sscanf(head + cost, "%u:%u:%u", &u, &d, &w);
     if (k < 2 || u > (cost ? 240u : 16u) || (cost && u == 0) || d > 64 || w < 64 || w > 1000000)
         return -1;
@@ -1312,6 +1348,8 @@ int ncl_react_parse(const char *s)
     ncl_react_lat_win = ta;
     ncl_react_lat_pct = tp;
     ncl_react_bak = bk;
+    ncl_react_bak_lat = bl;
+    ncl_react_bak_floor = bf;
     ncl_react_off = 0;
     return 0;
 }
@@ -1332,9 +1370,13 @@ const char *ncl_react_describe(char *buf, size_t n)
     char bo[16] = "";
     if (ncl_react_backoff)
         snprintf(bo, sizeof bo, "+b%d", ncl_react_backoff);
-    char bk[16] = "";
+    char bk[48] = "";
     if (ncl_react_bak)
         snprintf(bk, sizeof bk, "+k%d", ncl_react_bak);
+    if (ncl_react_bak_lat)
+        snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+l%u", ncl_react_bak_lat);
+    if (ncl_react_bak_floor)
+        snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+f%d", ncl_react_bak_floor);
     snprintf(buf, n, "%s%u:%u:%u%s%s%s%s", ncl_react_cost ? "c" : "", ncl_react_up, ncl_react_down,
              ncl_react_dwell, rate, lat, bo, bk);
     return buf;
@@ -1411,7 +1453,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
              * them. */
             if (ncl_retain && atomic_load_explicit(&b->kept_levels, memory_order_relaxed))
                 ncl_tour_drop(b, i, 1, 0, st);
-            if (ncl_react_lat_win)
+            if (ncl_react_lat_win || ncl_react_bak_lat)
                 t0 = mono_ns();
             uint64_t mv = 0;
             int waited = bak_node_lock(b->bak, b->P, i, st, b->mode, &mv);
@@ -1424,7 +1466,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
             b->rx_guess = mv == 1 ? 1 : 0;
         } else {
             path = NCL_PATH_TOURNAMENT;
-            if (ncl_react_lat_win)
+            if (ncl_react_lat_win || ncl_react_bak_lat)
                 t0 = mono_ns();
             if (ncl_retain) {
                 rx_tour_lock(b, i, st);
@@ -1448,15 +1490,26 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
     NCL_STAT(st->react_mode_acqs[m]++);
     /* The mode above Lamport: the bakery when it is a mode of this lock. */
     const int up1 = b->bak ? 2 : 1;
-    if (m == up1 && t0) {
-        /* Latency trigger's reference: this lock's acquisition time in the mode
-         * Lamport switches up to. */
-        uint64_t dt = mono_ns() - t0;
-        b->rx_tns = b->rx_tns ? b->rx_tns - b->rx_tns / 16 + dt / 16 : dt;
-        uint64_t nt = atomic_load_explicit(&rx_node_tns, memory_order_relaxed);
-        atomic_store_explicit(&rx_node_tns, nt ? nt - nt / 16 + dt / 16 : dt, memory_order_relaxed);
-        st->react_tour_ns += dt;
-        st->react_tour_acqs++;
+    /* +f: the bakery is this lock's bottom mode (Lamport only until the first switch). */
+    const int floor2 = b->bak && b->P <= ncl_react_bak_floor;
+    uint64_t dt = 0;
+    if (m != 0 && t0) {
+        /* This lock's acquisition time in mode m: the latency trigger's reference
+         * (m == up1) and ncl_react_bak_lat's. */
+        dt = mono_ns() - t0;
+        b->rx_ens[m] = b->rx_ens[m] ? b->rx_ens[m] - b->rx_ens[m] / 16 + dt / 16 : dt;
+        uint64_t nt = atomic_load_explicit(&rx_node_ens[m], memory_order_relaxed);
+        atomic_store_explicit(&rx_node_ens[m], nt ? nt - nt / 16 + dt / 16 : dt, memory_order_relaxed);
+        if (ncl_react_bak_lat && b->bak) {
+            uint64_t lg = rx_lg(dt), *e = &b->rx_lens[m];
+            *e = *e ? *e - *e / 16 + lg / 16 : lg;
+            uint64_t nl = atomic_load_explicit(&rx_node_lens[m], memory_order_relaxed);
+            atomic_store_explicit(&rx_node_lens[m], nl ? nl - nl / 16 + lg / 16 : lg, memory_order_relaxed);
+        }
+        if (m == up1) {
+            st->react_tour_ns += dt;
+            st->react_tour_acqs++;
+        }
     }
     if (m != b->rx_lastm) {
         /* Another node switched since our last acquisition: our history and
@@ -1469,6 +1522,8 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_rsum = 0;
         b->rx_tn = 0;
         b->rx_tsum = 0;
+        b->rx_ln = 0;
+        b->rx_lsum = 0;
         b->rx_n = 0;
         b->rx_lastm = m;
     }
@@ -1493,11 +1548,28 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
          * within a window, so this takes the same decisions, earlier. Measured
          * (2026-12-02 01:28): deciding at the end costs A of this node's acquisitions per
          * Lamport epoch, ~0.1 s at 32x2 L=64 for A = 128. */
-        uint64_t ref = b->rx_tns ? b->rx_tns : atomic_load_explicit(&rx_node_tns, memory_order_relaxed);
+        uint64_t ref = b->rx_ens[up1] ? b->rx_ens[up1]
+                                      : atomic_load_explicit(&rx_node_ens[up1], memory_order_relaxed);
         lat_up = ref && b->rx_tsum * 100 >= (uint64_t)ncl_react_lat_pct * ref * ncl_react_lat_win;
         if (++b->rx_tn >= ncl_react_lat_win || lat_up) {
             b->rx_tn = 0;
             b->rx_tsum = 0;
+        }
+    }
+    /* +l: bakery <-> tournament on time. -1: no reference for the other mode yet. */
+    int lat_sw = -1;
+    if (ncl_react_bak_lat && b->bak && m != 0 && t0) {
+        const int o = 3 - m;
+        uint64_t ref = b->rx_lens[o] ? b->rx_lens[o]
+                                     : atomic_load_explicit(&rx_node_lens[o], memory_order_relaxed);
+        lat_sw = ref ? 0 : -1;
+        b->rx_lsum += rx_lg(dt);
+        if (++b->rx_ln >= ncl_react_dwell) {
+            /* geometric mean >= F% of ref: mean log2 >= log2(ref) + log2(F / 100) */
+            if (ref)
+                lat_sw = b->rx_lsum >= (ref + rx_lg(ncl_react_bak_lat * 256 / 100) - 256 * 8) * b->rx_ln;
+            b->rx_ln = 0;
+            b->rx_lsum = 0;
         }
     }
     if (b->rx_n < 1000000)
@@ -1510,17 +1582,21 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         ;
     else if (ncl_debug_react & 8)
         to = b->bak ? (m + 1 + (int)(b->rx_dbg++ & 1)) % 3 : 1 - m;
+    else if (m == 0 && floor2)
+        to = 2; /* +f: leave Lamport at once */
     else if (m == 0 && (rate_up || lat_up ||
                         (ncl_react_cost ? nibble_sum(b->rx_cost) >= ncl_react_up
                                         : __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)))
         to = up1;
-    else if (m == 2 && __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)
-        to = 1;
-    else if (m != 0 && dwelt && cold)
+    else if (lat_sw == 1)
+        to = 3 - m; /* +l: the other mode was faster */
+    else if (m == 2 && lat_sw < 0 && __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)
+        to = 1; /* without +l, or as a probe while the tournament is unmeasured */
+    else if (m != 0 && dwelt && cold && !(m == 2 && floor2))
         to = m == 1 && b->bak ? 2 : 0; /* tournament -> bakery (or Lamport), bakery -> Lamport */
     if (to != m) {
         struct ncl_base_stats ign = {0};
-        if (m == 0)
+        if (m == 0 && !floor2)
             rx_lamport_epoch_end(b);
         /* Holding the current mode's lock: take the new mode's lock too, store
          * `mode`, and release both at the global release (reactive_unlock). */
@@ -1561,6 +1637,8 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_rsum = 0;
         b->rx_tn = 0;
         b->rx_tsum = 0;
+        b->rx_ln = 0;
+        b->rx_lsum = 0;
         b->rx_n = 0;
     }
     return path;

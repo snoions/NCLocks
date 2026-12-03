@@ -1862,3 +1862,52 @@ nodes, read width costs latency even below the device's bandwidth ceiling (~1 us
 31-line batches, likely the core's outstanding-miss limit), so Lamport keeps the lowest
 p50 there and K8 the best closed-loop throughput (bktree, 2026-11-23). This supports the
 bakery as a third reactive mode (or the default) at <= 16 nodes.
+
+## The bakery as reactive's third mode (`react3`, `kvreact3`, 2026-12-02 23:46)
+
+`results/cxl_20261202_2346/`: cf + clwb, CXL node 2, 2 reps (560 microbench runs, 224 KV
+runs, 0 KV errors), sweep phases and code at 3e32abb. Rep spread median 0.8% (max 10%;
+KV max 26%, only in three fixed-lock baselines at 32x2). Reactive is `REACT_BEST`
+(`12:4:64+t128:75+b16`), with and without `+k16` (the bakery as a third mode on locks with
+<= 16 participants; inert at 32 nodes), each alone and with `--retain --hot 4` (g2).
+
+**Microbench, k acq/s (median), where the bakery is the best fixed lock:**
+
+| N x T, mode, L | Lamport | tour | bakery | react | react+k | react+k / best | bakery share |
+|---|---|---|---|---|---|---|---|
+| 4x3, 2a, 16 | 1923 | 2533 | **2774** | 2399 | 2522 | 0.91 | 0.27 |
+| 4x3, 2a, 64 | 2728 | 2726 | **3398** | 2708 | 2685 | 0.79 | 0 |
+| 4x3, 2a, 256 | 2973 | 2713 | **3513** | 2959 | 2962 | 0.84 | 0 |
+| 8x3, 2a, 16 | 1989 | 3282 | **3753** | 3169 | 3236 | 0.86 | 0 |
+| 8x3, 2a, 64 | 4399 | 3706 | **5567** | 4151 | 5058 | 0.91 | 0.91 |
+| 8x3, P1, 64 | 4183 | 3600 | **5249** | 3938 | 4918 | 0.94 | 0.91 |
+| 8x3, 2a, 256 | 5623 | 3831 | **6154** | 5547 | 5558 | 0.90 | 0 |
+| 16x3, 2a, 64 | 5136 | 5345 | **7297** | 5244 | 5728 | 0.78 | 0.26 |
+
+- **`+k` is safe and helps a little.** Over all 40 microbench cells, react+k / react is
+  0.96-1.25 (median 1.01; the 0.96 is 32x2, where `+k` is inert, i.e. noise), and react+g2+k
+  / react+g2 is 0.98-1.24. Against the best fixed lock, the median goes from 0.94 to 0.96
+  and the cells below 0.9 from 13 to 9 (min 0.69 to 0.78). KV: +k / without 0.97-1.11
+  (median 1.01); at 16x3 Zipf L=64 react+k is the best lock of all (1.03x the top16 map).
+- **But it captures little of the bakery's lead.** It works only at 8x3 L=64 (91% of
+  acquisitions in bakery mode, 1.22-1.25x react). Elsewhere the bakery wins by 1.06-1.38x
+  and react+k reaches 0.78-0.92 of it, for two policy reasons:
+  - **Uncontended locks stay on Lamport** (4x3 L=64/256, 8x3 L=256: bakery share 0). The
+    ladder enters the bakery only through the up rule. Yet at 4-8 nodes the bakery beats
+    uncontended Lamport by 1.08-1.25x (the 4-node bkhost result again); at 16x3 L=256
+    Lamport wins (9582 vs 7778).
+  - **The bakery leaves on Lamport's rule.** Bakery -> tournament fires when >= 12 of the
+    last 16 acquisitions met another node. The bakery is not hurt by meeting others: at
+    4x3/8x3 L=16 it beats the tournament contended (1.06-1.14x). So contended locks bounce:
+    16x3 L=64 and 4x3 L=16 spend ~27% in bakery mode with 250-400 switches per run, and 8x3
+    L=16 never leaves the tournament (it is not cold enough to come down). KV 16x3 uniform
+    L=64: 0.86 of the bakery, bakery share 0.30.
+- At high contention (L <= 4) the tournament beats the bakery (16x3 L=4: 2414 vs 1647), so
+  the bakery does need an exit, just not on the contention bit.
+- 32x2 is unchanged by `+k`, as designed; the bakery loses to the tournament there anyway.
+
+Fixes, implemented afterwards (design.md §4f "Policy refinements"; not yet measured on
+CXL, sweep phases `react3` / `kvreact3` now run them): `+l` leaves the bakery for the
+tournament and back on the geometric mean acquisition time rather than the contention bit,
+and `+f` makes the bakery the bottom mode at <= 8 participants. Not model-checked (neither
+is `+k`).

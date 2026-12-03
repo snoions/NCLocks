@@ -120,8 +120,13 @@ struct ncl_base {
     unsigned rx_rsum;  /* REACTIVE, holder, rate trigger: their retries (<= 15 each) */
     unsigned rx_tn;    /* REACTIVE, holder, latency trigger: Lamport acquisitions in the window */
     uint64_t rx_tsum;  /* REACTIVE, holder, latency trigger: their slow time (ns) */
-    uint64_t rx_tns;   /* REACTIVE, holder, latency trigger: tournament acquisition time (EWMA,
-                          ns; 0 = not measured yet, use the node's) */
+    uint64_t rx_ens[3]; /* REACTIVE, holder: acquisition time per mode (EWMA, ns; [1] =
+                           tournament, [2] = bakery, [0] unused; 0 = not measured yet, use
+                           the node's), timed with the latency trigger or ncl_react_bak_lat */
+    uint64_t rx_lens[3]; /* REACTIVE, holder, ncl_react_bak_lat: log2 of the acquisition time
+                            per mode (EWMA, 1/256 units: a geometric mean; 0 = none yet) */
+    unsigned rx_ln;    /* REACTIVE, holder, ncl_react_bak_lat: acquisitions in the window */
+    uint64_t rx_lsum;  /* REACTIVE, holder, ncl_react_bak_lat: sum of their log2 times (1/256) */
     uint64_t rx_cost;  /* REACTIVE, holder, ncl_react_cost: contention events (Lamport retries +
                           slow paths, capped at 15) per global acquisition, 4 bits each, last 16 */
     unsigned rx_n;     /* REACTIVE, holder: global acquisitions in the current mode */
@@ -393,13 +398,31 @@ extern unsigned ncl_react_lat_win, ncl_react_lat_pct; /* 0: no latency trigger *
  * Its slots are P more scan-region lines per lock. A bakery acquisition reads `mode` last
  * in the batch that admits it (design.md §4f). NOT model-checked. */
 extern int ncl_react_bak; /* N; 0 = off (two modes) */
+/* With ncl_react_bak, suffix "+l[F]" (F 101..1000, default 110): bakery <-> tournament on
+ * time instead of contention. Every W = ncl_react_dwell of the node's acquisitions in
+ * either mode, switch to the other when their geometric mean acquisition time is >= F% of
+ * the other mode's (EWMA of log2, kept while in it; the node's over all locks if this lock
+ * has none). Geometric: in 2a a waiter's time includes whole cohorts of other nodes, a
+ * heavy tail that made arithmetic means flip at F = 110 (dev box, 4x2 L=16). With
+ * no tournament reference yet, the bakery's bit-count up rule stays (a probe). The
+ * tournament's cold rule and the bakery's down rule to Lamport stay. Reason
+ * (docs/cxl_results.md, react3): the bakery handles contention well at <= 16 nodes (it
+ * beats the contended tournament at 4x3/8x3 L=16), so the contention bit bounces locks
+ * between the two. Timing only; NOT model-checked. */
+extern unsigned ncl_react_bak_lat; /* F; 0 = off */
+/* With ncl_react_bak, suffix "+f[N]" (N 2..ncl_react_bak, default 8): on locks with <= N
+ * participants the bakery is the bottom mode: a Lamport-mode acquisition switches to the
+ * bakery at once, and the bakery never switches down to Lamport (ladder bakery <->
+ * tournament). Reason (react3, bkhost): at 4-8 nodes the bakery beats uncontended Lamport by
+ * 1.08-1.25x; at 16 nodes Lamport wins. Uses the existing switch path; NOT model-checked. */
+extern int ncl_react_bak_floor; /* N; 0 = off */
 #define NCL_REACT_DWELL_MAX 16384u
 extern int ncl_react_off; /* 1: never switch (modes stay as initialized) */
 /* REACTIVE metadata block layout (set before ncl_sys_create): 1 (default) =
  * [x][y][mode][tree] (Lamport's x, y at the offsets of a plain Lamport block),
  * 0 = [mode][x][y][tree]. */
 extern int ncl_react_layout;
-/* "[c]U:D[:W][+rA:T[n]][+tA:F][+b[K]][+k[N]]" -> ncl_react_cost/up/down/dwell (W default 64),
+/* "[c]U:D[:W][+rA:T[n]][+tA:F][+b[K]][+k[N]][+l[F]][+f[N]]" -> ncl_react_cost/up/down/dwell (W default 64),
  * the rate and latency triggers, the down-switch backoff and the bakery mode, or "off"; 0 or
  * -1 (bad). */
 int ncl_react_parse(const char *s);

@@ -80,11 +80,12 @@
 #              and 2a), t1 (BAKERY_T1_NT, Phase 1, L=1). CSV column bakery_wait.
 #   kvbkwait   KV store at KV_NT, 2a, L=1024: bakery strict vs classic at each BKWAIT_K;
 #              uniform, Zipf 0.99, Zipf 0.99 + affinity 0.9
-#   react3     the bakery as reactive's third mode (--react ...+k): reactive (REACT_BEST) and
-#              react+g2 (ROB_K slots), each without and with REACT_K, against Lamport, the
-#              tournament and the flat bakery; robust's locks cells (ROB_NT x ROB_LOCKS,
-#              Phase 1 and 2a). CSV columns react_tour_frac, react_bak_frac.
-#   kvreact3   the same in the KV store (2a, ROB_KV_NT, ROB_KV_KEYS, L = 64 and 1024,
+#   react3     the bakery as reactive's third mode (--react ...+k[+l][+f]): reactive (REACT_BEST)
+#              without and with each suffix in REACT3_KS, and react+g2 (ROB_K slots) without
+#              and with each in REACT3_G2_KS, against Lamport, the tournament and the flat
+#              bakery; REACT3_NT x ROB_LOCKS, Phase 1 and 2a. CSV columns react_tour_frac,
+#              react_bak_frac.
+#   kvreact3   the same in the KV store (2a, REACT3_KV_NT, ROB_KV_KEYS, L = 64 and 1024,
 #              workload A) against the Lamport map, the 16-hottest map and the flat bakery;
 #              CSV column bakery_acq_frac
 #   bkhost     flat bakery vs bakery trees for multi-host targets (2a, -K 64), with the
@@ -186,7 +187,8 @@
 #      BAKERY_POLL_NT ("16x3 32x2"), REACT_BEST ("12:4:64+t128:75+b16"), BKTREE_K ("0 2 4 8"),
 #      BKWAIT_K ("0 2 4"), BKH_OPEN_NT ("16x3 32x2"), BKH_OPEN_LOCKS ("64 256"),
 #      BKH_RATES ("500k 1000k 2000k 3000k"), BKH_OPEN_K ("0 4 8"), BKH_LAT_NT ("4x3 4x8 16x3"),
-#      BKH_LAT_LOCKS ("1 16 256"), BKH_LAT ("0 250 500 1000"), BKH_LAT_K ("0 2 4"), REACT_K ("+k"),
+#      BKH_LAT_LOCKS ("1 16 256"), BKH_LAT ("0 250 500 1000"), BKH_LAT_K ("0 2 4"), REACT3_KS ("+k +k+l +k+f +k+l+f"),
+#      REACT3_G2_KS ("+k+l+f"), REACT3_NT, REACT3_KV_NT ("4x3 8x3 16x3"),
 #      G1_NT ("16x1 16x3 32x2"), G1_THINK ("0 2000 10000"),
 #      G1_VARIANTS ("retain retain_always")
 set -uo pipefail
@@ -225,7 +227,10 @@ BAKERY_POLL_NT=${BAKERY_POLL_NT:-"16x3 32x2"}   # phase bakery, parts poll_pred 
 REACT_BEST=${REACT_BEST:-12:4:64+t128:75+b16}                # reactive threshold in bakery / kvbakery
 BKTREE_K=${BKTREE_K:-"0 2 4 8"}                  # phases bktree / kvbktree: bakery arities (0 = flat)
 BKWAIT_K=${BKWAIT_K:-"0 2 4"}                     # phases bkwait / kvbkwait
-REACT_K=${REACT_K:-+k}                           # phases react3 / kvreact3: the bakery-mode suffix
+REACT3_KS=${REACT3_KS:-"+k +k+l +k+f +k+l+f"}    # phases react3 / kvreact3: bakery-mode suffixes
+REACT3_G2_KS=${REACT3_G2_KS:-"+k+l+f"}           # the same, with g2
+REACT3_NT=${REACT3_NT:-"4x3 8x3 16x3"}           # phase react3 (+k is off above 16 nodes)
+REACT3_KV_NT=${REACT3_KV_NT:-"4x3 8x3 16x3"}     # phase kvreact3
 BKH_OPEN_NT=${BKH_OPEN_NT:-"16x3 32x2"}           # phase bkhost, part open
 BKH_OPEN_LOCKS=${BKH_OPEN_LOCKS:-"64 256"}
 BKH_RATES=${BKH_RATES:-"500k 1000k 2000k 3000k"}  # 32x2 flat: 3M/s x 62 lines = 186M line reads/s
@@ -859,17 +864,19 @@ bkwait() {
   done; done
 }
 
-# The bakery as reactive's third mode: reactive and react+g2, without and with REACT_K.
+# The bakery as reactive's third mode: reactive and react+g2, without and with the
+# suffixes in REACT3_KS / REACT3_G2_KS.
 react3() {
   local csv=$OUT/react3.csv; header "$csv"
   local MODES=("-M phase1" "-M local -K 64")
   local G2="--retain --hot $ROB_K"
-  local V=("-a lamport" "-a tournament" "-a bakery"
-           "-a reactive --react $REACT_BEST" "-a reactive --react $REACT_BEST$REACT_K"
-           "-a reactive --react $REACT_BEST $G2" "-a reactive --react $REACT_BEST$REACT_K $G2")
-  local m v l
+  local V=("-a lamport" "-a tournament" "-a bakery" "-a reactive --react $REACT_BEST"
+           "-a reactive --react $REACT_BEST $G2")
+  local m v l k
+  for k in $REACT3_KS; do V+=("-a reactive --react $REACT_BEST$k"); done
+  for k in $REACT3_G2_KS; do V+=("-a reactive --react $REACT_BEST$k $G2"); done
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
-    for nt in $ROB_NT; do nt_split "$nt"; for l in $ROB_LOCKS; do
+    for nt in $REACT3_NT; do nt_split "$nt"; for l in $ROB_LOCKS; do
       for m in "${MODES[@]}"; do for v in "${V[@]}"; do
         run "$csv" "$rep" "$c:locks" $v $m -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
       done; done
@@ -881,13 +888,14 @@ kvreact3() {
   [ -x "$KV" ] || die "$KV not built"
   local csv=$OUT/kvreact3.csv
   [ -s "$csv" ] || echo "rep,config,$("$KV" -H)" >"$csv"
-  local RUNBIN=$KV N T c nt v m l
+  local RUNBIN=$KV N T c nt v m l k
   local G2="@--retain@--hot@$ROB_K"
   local VM=("--algmap@top:0" "--algmap@top:16" "-a@bakery"
-            "-a@reactive@--react@$REACT_BEST" "-a@reactive@--react@$REACT_BEST$REACT_K"
-            "-a@reactive@--react@$REACT_BEST$G2" "-a@reactive@--react@$REACT_BEST$REACT_K$G2")
+            "-a@reactive@--react@$REACT_BEST" "-a@reactive@--react@$REACT_BEST$G2")
+  for k in $REACT3_KS; do VM+=("-a@reactive@--react@$REACT_BEST$k"); done
+  for k in $REACT3_G2_KS; do VM+=("-a@reactive@--react@$REACT_BEST$k$G2"); done
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
-    for nt in $ROB_KV_NT; do N=${nt%x*}; T=${nt#*x}
+    for nt in $REACT3_KV_NT; do N=${nt%x*}; T=${nt#*x}
       local KC=(-n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local)
       for v in $ROB_KV_KEYS; do for l in 64 1024; do for m in "${VM[@]}"; do
         run "$csv" "$rep" "$c:$nt" ${v//@/ } -l "$l" ${m//@/ } ${CFG[$c]} "${KC[@]}"

@@ -462,6 +462,10 @@ static void usage(const char *argv0)
             "                ends in a switch up within K*W of its acquisitions (K 16, cap 16384)\n"
             "                +k[N] (suffix): the flat bakery as a third mode on locks with <= N\n"
             "                participants (N 16): Lamport <-> bakery <-> tournament\n"
+            "                +l[F] (with +k): bakery <-> tournament when the mean acquisition time\n"
+            "                over W acquisitions is >= F%% of the other mode's (F 110)\n"
+            "                +f[N] (with +k): the bakery is the bottom mode (no Lamport) on locks\n"
+            "                with <= N participants (N 8)\n"
             HARNESS_USAGE,
             argv0, argv0);
 }
