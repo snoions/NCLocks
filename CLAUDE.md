@@ -210,8 +210,20 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   or `--full`. g1/g2 via `--retain`, `--hot K`; shared stripes `--share G[:adj|far|rand]`
   (affinity to the partition of a group of G nodes). Every read and the final state are verified; `--debug ...` knobs must FAIL
   on emu (ctests `kv_*`). Sweep phase `kv`.
-- Not yet implemented: home migration/NACK (2c), partial-write
-  stress test (§5), LiTL interposition.
+- `interpose/ncl_interpose.c` -> `build/libncl_interpose.so` (design §6.1): LD_PRELOAD
+  pthread interposition, LiTL-style, for unmodified programs (SPLASH-2x / PARSEC).
+  `NCL_OPTS="-a ALG -b cached-flush|uc -M phase1|local -n N -t T ..."`; all N nodes live
+  in the one process (`ncl_node_attach` once per node, `ncl_thread_init_node`; not emu, not
+  the servers), threads mapped to nodes in creation order, block (`-t T` per node) or
+  `--map rr`, pinned unless `--nopin`. Normal/adaptive mutexes map by address to locks
+  (pool `-l`); recursive/errorcheck/robust/pshared stay real. Each held lock needs its own
+  submutex queue node (`ncl_acquire_q`). trylock fails only on the node's submutex
+  (`ncl_try_acquire_q`; then waits for other nodes). Cond vars: LiTL's aux-mutex scheme
+  (sleep in the kernel). **Lock cost only:** lock state follows the non-coherent rules,
+  program data is coherent and not maintained. `NCL_IP_EXE=name` keeps it inactive in
+  other executables (run scripts). Report on stderr (`--stats FILE`). Test program
+  `ncl_ip_test`, ctests `ip_*`. PARSEC 3.0 (with SPLASH-2x) is in /scratch/simon/CXL/parsec.
+- Not yet implemented: home migration/NACK (2c), partial-write stress test (§5).
 
 Emulated nodes are separate processes, launched by `scripts/ncl_run.sh` (no fork; preparing
 for nodes on separate hosts). They share only a file (`/dev/shm/ncl.*`, the "device")

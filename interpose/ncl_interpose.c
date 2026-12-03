@@ -1,0 +1,583 @@
+/*
+ * pthread mutex interposition (design §6.1): run unmodified pthread programs
+ * (SPLASH-2x / PARSEC) on our locks, LiTL-style, with LD_PRELOAD.
+ *
+ *   NCL_OPTS="-a reactive -b cached-flush -M local -n 4 -t 8 --mem-node 2" \
+ *   LD_PRELOAD=build/libncl_interpose.so ./app ...
+ *
+ * The whole program is one process holding all N emulated nodes (ncl_node_attach
+ * once per node): its threads are mapped to nodes in creation order (main thread
+ * first), block by default (threads 0..T-1 on node 0, T..2T-1 on node 1, ...,
+ * wrapping after N*T) or round-robin (--map rr), and pinned to CPU slot k of the
+ * --cpus list (--nopin: not pinned). Every normal (and adaptive) pthread mutex
+ * becomes one of our locks, mapped by address on first use (a lock-free table;
+ * PTHREAD_MUTEX_INITIALIZER mutexes need no init call): pthread_mutex_lock /
+ * trylock / timedlock / unlock. Recursive, error-checking, robust, priority and
+ * process-shared mutexes, and mutexes first used before the library was ready,
+ * stay real pthread mutexes (counted).
+ *
+ * What is measured: lock cost only. The lock's own state follows the
+ * non-coherent rules (backend -b: uc, cached-flush); the program's data, which
+ * an interposer cannot scope, is ordinary coherent memory and is not written
+ * back or invalidated. Condition variables (LiTL's scheme): each of our locks
+ * has a real "aux" mutex used only around cond wait/signal; a waiter takes it
+ * before releasing our lock, a signaler takes it before signaling, so no wakeup
+ * is lost; sleeping and waking go through the kernel (futex, coherent memory).
+ * pthread_mutex_trylock fails only if the calling node's submutex is taken; it
+ * then waits for other nodes like a lock (the base algorithms have no try path;
+ * counted). pthread_mutex_timedlock ignores the timeout (counted). Barriers,
+ * rwlocks and spinlocks stay real.
+ *
+ * Options (NCL_OPTS, whitespace-separated): -a ALG, -b BACKEND, -M phase1|local,
+ * -K CAP, -n NODES, -t THREADS_PER_NODE (mapping), -l POOL (max mutexes, default
+ * 16384), -B BACKOFF, -L DEV_LAT_NS, -U uniform|split, --react S, --retain,
+ * --hot K, --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
+ * --nopin, --stats FILE (append the report there instead of stderr).
+ * NCL_IP_EXE=NAME: stay inactive (real mutexes) in every executable not named
+ * NAME, e.g. the shells and `timeout` of a run script that LD_PRELOAD also
+ * reaches. Not with
+ * emu (one process cannot model per-node views) or the lock servers.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "ncl/cpus.h"
+#include "ncl/lock.h"
+
+#define EXPORT __attribute__((visibility("default")))
+#define TLS __thread __attribute__((tls_model("initial-exec")))
+
+static int (*real_mutex_lock)(pthread_mutex_t *);
+static int (*real_mutex_trylock)(pthread_mutex_t *);
+static int (*real_mutex_timedlock)(pthread_mutex_t *, const struct timespec *);
+static int (*real_mutex_unlock)(pthread_mutex_t *);
+static int (*real_mutex_init)(pthread_mutex_t *, const pthread_mutexattr_t *);
+static int (*real_mutex_destroy)(pthread_mutex_t *);
+static int (*real_cond_wait)(pthread_cond_t *, pthread_mutex_t *);
+static int (*real_cond_timedwait)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
+static int (*real_cond_signal)(pthread_cond_t *);
+static int (*real_cond_broadcast)(pthread_cond_t *);
+static int (*real_create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+
+static void *sym(const char *name, const char *ver)
+{
+    void *p = ver ? dlvsym(RTLD_NEXT, name, ver) : NULL;
+    if (!p)
+        p = dlsym(RTLD_NEXT, name);
+    if (!p) {
+        fprintf(stderr, "ncl_interpose: cannot resolve %s\n", name);
+        abort();
+    }
+    return p;
+}
+
+static void resolve(void)
+{
+    if (real_create)
+        return;
+    real_mutex_lock = sym("pthread_mutex_lock", NULL);
+    real_mutex_trylock = sym("pthread_mutex_trylock", NULL);
+    real_mutex_timedlock = sym("pthread_mutex_timedlock", NULL);
+    real_mutex_unlock = sym("pthread_mutex_unlock", NULL);
+    real_mutex_init = sym("pthread_mutex_init", NULL);
+    real_mutex_destroy = sym("pthread_mutex_destroy", NULL);
+    /* The condition variables have two versions; programs link the new one. */
+    real_cond_wait = sym("pthread_cond_wait", "GLIBC_2.3.2");
+    real_cond_timedwait = sym("pthread_cond_timedwait", "GLIBC_2.3.2");
+    real_cond_signal = sym("pthread_cond_signal", "GLIBC_2.3.2");
+    real_cond_broadcast = sym("pthread_cond_broadcast", "GLIBC_2.3.2");
+    real_create = sym("pthread_create", NULL);
+}
+
+static void fatal(const char *msg)
+{
+    fprintf(stderr, "ncl_interpose: %s\n", msg);
+    abort();
+}
+
+/* ---- configuration -------------------------------------------------------- */
+
+static struct ncl_sys_cfg cfg;
+static int pool = 16384, map_T = 1, map_rr = 0, pin = 1;
+static const char *stats_path;
+static _Atomic int ready;
+
+#define MAX_SLOTS 64 /* threads per node (cfg.threads_per_node) */
+
+static int parse_opts(const char *s)
+{
+    char *buf = strdup(s), *save = NULL, *tok[128];
+    int n = 0;
+    for (char *t = strtok_r(buf, " \t\n", &save); t && n < 128; t = strtok_r(NULL, " \t\n", &save))
+        tok[n++] = t;
+    cfg.alg = NCL_ALG_REACTIVE;
+    cfg.backend = NCL_BACKEND_CACHED_FLUSH;
+    cfg.mode = NCL_MODE_LOCAL;
+    cfg.nnodes = 2;
+    for (int i = 0; i < n; i++) {
+        const char *o = tok[i], *a = i + 1 < n ? tok[i + 1] : NULL;
+#define ARG()                                                                 \
+    do {                                                                      \
+        if (!a) {                                                             \
+            fprintf(stderr, "ncl_interpose: %s needs an argument\n", o);      \
+            return -1;                                                        \
+        }                                                                     \
+        i++;                                                                  \
+    } while (0)
+        if (!strcmp(o, "-a")) { ARG(); if (ncl_alg_parse(a, &cfg.alg) < 0) return -1; }
+        else if (!strcmp(o, "-b")) { ARG(); if (ncl_backend_parse(a, &cfg.backend) < 0) return -1; }
+        else if (!strcmp(o, "-M")) { ARG(); if (ncl_mode_parse(a, &cfg.mode) < 0) return -1; }
+        else if (!strcmp(o, "-K")) { ARG(); cfg.local_cap = atoi(a); }
+        else if (!strcmp(o, "-n")) { ARG(); cfg.nnodes = atoi(a); }
+        else if (!strcmp(o, "-t")) { ARG(); map_T = atoi(a); }
+        else if (!strcmp(o, "-l")) { ARG(); pool = atoi(a); }
+        else if (!strcmp(o, "-B")) { ARG(); ncl_backoff_cap = (unsigned)atoi(a); }
+        else if (!strcmp(o, "-L")) { ARG(); cfg.dev_lat_ns = (uint32_t)atoi(a); }
+        else if (!strcmp(o, "-U")) {
+            ARG();
+            if (!strcmp(a, "split")) cfg.meta_split = 1;
+            else if (strcmp(a, "uniform")) return -1;
+        }
+        else if (!strcmp(o, "--react")) { ARG(); if (ncl_react_parse(a) < 0) return -1; }
+        else if (!strcmp(o, "--retain")) cfg.retain = 1;
+        else if (!strcmp(o, "--hot")) { ARG(); if (ncl_hot_opt(&cfg, "slots", a) < 0) return -1; }
+        else if (!strcmp(o, "--mem-node")) { ARG(); cfg.mem_node = atoi(a) + 1; }
+        else if (!strcmp(o, "--cpus")) { ARG(); if (ncl_cpus_set(a) < 0) return -1; }
+        else if (!strcmp(o, "--wb")) {
+            ARG();
+            if (!strcmp(a, "clwb")) { if (ncl_wb_mode_set(NCL_WB_CLWB) < 0) return -1; }
+            else if (strcmp(a, "clflushopt")) return -1;
+        }
+        else if (!strcmp(o, "--map")) {
+            ARG();
+            if (!strcmp(a, "rr")) map_rr = 1;
+            else if (strcmp(a, "block")) return -1;
+        }
+        else if (!strcmp(o, "--nopin")) pin = 0;
+        else if (!strcmp(o, "--stats")) { ARG(); stats_path = strdup(a); }
+        else {
+            fprintf(stderr, "ncl_interpose: unknown option %s\n", o);
+            return -1;
+        }
+#undef ARG
+    }
+    free(buf);
+    if (cfg.nnodes < 1 || cfg.nnodes > NCL_MAX_NODES || map_T < 1 || pool < 1) {
+        fprintf(stderr, "ncl_interpose: -n 1..%d, -t >= 1, -l >= 1\n", NCL_MAX_NODES);
+        return -1;
+    }
+    if (cfg.mode != NCL_MODE_PHASE1 && cfg.mode != NCL_MODE_LOCAL) {
+        fprintf(stderr, "ncl_interpose: -M phase1 or local\n");
+        return -1;
+    }
+    if (cfg.alg == NCL_ALG_SERVER || ncl_alg_fastsrv_like(cfg.alg) || cfg.alg == NCL_ALG_PTHREAD) {
+        fprintf(stderr, "ncl_interpose: not with %s\n", ncl_alg_name(cfg.alg));
+        return -1;
+    }
+    if (cfg.backend == NCL_BACKEND_EMU) {
+        fprintf(stderr, "ncl_interpose: not with emu (several nodes in one process)\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- mutex address -> lock ------------------------------------------------- */
+
+#define MAP_BITS 20
+#define MAP_SIZE (1u << MAP_BITS)
+/* idx: 0 = being inserted, 1 = real pthread mutex, i + 2 = our lock i */
+struct ment {
+    _Atomic uintptr_t key;
+    _Atomic int idx;
+};
+static struct ment map[MAP_SIZE];
+static _Atomic int nmapped, nreal, nreal_early;
+
+static unsigned hash(uintptr_t k) { return (unsigned)(((k >> 3) * 0x9e3779b97f4a7c15ull) >> (64 - MAP_BITS)); }
+
+/* glibc's mutex kind: type in the low 2 bits (1 recursive, 2 error-checking);
+ * robust 16, priority inherit 32, protect 64, process-shared 128. */
+static int kind_is_real(int kind) { return (kind & 3) == 1 || (kind & 3) == 2 || (kind & (16 | 32 | 64 | 128)); }
+
+static int decide(const pthread_mutex_t *m, int force_real)
+{
+    if (!atomic_load_explicit(&ready, memory_order_acquire)) {
+        atomic_fetch_add(&nreal_early, 1);
+        return 1;
+    }
+    if (force_real || kind_is_real(m->__data.__kind)) {
+        atomic_fetch_add(&nreal, 1);
+        return 1;
+    }
+    int i = atomic_fetch_add(&nmapped, 1);
+    if (i >= pool) {
+        fprintf(stderr, "ncl_interpose: more than %d mutexes: raise -l\n", pool);
+        abort();
+    }
+    return i + 2;
+}
+
+/* The entry of m, inserted (decide) on first sight. Returns the slot. */
+static struct ment *map_find(const pthread_mutex_t *m, int force_real)
+{
+    const uintptr_t k = (uintptr_t)m;
+    for (unsigned i = 0, h = hash(k);; i++) {
+        struct ment *e = &map[(h + i) & (MAP_SIZE - 1)];
+        uintptr_t cur = atomic_load_explicit(&e->key, memory_order_acquire);
+        if (!cur) {
+            uintptr_t z = 0;
+            if (atomic_compare_exchange_strong(&e->key, &z, k)) {
+                atomic_store_explicit(&e->idx, decide(m, force_real), memory_order_release);
+                return e;
+            }
+            cur = z;
+        }
+        if (cur == k)
+            return e;
+        if (i >= MAP_SIZE)
+            fatal("mutex table full");
+    }
+}
+
+/* Our lock index of m, or -1 for a real pthread mutex. */
+static inline int lock_of(const pthread_mutex_t *m)
+{
+    struct ment *e = map_find(m, 0);
+    int x;
+    while (!(x = atomic_load_explicit(&e->idx, memory_order_acquire)))
+        ncl_cpu_relax();
+    return x - 2;
+}
+
+/* ---- threads --------------------------------------------------------------- */
+
+#define MAX_HELD 32
+struct tstate {
+    int inited, k;
+    struct ncl_thread t;
+    int held_lock[MAX_HELD]; /* lock held with qn[i], or -1 */
+    struct ncl_qnode qn[MAX_HELD];
+};
+static TLS struct tstate ts;
+static _Atomic int next_k, node_threads[NCL_MAX_NODES];
+static _Atomic uint64_t n_try_busy, n_try_ok, n_timedlock, n_cond_waits, n_foreign_unlock;
+
+static void thread_register(int k)
+{
+    const int N = cfg.nnodes;
+    const int node = map_rr ? k % N : (k / map_T) % N;
+    const int li = atomic_fetch_add(&node_threads[node], 1);
+    if (li >= MAX_SLOTS)
+        fatal("more than 64 threads on one node");
+    if (ncl_thread_init_node(&ts.t, node, li) < 0)
+        fatal("ncl_thread_init_node failed");
+    for (int i = 0; i < MAX_HELD; i++)
+        ts.held_lock[i] = -1;
+    if (pin)
+        ncl_pin_self(ncl_cpu_slot(k));
+    ts.k = k;
+    ts.inited = 1;
+}
+
+static inline struct tstate *me(void)
+{
+    if (!ts.inited)
+        thread_register(atomic_fetch_add(&next_k, 1)); /* not created through pthread_create */
+    return &ts;
+}
+
+static struct ncl_qnode *q_take(struct tstate *s, int x)
+{
+    for (int i = 0; i < MAX_HELD; i++)
+        if (s->held_lock[i] < 0) {
+            s->held_lock[i] = x;
+            return &s->qn[i];
+        }
+    fatal("a thread holds more than 32 mutexes");
+    return NULL;
+}
+
+static void q_put(struct tstate *s, int x)
+{
+    for (int i = 0; i < MAX_HELD; i++)
+        if (s->held_lock[i] == x) {
+            s->held_lock[i] = -1;
+            return;
+        }
+    atomic_fetch_add(&n_foreign_unlock, 1); /* unlocked by a thread that did not lock it */
+}
+
+struct tramp {
+    void *(*fn)(void *);
+    void *arg;
+    int k;
+};
+
+static void *tramp_main(void *p)
+{
+    struct tramp tp = *(struct tramp *)p;
+    free(p);
+    thread_register(tp.k);
+    return tp.fn(tp.arg);
+}
+
+EXPORT int pthread_create(pthread_t *th, const pthread_attr_t *a, void *(*fn)(void *), void *arg)
+{
+    resolve();
+    if (!atomic_load_explicit(&ready, memory_order_acquire))
+        return real_create(th, a, fn, arg);
+    struct tramp *tp = malloc(sizeof *tp);
+    if (!tp)
+        return EAGAIN;
+    tp->fn = fn;
+    tp->arg = arg;
+    tp->k = atomic_fetch_add(&next_k, 1);
+    int rc = real_create(th, a, tramp_main, tp);
+    if (rc)
+        free(tp);
+    return rc;
+}
+
+/* ---- mutexes ---------------------------------------------------------------- */
+
+EXPORT int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *attr)
+{
+    resolve();
+    int rc = real_mutex_init(m, attr);
+    if (rc)
+        return rc;
+    /* An address reused for a mutex of another kind: the entry follows the new kind. */
+    struct ment *e = map_find(m, kind_is_real(m->__data.__kind));
+    int x;
+    while (!(x = atomic_load_explicit(&e->idx, memory_order_acquire)))
+        ncl_cpu_relax();
+    if (atomic_load(&ready) && (x == 1) != !!kind_is_real(m->__data.__kind))
+        atomic_store(&e->idx, decide(m, kind_is_real(m->__data.__kind)));
+    return 0;
+}
+
+EXPORT int pthread_mutex_destroy(pthread_mutex_t *m)
+{
+    resolve();
+    if (lock_of(m) < 0)
+        return real_mutex_destroy(m);
+    return 0; /* the address keeps its lock (reused if a mutex is created there again) */
+}
+
+EXPORT int pthread_mutex_lock(pthread_mutex_t *m)
+{
+    resolve();
+    const int x = lock_of(m);
+    if (x < 0)
+        return real_mutex_lock(m);
+    struct tstate *s = me();
+    ncl_acquire_q(&s->t, x, q_take(s, x));
+    return 0;
+}
+
+EXPORT int pthread_mutex_trylock(pthread_mutex_t *m)
+{
+    resolve();
+    const int x = lock_of(m);
+    if (x < 0)
+        return real_mutex_trylock(m);
+    struct tstate *s = me();
+    if (ncl_try_acquire_q(&s->t, x, q_take(s, x))) {
+        atomic_fetch_add_explicit(&n_try_ok, 1, memory_order_relaxed);
+        return 0;
+    }
+    q_put(s, x);
+    atomic_fetch_add_explicit(&n_try_busy, 1, memory_order_relaxed);
+    return EBUSY;
+}
+
+EXPORT int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *abstime)
+{
+    resolve();
+    const int x = lock_of(m);
+    if (x < 0)
+        return real_mutex_timedlock(m, abstime);
+    atomic_fetch_add_explicit(&n_timedlock, 1, memory_order_relaxed);
+    struct tstate *s = me();
+    ncl_acquire_q(&s->t, x, q_take(s, x));
+    return 0;
+}
+
+EXPORT int pthread_mutex_unlock(pthread_mutex_t *m)
+{
+    resolve();
+    const int x = lock_of(m);
+    if (x < 0)
+        return real_mutex_unlock(m);
+    struct tstate *s = me();
+    ncl_release(x, NULL, 0);
+    q_put(s, x);
+    return 0;
+}
+
+/* ---- condition variables ------------------------------------------------------ */
+
+static pthread_mutex_t *aux; /* [pool], real mutexes */
+
+#define CMAP_BITS 16
+#define CMAP_SIZE (1u << CMAP_BITS)
+struct cent {
+    _Atomic uintptr_t key;
+    _Atomic int idx; /* our lock + 1 last waited with, 0 = none */
+};
+static struct cent cmap[CMAP_SIZE];
+
+static struct cent *cond_entry(const pthread_cond_t *c, int create)
+{
+    const uintptr_t k = (uintptr_t)c;
+    for (unsigned i = 0, h = (unsigned)(((k >> 3) * 0x9e3779b97f4a7c15ull) >> (64 - CMAP_BITS));; i++) {
+        struct cent *e = &cmap[(h + i) & (CMAP_SIZE - 1)];
+        uintptr_t cur = atomic_load_explicit(&e->key, memory_order_acquire);
+        if (cur == k)
+            return e;
+        if (!cur) {
+            if (!create)
+                return NULL;
+            uintptr_t z = 0;
+            if (atomic_compare_exchange_strong(&e->key, &z, k) || z == k)
+                return e;
+        }
+        if (i >= CMAP_SIZE)
+            fatal("condition variable table full");
+    }
+}
+
+static int cond_wait_common(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abstime)
+{
+    resolve();
+    const int x = lock_of(m);
+    if (x < 0)
+        return abstime ? real_cond_timedwait(c, m, abstime) : real_cond_wait(c, m);
+    atomic_fetch_add_explicit(&n_cond_waits, 1, memory_order_relaxed);
+    struct tstate *s = me();
+    /* Before releasing our lock: a signaler that holds it after us finds the
+     * association and takes aux, which we hold until we are waiting. */
+    atomic_store_explicit(&cond_entry(c, 1)->idx, x + 1, memory_order_release);
+    real_mutex_lock(&aux[x]);
+    ncl_release(x, NULL, 0);
+    q_put(s, x);
+    int rc = abstime ? real_cond_timedwait(c, &aux[x], abstime) : real_cond_wait(c, &aux[x]);
+    real_mutex_unlock(&aux[x]);
+    ncl_acquire_q(&s->t, x, q_take(s, x));
+    return rc;
+}
+
+EXPORT int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) { return cond_wait_common(c, m, NULL); }
+
+EXPORT int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *t)
+{
+    return cond_wait_common(c, m, t);
+}
+
+static int cond_wake(pthread_cond_t *c, int all)
+{
+    resolve();
+    struct cent *e = cond_entry(c, 0);
+    const int x = e ? atomic_load_explicit(&e->idx, memory_order_acquire) - 1 : -1;
+    if (x < 0)
+        return all ? real_cond_broadcast(c) : real_cond_signal(c);
+    real_mutex_lock(&aux[x]);
+    int rc = all ? real_cond_broadcast(c) : real_cond_signal(c);
+    real_mutex_unlock(&aux[x]);
+    return rc;
+}
+
+EXPORT int pthread_cond_signal(pthread_cond_t *c) { return cond_wake(c, 0); }
+EXPORT int pthread_cond_broadcast(pthread_cond_t *c) { return cond_wake(c, 1); }
+
+/* ---- setup and report ----------------------------------------------------------- */
+
+__attribute__((constructor)) static void ncl_ip_init(void)
+{
+    resolve();
+    const char *o = getenv("NCL_OPTS"), *only = getenv("NCL_IP_EXE");
+    if (only) {
+        char exe[4096];
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        exe[n > 0 ? n : 0] = 0;
+        const char *b = strrchr(exe, '/');
+        if (strcmp(b ? b + 1 : exe, only))
+            return; /* another program of the run script */
+    }
+    if (!o) {
+        fprintf(stderr, "ncl_interpose: NCL_OPTS not set; pthread mutexes stay real\n");
+        return;
+    }
+    if (parse_opts(o) < 0)
+        fatal("bad NCL_OPTS");
+    cfg.threads_per_node = MAX_SLOTS;
+    cfg.nlocks = pool;
+    cfg.data_size = NCL_CACHELINE; /* no protected data: lock cost only */
+    if (ncl_sys_create(&cfg, NULL) < 0)
+        fatal("cannot create the shared region");
+    ncl_sys_publish();
+    for (int n = 0; n < cfg.nnodes; n++)
+        if (ncl_node_attach(n) < 0)
+            fatal("cannot attach a node");
+    aux = calloc((size_t)pool, sizeof *aux); /* zeroed = PTHREAD_MUTEX_INITIALIZER */
+    if (!aux)
+        fatal("out of memory");
+    char rb[64] = "-";
+    if (cfg.alg == NCL_ALG_REACTIVE)
+        ncl_react_describe(rb, sizeof rb);
+    fprintf(stderr,
+            "ncl_interpose: alg=%s react=%s backend=%s mode=%s nodes=%d map=%s/%d pool=%d "
+            "(%.1f MB of lock state) pin=%s; lock cost only (program data coherent)\n"
+            "ncl_interpose: mem: %s\n",
+            ncl_alg_name(cfg.alg), rb, ncl_backend_name(cfg.backend), ncl_mode_name(cfg.mode),
+            cfg.nnodes, map_rr ? "rr" : "block", map_T, pool,
+            (double)ncl_lines_per_lock() * NCL_CACHELINE * pool / 1e6, pin ? ncl_cpus_describe() : "no",
+            ncl_mem_describe());
+    thread_register(atomic_fetch_add(&next_k, 1)); /* the main thread: k = 0 */
+    atomic_store_explicit(&ready, 1, memory_order_release);
+}
+
+__attribute__((destructor)) static void ncl_ip_fini(void)
+{
+    if (!atomic_load(&ready))
+        return;
+    struct ncl_node_stats st;
+    ncl_node_stats(&st);
+    uint64_t all = 0;
+    for (int p = 0; p < NCL_PATH__COUNT; p++)
+        all += st.path[p];
+    FILE *f = stats_path ? fopen(stats_path, "a") : NULL;
+    if (!f)
+        f = stderr;
+    fprintf(f, "ncl_interpose: report alg=%s backend=%s mode=%s nodes=%d threads=%d mutexes=%d "
+               "real_mutexes=%d early_real=%d acquires=%llu global=%llu local_handoff_frac=%.4f "
+               "try_ok=%llu try_busy=%llu timedlock=%llu cond_waits=%llu foreign_unlocks=%llu",
+            ncl_alg_name(cfg.alg), ncl_backend_name(cfg.backend), ncl_mode_name(cfg.mode),
+            cfg.nnodes, atomic_load(&next_k), atomic_load(&nmapped), atomic_load(&nreal),
+            atomic_load(&nreal_early), (unsigned long long)st.acquires,
+            (unsigned long long)st.global_releases,
+            all ? (double)st.path[NCL_PATH_LOCAL_HANDOFF] / (double)all : 0.0,
+            (unsigned long long)n_try_ok, (unsigned long long)n_try_busy,
+            (unsigned long long)n_timedlock, (unsigned long long)n_cond_waits,
+            (unsigned long long)n_foreign_unlock);
+    if (cfg.alg == NCL_ALG_REACTIVE) {
+        const uint64_t *m = st.base.react_mode_acqs, ra = m[0] + m[1] + m[2];
+        if (ra)
+            fprintf(f, " react_lamport=%.3f react_tour=%.3f react_bakery=%.3f switches=%llu",
+                    (double)m[0] / ra, (double)m[1] / ra, (double)m[2] / ra,
+                    (unsigned long long)(st.base.react_up + st.base.react_down));
+    }
+    fprintf(f, " threads_per_node=");
+    for (int n = 0; n < cfg.nnodes; n++)
+        fprintf(f, "%s%d", n ? ";" : "", atomic_load(&node_threads[n]));
+    fprintf(f, "\n");
+    if (f != stderr)
+        fclose(f);
+}

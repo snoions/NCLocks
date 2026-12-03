@@ -129,9 +129,13 @@ static void bind_tour(struct ncl_base *b, ncl_line_t *lines)
     }
 }
 
+/* Node-wide reactive state when the caller sets none (one node per process). */
+static struct ncl_rx_node rx_node_default;
+
 void ncl_base_bind(struct ncl_base *b, ncl_alg_t alg, int P, ncl_line_t *lines, ncl_line_t *scan)
 {
     memset(b, 0, sizeof *b);
+    b->rxn = &rx_node_default;
     b->alg = alg;
     b->P = P;
     b->leaves = pow2ceil(P);
@@ -1240,12 +1244,6 @@ unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
 int ncl_react_bak = 16;
 unsigned ncl_react_bak_lat = 110;
 int ncl_react_bak_floor = 8;
-/* This node's acquisition time per mode (tournament [1], bakery [2]) over all
- * locks (EWMA, ns): the reference for locks that have not been in that mode yet
- * (latency trigger: the mode above Lamport; ncl_react_bak_lat: the other one). */
-static _Atomic uint64_t rx_node_ens[3];
-/* ncl_react_bak_lat: the same as log2 (1/256 units), and the margin in those units. */
-static _Atomic uint64_t rx_node_lens[3];
 static uint64_t rx_lg(uint64_t ns)
 {
     if (ns < 2)
@@ -1463,15 +1461,15 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
          * update them on every 16th acquisition of a lock only. */
         const int nodeupd = (b->rx_n & 15) == 0;
         if (nodeupd) {
-            uint64_t nt = atomic_load_explicit(&rx_node_ens[m], memory_order_relaxed);
-            atomic_store_explicit(&rx_node_ens[m], nt ? nt - nt / 16 + dt / 16 : dt, memory_order_relaxed);
+            uint64_t nt = atomic_load_explicit(&b->rxn->ens[m], memory_order_relaxed);
+            atomic_store_explicit(&b->rxn->ens[m], nt ? nt - nt / 16 + dt / 16 : dt, memory_order_relaxed);
         }
         if (ncl_react_bak_lat && b->bak) {
             uint64_t lg = rx_lg(dt), *e = &b->rx_lens[m];
             *e = *e ? *e - *e / 16 + lg / 16 : lg;
             if (nodeupd) {
-                uint64_t nl = atomic_load_explicit(&rx_node_lens[m], memory_order_relaxed);
-                atomic_store_explicit(&rx_node_lens[m], nl ? nl - nl / 16 + lg / 16 : lg, memory_order_relaxed);
+                uint64_t nl = atomic_load_explicit(&b->rxn->lens[m], memory_order_relaxed);
+                atomic_store_explicit(&b->rxn->lens[m], nl ? nl - nl / 16 + lg / 16 : lg, memory_order_relaxed);
             }
         }
         if (m == up1) {
@@ -1502,7 +1500,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
          * (2026-12-02 01:28): deciding at the end costs A of this node's acquisitions per
          * Lamport epoch, ~0.1 s at 32x2 L=64 for A = 128. */
         uint64_t ref = b->rx_ens[up1] ? b->rx_ens[up1]
-                                      : atomic_load_explicit(&rx_node_ens[up1], memory_order_relaxed);
+                                      : atomic_load_explicit(&b->rxn->ens[up1], memory_order_relaxed);
         lat_up = ref && b->rx_tsum * 100 >= (uint64_t)ncl_react_lat_pct * ref * ncl_react_lat_win;
         if (++b->rx_tn >= ncl_react_lat_win || lat_up) {
             b->rx_tn = 0;
@@ -1514,7 +1512,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
     if (ncl_react_bak_lat && b->bak && m != 0 && t0) {
         const int o = 3 - m;
         uint64_t ref = b->rx_lens[o] ? b->rx_lens[o]
-                                     : atomic_load_explicit(&rx_node_lens[o], memory_order_relaxed);
+                                     : atomic_load_explicit(&b->rxn->lens[o], memory_order_relaxed);
         lat_sw = ref ? 0 : -1;
         b->rx_lsum += rx_lg(dt);
         if (++b->rx_ln >= ncl_react_dwell) {

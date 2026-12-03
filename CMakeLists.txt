@@ -33,6 +33,25 @@ if(NOT NCL_STATS)
   target_compile_definitions(ncl PUBLIC NCL_NO_STATS)
 endif()
 
+# pthread interposition (interpose/ncl_interpose.c): LD_PRELOAD library that runs
+# unmodified pthread programs (SPLASH-2x / PARSEC) on our locks, all nodes in one
+# process. Built from a position-independent copy of the library, whose symbols
+# stay hidden (only the pthread_* wrappers are exported).
+add_library(ncl_pic STATIC src/mem.c src/data.c src/base.c src/lock.c src/server.c src/cpus.c)
+set_target_properties(ncl_pic PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+target_include_directories(ncl_pic PUBLIC include)
+target_compile_definitions(ncl_pic PUBLIC
+  NCL_MAX_NODES=${NCL_MAX_NODES} NCL_MAX_PARTICIPANTS=${NCL_MAX_PARTICIPANTS})
+if(NOT NCL_STATS)
+  target_compile_definitions(ncl_pic PUBLIC NCL_NO_STATS)
+endif()
+add_library(ncl_interpose SHARED interpose/ncl_interpose.c)
+set_target_properties(ncl_interpose PROPERTIES C_VISIBILITY_PRESET hidden)
+target_link_libraries(ncl_interpose PRIVATE ncl_pic Threads::Threads ${CMAKE_DL_LIBS})
+target_link_options(ncl_interpose PRIVATE -Wl,--exclude-libs,ALL -Wl,-z,defs)
+add_executable(ncl_ip_test tests/ip_test.c)
+target_link_libraries(ncl_ip_test Threads::Threads)
+
 add_executable(ncl_stress tests/stress.c bench/harness.c)
 target_link_libraries(ncl_stress ncl)
 
@@ -51,6 +70,52 @@ set(NCL_RUN ${CMAKE_SOURCE_DIR}/scripts/ncl_run.sh)
 # Negative tests whose detection is probabilistic: up to 5 attempts, detected if any fails
 # (scripts/ncl_detect.sh). Use with WILL_FAIL.
 set(NCL_DETECT ${CMAKE_SOURCE_DIR}/scripts/ncl_detect.sh 5)
+
+# pthread interposition: the test program without the library, then with it (all
+# nodes in one process) for each lock algorithm, Phase 1 and 2a, cached-flush and uc;
+# the report must show its mutexes mapped and a block thread map.
+set(IP_RUN ${CMAKE_COMMAND} -E env LD_PRELOAD=$<TARGET_FILE:ncl_interpose>)
+add_test(NAME ip_test_plain COMMAND $<TARGET_FILE:ncl_ip_test> 8 20000 16 20000)
+foreach(alg lamport tournament bakery reactive)
+  foreach(m phase1 local)
+    add_test(NAME ip_cached-flush_${alg}_${m}
+      COMMAND ${IP_RUN} "NCL_OPTS=-a ${alg} -b cached-flush -M ${m} -n 4 -t 2 -l 512 --nopin"
+              $<TARGET_FILE:ncl_ip_test> 8 20000 16 20000)
+    set_tests_properties(ip_cached-flush_${alg}_${m} PROPERTIES
+      PASS_REGULAR_EXPRESSION "-> PASS(.|\n)*report[^\n]*mutexes=[0-9]+ |report[^\n]*mutexes=[0-9]+ (.|\n)*-> PASS")
+  endforeach()
+endforeach()
+add_test(NAME ip_cached-flush_react_g2_local
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive --retain --hot 2 -b cached-flush -M local -n 4 -t 2 -l 512 --nopin"
+          $<TARGET_FILE:ncl_ip_test> 8 20000 16 20000)
+add_test(NAME ip_cached-flush_n8_many_threads
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 8 -t 3 -l 512 --nopin"
+          $<TARGET_FILE:ncl_ip_test> 24 5000 64 5000)
+add_test(NAME ip_uc_reactive_local
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b uc -M local -n 4 -t 2 -l 512 --nopin"
+          $<TARGET_FILE:ncl_ip_test> 8 5000 16 5000)
+set_tests_properties(ip_cached-flush_react_g2_local ip_cached-flush_n8_many_threads ip_uc_reactive_local
+  PROPERTIES PASS_REGULAR_EXPRESSION "PASS")
+set_tests_properties(ip_uc_reactive_local PROPERTIES RESOURCE_LOCK ncl_uc_device
+  SKIP_REGULAR_EXPRESSION "cannot open /dev/ncl_uc")
+# Block map: 17 threads (main, 8 workers, then 8 producers/consumers) with -t 2 on 4
+# nodes: thread k on node (k / 2) % 4 = 5;4;4;4. Pool exhaustion and
+# emu must fail.
+add_test(NAME ip_block_map
+  COMMAND ${IP_RUN} "NCL_OPTS=-a tournament -b cached-flush -n 4 -t 2 -l 512 --nopin"
+          $<TARGET_FILE:ncl_ip_test> 8 1000 16 1000)
+set_tests_properties(ip_block_map PROPERTIES PASS_REGULAR_EXPRESSION "threads_per_node=5;4;4;4")
+add_test(NAME ip_rejects_pool_exhaustion
+  COMMAND ${IP_RUN} "NCL_OPTS=-a tournament -b cached-flush -n 2 -l 8 --nopin"
+          $<TARGET_FILE:ncl_ip_test> 4 1000 16 1000)
+add_test(NAME ip_exe_filter
+  COMMAND ${CMAKE_COMMAND} -E env LD_PRELOAD=$<TARGET_FILE:ncl_interpose> NCL_IP_EXE=ncl_ip_test
+          "NCL_OPTS=-a tournament -b cached-flush -n 2 -l 512 --nopin"
+          ${CMAKE_SOURCE_DIR}/scripts/ncl_ip_exe_check.sh $<TARGET_FILE:ncl_ip_test>)
+set_tests_properties(ip_exe_filter PROPERTIES PASS_REGULAR_EXPRESSION "^[^\n]*\n?ncl_interpose: alg=tournament[^\n]*\n[^\n]*mem:[^\n]*\n(.|\n)*PASS")
+add_test(NAME ip_rejects_emu
+  COMMAND ${IP_RUN} "NCL_OPTS=-a tournament -b emu -n 2 --nopin" $<TARGET_FILE:ncl_ip_test> 4 100 4 100)
+set_tests_properties(ip_rejects_pool_exhaustion ip_rejects_emu PROPERTIES WILL_FAIL TRUE)
 # Launcher and harness: ncl_bench smoke runs (closed and open loop, server
 # threads, 2a), and a node whose command line differs from the creator's must be
 # rejected (exit 2, WILL_FAIL).

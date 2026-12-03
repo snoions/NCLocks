@@ -65,8 +65,33 @@ struct ncl_local_lock {
 int ncl_wb_overlap = 1;              /* see ncl_release */
 static struct ncl_hdr *hdr;          /* in shared meta */
 static struct ncl_sys_cfg cfg;       /* node-local copy */
-static struct ncl_local_lock *local; /* node-local array [nlocks] */
-static int my_node = -1;
+
+/* One node's node-local state. A process normally holds one node; with several
+ * nodes in one process (ncl_node_attach called once per node: the pthread
+ * interposition library) each has its own, and every thread belongs to one. */
+struct ncl_node_ctx {
+    int node;
+    struct ncl_local_lock *local;  /* [nlocks] */
+    struct ncl_rx_node rxn;        /* REACTIVE node-wide state */
+    /* g1 sweeper */
+    pthread_t sweeper_tid;
+    int sweeper_on;
+    _Atomic int sweeper_stop;
+    struct ncl_base_stats sweep_st; /* written by the sweeper only; read after join */
+    struct ncl_qnode sweep_q;       /* the sweeper's (or detach's) submutex queue node */
+    /* g2 lease scan */
+    _Atomic uint64_t hot_scan_at;
+    _Atomic int hot_scanning;
+    _Atomic uint64_t hot_lease_frees; /* merged into ncl_node_stats */
+};
+static struct ncl_node_ctx *ctxs[NCL_MAX_NODES]; /* nodes attached in this process */
+static int nattached;
+static struct ncl_node_ctx *proc_ctx; /* the first one */
+/* The node of the calling thread's last acquisition (ncl_release has no thread
+ * argument); initial-exec: no __tls_get_addr call in a preloaded library. */
+static __thread struct ncl_node_ctx *cur_ctx __attribute__((tls_model("initial-exec")));
+static inline struct ncl_node_ctx *rel_ctx(void) { return cur_ctx ? cur_ctx : proc_ctx; }
+static int node_attach_ctx(int node_id);
 static int is_server(void) { return cfg.alg == NCL_ALG_SERVER || ncl_alg_fastsrv_like(cfg.alg); }
 /* Modes with local cohort passing (Phase 2a and 2b). */
 static int cohort(void) { return cfg.mode == NCL_MODE_LOCAL || cfg.mode == NCL_MODE_HANDOFF; }
@@ -414,10 +439,15 @@ void ncl_sys_publish(void) { ncl_mem_publish(); }
 
 void ncl_sys_destroy(void)
 {
-    if (local) {
-        free(local);
-        local = NULL;
-    }
+    for (int n = 0; n < NCL_MAX_NODES; n++)
+        if (ctxs[n]) {
+            free(ctxs[n]->local);
+            free(ctxs[n]);
+            ctxs[n] = NULL;
+        }
+    nattached = 0;
+    proc_ctx = NULL;
+    cur_ctx = NULL;
     hdr = NULL;
     ncl_mem_fini();
 }
@@ -486,11 +516,6 @@ ncl_alg_t ncl_lock_alg(int lock)
  * entering the protocol and its acquire or release check finds the waiter. */
 
 int ncl_retain_poll_us = 10, ncl_retain_lease_us = 1000;
-static pthread_t sweeper_tid;
-static int sweeper_on;
-static _Atomic int sweeper_stop;
-static struct ncl_base_stats sweep_st; /* written by the sweeper only; read after join */
-static struct ncl_qnode sweep_q;       /* the sweeper's (or detach's) submutex queue node */
 
 int ncl_retain_opt(const char *opt, const char *arg)
 {
@@ -581,39 +606,40 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-static void sweep_drop(int l, int lease, int waiter)
+static void sweep_drop(struct ncl_node_ctx *C, int l, int lease, int waiter)
 {
-    struct ncl_local_lock *L = &local[l];
+    struct ncl_local_lock *L = &C->local[l];
     if (NCL_UNLIKELY(ncl_debug_retain & 1)) {
-        ncl_tour_drop(&L->base, my_node, 1, waiter, &sweep_st); /* UNSAFE: races a re-entering thread */
+        ncl_tour_drop(&L->base, C->node, 1, waiter, &C->sweep_st); /* UNSAFE: races a re-entering thread */
     } else {
-        if (!ncl_sub_trylock(&L->sub, &sweep_q)) {
-            NCL_STAT(sweep_st.ret_sweep_busy++);
+        if (!ncl_sub_trylock(&L->sub, &C->sweep_q)) {
+            NCL_STAT(C->sweep_st.ret_sweep_busy++);
             return;
         }
         if (L->global_held) {
             fprintf(stderr, "ncl: sweeper: free submutex with the global lock held\n");
             abort();
         }
-        ncl_tour_drop(&L->base, my_node, 1, waiter, &sweep_st);
+        ncl_tour_drop(&L->base, C->node, 1, waiter, &C->sweep_st);
         ncl_sub_unlock(&L->sub);
     }
     if (lease)
-        NCL_STAT(sweep_st.ret_lease_drops++);
+        NCL_STAT(C->sweep_st.ret_lease_drops++);
     else
-        NCL_STAT(sweep_st.ret_sweep_drops++);
+        NCL_STAT(C->sweep_st.ret_sweep_drops++);
 }
 
 static void *sweeper_main(void *arg)
 {
-    (void)arg;
+    struct ncl_node_ctx *C = arg;
+    struct ncl_local_lock *local = C->local;
     enum { CHUNK = 64 };
     ncl_line_t *ls[CHUNK];
     uint64_t v[CHUNK];
     int lk[CHUNK]; /* lock of each line */
     int lv[CHUNK]; /* its level */
     const uint64_t lease_ns = (uint64_t)ncl_retain_lease_us * 1000u;
-    while (!atomic_load_explicit(&sweeper_stop, memory_order_relaxed)) {
+    while (!atomic_load_explicit(&C->sweeper_stop, memory_order_relaxed)) {
         int n = 0, last_waiter = -1;
         uint64_t now = now_ns();
         for (int l = 0; l <= cfg.nlocks; l++) {
@@ -622,12 +648,12 @@ static void *sweeper_main(void *arg)
                 k = atomic_load_explicit(&local[l].base.kept_levels, memory_order_relaxed);
             /* Flush the batch when full or at the end. */
             if (n && (n + k > CHUNK || l == cfg.nlocks)) {
-                NCL_STAT(sweep_st.ret_sweep_polls++);
+                NCL_STAT(C->sweep_st.ret_sweep_polls++);
                 ncl_uc_load_many(ls, n, v);
                 for (int x = 0; x < n; x++)
                     if (v[x] && lk[x] != last_waiter) {
                         last_waiter = lk[x]; /* lines are level 1 first: the lowest waiter */
-                        sweep_drop(lk[x], 0, lv[x]);
+                        sweep_drop(C, lk[x], 0, lv[x]);
                     }
                 n = 0;
             }
@@ -635,12 +661,12 @@ static void *sweeper_main(void *arg)
                 continue;
             if (now - atomic_load_explicit(&local[l].base.kept_since, memory_order_relaxed) >=
                 lease_ns) {
-                sweep_drop(l, 1, 0);
+                sweep_drop(C, l, 1, 0);
                 continue;
             }
             if (k > CHUNK)
                 k = CHUNK;
-            ncl_tour_kept_lines(&local[l].base, my_node, k, ls + n);
+            ncl_tour_kept_lines(&local[l].base, C->node, k, ls + n);
             for (int x = 0; x < k; x++) {
                 lk[n + x] = l;
                 lv[n + x] = x + 1;
@@ -662,20 +688,17 @@ static void *sweeper_main(void *arg)
  * most once per lease/4, one worker walks the locks where this node holds a hot slot
  * and frees those it has not acquired for a lease, after try-locking their submutex
  * (never blocks, so nesting it inside the released lock's submutex is safe). */
-static _Atomic uint64_t hot_scan_at;
-static _Atomic int hot_scanning;
-static _Atomic uint64_t hot_lease_frees; /* merged into ncl_node_stats */
-
-static void hot_lease_scan(int skip)
+static void hot_lease_scan(struct ncl_node_ctx *C, int skip)
 {
     if (!atomic_load_explicit(&ncl_hot_held, memory_order_relaxed))
-        return;
+        return; /* no node of this process holds a slot */
     const uint64_t now = ncl_cycles(), lease = ncl_hot_lease_cycles;
-    if (now - atomic_load_explicit(&hot_scan_at, memory_order_relaxed) < lease / 4)
+    if (now - atomic_load_explicit(&C->hot_scan_at, memory_order_relaxed) < lease / 4)
         return;
-    if (atomic_exchange_explicit(&hot_scanning, 1, memory_order_acquire))
+    if (atomic_exchange_explicit(&C->hot_scanning, 1, memory_order_acquire))
         return;
-    atomic_store_explicit(&hot_scan_at, now, memory_order_relaxed);
+    atomic_store_explicit(&C->hot_scan_at, now, memory_order_relaxed);
+    struct ncl_local_lock *local = C->local;
     static _Thread_local struct ncl_qnode q; /* scratch queue node of this worker */
     for (int l = 0; l < cfg.nlocks; l++) {
         struct ncl_base *b = &local[l].base;
@@ -694,9 +717,9 @@ static void hot_lease_scan(int skip)
             ncl_tour_hot_free(b, NULL);
             ncl_sub_unlock(&local[l].sub);
         }
-        atomic_fetch_add_explicit(&hot_lease_frees, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&C->hot_lease_frees, 1, memory_order_relaxed);
     }
-    atomic_store_explicit(&hot_scanning, 0, memory_order_release);
+    atomic_store_explicit(&C->hot_scanning, 0, memory_order_release);
 }
 
 int ncl_node_attach(int node_id)
@@ -707,9 +730,18 @@ int ncl_node_attach(int node_id)
         return -1;
     }
     cfg = hdr->cfg;
-    if (node_id < 0 || node_id >= cfg.nnodes)
+    if (node_id < 0 || node_id >= cfg.nnodes || ctxs[node_id])
         return -1;
-    my_node = node_id;
+    if (nattached) {
+        /* Several nodes in one process share its memory: emu's private per-process
+         * views and the per-process server state cannot model that. */
+        if (ncl_mem.backend == NCL_BACKEND_EMU || is_server()) {
+            fprintf(stderr, "ncl: several nodes in one process: not with emu or %s\n",
+                    ncl_alg_name(cfg.alg));
+            return -1;
+        }
+        return node_attach_ctx(node_id);
+    }
     ncl_mem.debug_skip_meta_wb = cfg.debug_skip_meta_wb;
     ncl_mem.debug_skip_meta_inv = cfg.debug_skip_meta_inv;
     ncl_mem.emu_word_wb = cfg.emu_word_wb;
@@ -722,11 +754,36 @@ int ncl_node_attach(int node_id)
         ncl_data_configure(&dc);
     }
     ncl_mem_node_attach();
-
-    local = aligned_alloc(NCL_CACHELINE, sizeof(*local) * (size_t)cfg.nlocks);
-    if (!local)
+    ncl_retain = cfg.retain;
+    ncl_hot_k = cfg.hot_slots;
+    ncl_debug_hot_delay = ncl_ns_to_cycles(hot_delay_ns);
+    ncl_hot_window_cycles = ncl_ns_to_cycles((uint64_t)ncl_hot_window_us * 1000u);
+    ncl_hot_lease_cycles = ncl_ns_to_cycles((uint64_t)ncl_hot_lease_us * 1000u);
+    if (node_attach_ctx(node_id) < 0)
         return -1;
+    ncl_line_t *blocks = (ncl_line_t *)ncl_meta_ptr(hdr->locks_off);
+    ncl_line_t *sblocks = (ncl_line_t *)ncl_scan_ptr(hdr->slocks_off);
+    if (is_server() && ncl_srv_node_start(&cfg, &hdr->srv, node_id, blocks, hdr->lines_per_lock,
+                                          sblocks, hdr->scan_per_lock) < 0)
+        return -1;
+    return 0;
+}
+
+/* Node-local state of node_id (process-wide setup done by ncl_node_attach). */
+static int node_attach_ctx(int node_id)
+{
+    struct ncl_node_ctx *C = aligned_alloc(NCL_CACHELINE, (sizeof *C + NCL_CACHELINE - 1) & ~(size_t)(NCL_CACHELINE - 1));
+    if (!C)
+        return -1;
+    memset(C, 0, sizeof *C);
+    C->node = node_id;
+    struct ncl_local_lock *local = aligned_alloc(NCL_CACHELINE, sizeof(*local) * (size_t)cfg.nlocks);
+    if (!local) {
+        free(C);
+        return -1;
+    }
     memset(local, 0, sizeof(*local) * (size_t)cfg.nlocks);
+    C->local = local;
 
     const struct ncl_lock_desc *d = (const struct ncl_lock_desc *)ncl_meta_ptr(hdr->descs_off);
     ncl_line_t *blocks = (ncl_line_t *)ncl_meta_ptr(hdr->locks_off);
@@ -736,6 +793,7 @@ int ncl_node_attach(int node_id)
         ncl_line_t *sb = sblocks + (size_t)l * hdr->scan_per_lock;
         ncl_sub_init(&local[l].sub);
         ncl_base_bind(&local[l].base, (ncl_alg_t)d[l].alg, hdr->participants, mb, sb);
+        ncl_base_set_node(&local[l].base, &C->rxn);
         if (cfg.mode == NCL_MODE_HANDOFF && !is_server()) {
             local[l].owner = mb + hdr->base_lines;
             local[l].announce = sb + hdr->base_scan;
@@ -747,37 +805,34 @@ int ncl_node_attach(int node_id)
         ncl_data_ctx_init(&local[l].dc, d[l].data_len ? ncl_data_ptr(d[l].data_off) : NULL,
                           d[l].data_len);
     }
-    ncl_retain = cfg.retain;
-    ncl_hot_k = cfg.hot_slots;
-    ncl_debug_hot_delay = ncl_ns_to_cycles(hot_delay_ns);
-    ncl_hot_window_cycles = ncl_ns_to_cycles((uint64_t)ncl_hot_window_us * 1000u);
-    ncl_hot_lease_cycles = ncl_ns_to_cycles((uint64_t)ncl_hot_lease_us * 1000u);
+    ctxs[node_id] = C;
+    if (!nattached++)
+        proc_ctx = C;
     if (cfg.retain && ncl_retain_poll_us >= 0) {
-        atomic_store(&sweeper_stop, 0);
-        if (pthread_create(&sweeper_tid, NULL, sweeper_main, NULL))
+        atomic_store(&C->sweeper_stop, 0);
+        if (pthread_create(&C->sweeper_tid, NULL, sweeper_main, C))
             return -1;
-        sweeper_on = 1;
+        C->sweeper_on = 1;
     }
-    if (is_server() && ncl_srv_node_start(&cfg, &hdr->srv, node_id, blocks, hdr->lines_per_lock,
-                                          sblocks, hdr->scan_per_lock) < 0)
-        return -1;
     return 0;
 }
 
 static ncl_line_t *done_line(int n) { return (ncl_line_t *)ncl_meta_ptr(hdr->done_off) + n; }
 
-void ncl_node_detach(void)
+/* Every node of this process: stop its sweeper, give back what it keeps, mark it done. */
+static void node_detach_ctx(struct ncl_node_ctx *C)
 {
-    if (sweeper_on) {
-        atomic_store(&sweeper_stop, 1);
-        pthread_join(sweeper_tid, NULL);
-        sweeper_on = 0;
+    struct ncl_local_lock *local = C->local;
+    if (C->sweeper_on) {
+        atomic_store(&C->sweeper_stop, 1);
+        pthread_join(C->sweeper_tid, NULL);
+        C->sweeper_on = 0;
     }
     /* g2: give back hot slots (no node waits on them; capacity only). */
     if (cfg.hot_slots)
         for (int l = 0; l < cfg.nlocks; l++)
             if (atomic_load_explicit(&local[l].base.my_slot, memory_order_relaxed) >= 0) {
-                ncl_sub_lock(&local[l].sub, &sweep_q);
+                ncl_sub_lock(&local[l].sub, &C->sweep_q);
                 ncl_tour_hot_free(&local[l].base, NULL);
                 ncl_sub_unlock(&local[l].sub);
             }
@@ -785,11 +840,18 @@ void ncl_node_detach(void)
     if (cfg.retain)
         for (int l = 0; l < cfg.nlocks; l++)
             if (atomic_load_explicit(&local[l].base.kept_levels, memory_order_relaxed)) {
-                ncl_sub_lock(&local[l].sub, &sweep_q);
-                ncl_tour_drop(&local[l].base, my_node, 1, 0, NULL);
+                ncl_sub_lock(&local[l].sub, &C->sweep_q);
+                ncl_tour_drop(&local[l].base, C->node, 1, 0, NULL);
                 ncl_sub_unlock(&local[l].sub);
             }
-    ncl_uc_store(done_line(my_node), 1);
+    ncl_uc_store(done_line(C->node), 1);
+}
+
+void ncl_node_detach(void)
+{
+    for (int n = 0; n < cfg.nnodes; n++)
+        if (ctxs[n])
+            node_detach_ctx(ctxs[n]);
     ncl_fence();
     /* Back off: a node with nothing to do (ncl_bench --active) waits here for the whole
      * run, and spinning would take a CPU and keep reading the device under the
@@ -808,10 +870,26 @@ void ncl_node_detach(void)
 
 void ncl_thread_init(struct ncl_thread *t, int local_idx)
 {
+    if (nattached != 1) {
+        fprintf(stderr, "ncl: ncl_thread_init with %d nodes in this process: use ncl_thread_init_node\n",
+                nattached);
+        abort();
+    }
+    ncl_thread_init_node(t, proc_ctx->node, local_idx);
+}
+
+int ncl_thread_init_node(struct ncl_thread *t, int node, int local_idx)
+{
+    if (node < 0 || node >= cfg.nnodes || !ctxs[node] || local_idx < 0 ||
+        local_idx >= cfg.threads_per_node)
+        return -1;
     memset(t, 0, sizeof *t);
-    t->node = my_node;
+    t->ctx = ctxs[node];
+    t->node = node;
     t->local_idx = local_idx;
-    t->participant = my_node * cfg.threads_per_node + local_idx;
+    t->participant = node * cfg.threads_per_node + local_idx;
+    cur_ctx = ctxs[node];
+    return 0;
 }
 
 static void check_owner(uint64_t o)
@@ -1077,7 +1155,8 @@ static void handoff_release(struct ncl_local_lock *L, int me)
     ncl_fence_ss(); /* handoff store before the submutex unlock */
 }
 
-static void acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, int n);
+static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, int n,
+                   struct ncl_qnode *q, int try_sub);
 
 void ncl_acquire(struct ncl_thread *t, int lock)
 {
@@ -1085,7 +1164,25 @@ void ncl_acquire(struct ncl_thread *t, int lock)
         fprintf(stderr, "ncl: precise_data: acquire with ncl_acquire_ranges\n");
         abort();
     }
-    acquire(t, lock, NULL, 0);
+    acquire(t, lock, NULL, 0, &t->q, 0);
+}
+
+void ncl_acquire_q(struct ncl_thread *t, int lock, struct ncl_qnode *q)
+{
+    if (cfg.precise_data) {
+        fprintf(stderr, "ncl: precise_data: acquire with ncl_acquire_ranges\n");
+        abort();
+    }
+    acquire(t, lock, NULL, 0, q, 0);
+}
+
+int ncl_try_acquire_q(struct ncl_thread *t, int lock, struct ncl_qnode *q)
+{
+    if (cfg.precise_data) {
+        fprintf(stderr, "ncl: precise_data: acquire with ncl_acquire_ranges\n");
+        abort();
+    }
+    return acquire(t, lock, NULL, 0, q, 1);
 }
 
 void ncl_acquire_ranges(struct ncl_thread *t, int lock, const struct ncl_range *r, int n)
@@ -1094,18 +1191,28 @@ void ncl_acquire_ranges(struct ncl_thread *t, int lock, const struct ncl_range *
         fprintf(stderr, "ncl: ncl_acquire_ranges needs cfg.precise_data\n");
         abort();
     }
-    acquire(t, lock, r, n);
+    acquire(t, lock, r, n, &t->q, 0);
 }
 
-static void acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, int n)
+/* try_sub: take the submutex only if it is free (return 0 if not); the global
+ * acquisition after it still waits for other nodes. Returns 1 when held. */
+static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, int n,
+                   struct ncl_qnode *q, int try_sub)
 {
-    struct ncl_local_lock *L = &local[lock];
+    struct ncl_node_ctx *C = t->ctx;
+    struct ncl_local_lock *L = &C->local[lock];
+    cur_ctx = C; /* for ncl_release */
     int part;
     if (cfg.no_submutex) {
         part = t->participant;
     } else {
-        ncl_sub_lock(&L->sub, &t->q);
-        part = my_node;
+        if (try_sub) {
+            if (!ncl_sub_trylock(&L->sub, q))
+                return 0;
+        } else {
+            ncl_sub_lock(&L->sub, q);
+        }
+        part = C->node;
     }
 
     /* Only meaningful under the submutex: in the ablation a thread gets here
@@ -1120,7 +1227,7 @@ static void acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, i
         L->st.acquires++;
         NCL_STAT(L->st.path[NCL_PATH_LOCAL_HANDOFF]++);
         ncl_data_acquired(&L->dc, 0, r, n);
-        return;
+        return 1;
     }
 
     struct ncl_base_stats tmp = {0};
@@ -1155,11 +1262,13 @@ static void acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, i
 
     /* Global lock arrived at this node: the data layer drops stale data. */
     ncl_data_acquired(&L->dc, 1, r, n);
+    return 1;
 }
 
 void ncl_release(int lock, const struct ncl_range *hints, int nhints)
 {
-    struct ncl_local_lock *L = &local[lock];
+    struct ncl_node_ctx *C = rel_ctx();
+    struct ncl_local_lock *L = &C->local[lock];
 
     /* Departing = the lock leaves the node; else a cohort pass to a local
      * waiter (under the cap) keeps global ownership here. */
@@ -1207,7 +1316,7 @@ void ncl_release(int lock, const struct ncl_range *hints, int nhints)
     else
         ncl_base_unlock(&L->base, L->holder, L->path, &L->st.base);
     if (cfg.hot_slots)
-        hot_lease_scan(lock);
+        hot_lease_scan(C, lock);
     if (!cfg.no_submutex)
         ncl_sub_unlock(&L->sub);
 }
@@ -1230,19 +1339,24 @@ ncl_line_t *ncl_user_line(size_t i)
 void ncl_node_stats(struct ncl_node_stats *out)
 {
     memset(out, 0, sizeof *out);
-    for (int l = 0; l < cfg.nlocks; l++) {
-        const struct ncl_node_stats *s = &local[l].st;
-        out->acquires += s->acquires;
-        out->global_releases += s->global_releases;
-        out->cap_releases += s->cap_releases;
-        for (int p = 0; p < NCL_PATH__COUNT; p++)
-            out->path[p] += s->path[p];
-        ncl_base_stats_add(&out->base, &s->base);
-        for (size_t k = 0; k < NCL_HANDOFF_STATS_N; k++)
-            ((uint64_t *)&out->ho)[k] += ((const uint64_t *)&s->ho)[k];
+    for (int n = 0; n < NCL_MAX_NODES; n++) {
+        struct ncl_node_ctx *C = ctxs[n];
+        if (!C)
+            continue;
+        for (int l = 0; l < cfg.nlocks; l++) {
+            const struct ncl_node_stats *s = &C->local[l].st;
+            out->acquires += s->acquires;
+            out->global_releases += s->global_releases;
+            out->cap_releases += s->cap_releases;
+            for (int p = 0; p < NCL_PATH__COUNT; p++)
+                out->path[p] += s->path[p];
+            ncl_base_stats_add(&out->base, &s->base);
+            for (size_t k = 0; k < NCL_HANDOFF_STATS_N; k++)
+                ((uint64_t *)&out->ho)[k] += ((const uint64_t *)&s->ho)[k];
+        }
+        ncl_base_stats_add(&out->base, &C->sweep_st);
+        out->base.hot_free_lease += atomic_load(&C->hot_lease_frees);
     }
-    ncl_base_stats_add(&out->base, &sweep_st);
-    out->base.hot_free_lease += atomic_load(&hot_lease_frees);
     if (is_server())
         ncl_srv_stats(&out->srv);
 }

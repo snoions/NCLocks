@@ -91,7 +91,17 @@ enum {
 extern const char *const ncl_path_names[NCL_PATH__COUNT];
 
 /* Process-local view of one lock's base-algorithm state. */
+/* REACTIVE, per node: this node's acquisition time per mode over all its locks
+ * (tournament [1], bakery [2]; EWMA, ns, and log2 in 1/256 units): the reference
+ * for locks that have not been in a mode yet. One per node: with several nodes in
+ * one process (ncl_node_attach more than once) each node has its own. */
+struct ncl_rx_node {
+    _Atomic uint64_t ens[3];
+    _Atomic uint64_t lens[3];
+};
+
 struct ncl_base {
+    struct ncl_rx_node *rxn; /* REACTIVE: this node's struct ncl_rx_node (ncl_base_set_node) */
     ncl_alg_t alg;
     int P;             /* participants */
     int leaves;        /* tournament leaves: next power of two >= P */
@@ -251,6 +261,9 @@ size_t ncl_base_nlines(ncl_alg_t alg, int P); /* meta-region lines per lock */
 size_t ncl_base_nscan(ncl_alg_t alg, int P);  /* scan-region lines per lock */
 void ncl_base_bind(struct ncl_base *b, ncl_alg_t alg, int P, ncl_line_t *lines,
                    ncl_line_t *scan);
+/* After ncl_base_bind: the node-wide reactive state of the node this copy belongs
+ * to (default: one shared by the whole process). */
+static inline void ncl_base_set_node(struct ncl_base *b, struct ncl_rx_node *rxn) { b->rxn = rxn; }
 /* Creator only, after the region is mapped and before any node attaches:
  * initial state that is not all-zero (PTHREAD: pthread_mutex_init with
  * PTHREAD_PROCESS_SHARED). Returns 0 or -1. */

@@ -225,7 +225,9 @@ struct ncl_sys_cfg {
 
 
 /* Per-thread handle. Lives on the thread's stack or heap. */
+struct ncl_node_ctx;
 struct ncl_thread {
+    struct ncl_node_ctx *ctx; /* its node's node-local state */
     int node;
     int local_idx;      /* index of this thread within its node */
     int participant;    /* global participant index (ablation only) */
@@ -331,6 +333,19 @@ int ncl_node_attach(int node_id);
 /* Barrier across all nodes, then stop this node's server (if any). */
 void ncl_node_detach(void);
 void ncl_thread_init(struct ncl_thread *t, int local_idx);
+/* With several nodes in one process (ncl_node_attach called once per node; not
+ * with emu or the servers): bind the calling thread to `node` as its local_idx-th
+ * thread (< threads_per_node). ncl_release uses the node of the calling thread's
+ * last acquisition. 0 or -1. ncl_node_detach detaches every node of the process
+ * and ncl_node_stats sums them. */
+int ncl_thread_init_node(struct ncl_thread *t, int node, int local_idx);
+/* ncl_acquire with the submutex queue node q instead of t->q: a thread holding
+ * several locks at once needs one per held lock (the node stays in use until the
+ * release). ncl_try_acquire_q fails (0) only if the node's submutex is taken; it
+ * then still waits for other nodes in the global protocol (the base algorithms
+ * have no try path). 1 = held. */
+void ncl_acquire_q(struct ncl_thread *t, int lock, struct ncl_qnode *q);
+int ncl_try_acquire_q(struct ncl_thread *t, int lock, struct ncl_qnode *q);
 
 void ncl_acquire(struct ncl_thread *t, int lock);
 /* cfg.precise_data: acquire, promising to read or write only inside the given

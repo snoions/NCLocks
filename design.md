@@ -485,7 +485,7 @@ release the old mode's lock         # as usual
 - **Key-value store driven by YCSB.** This one is modifiable, so it provides precise dirty-range hints. *Implemented:* `ncl_kv` (`docs/kv.md`): records striped over L locks, static key index (no inserts: workloads A/B/C/F), uniform or scrambled-Zipfian keys, key-to-node affinity, per-lock algorithm map (`--algmap top:H`), precise or full data maintenance, open or closed loop, every read and the final state verified.
 - **Parameterized microbenchmark.**
 
-Interposition requirements: thread-to-slot mapping; protected-data writeback (interposition cannot scope it, so use full flush or uncached data for these apps and state which); `pthread_mutex_trylock` for every variant; condition-variable support; `pthread_create` interposition fix for glibc ≥ 2.34.
+*Implemented (2026-12-03):* `interpose/ncl_interpose.c` (`libncl_interpose.so`, LD_PRELOAD; not model-checked). All nodes run in the program's one process; threads map to nodes in creation order, block by default; protected data is not maintained (**lock cost only**: the lock's own state follows the non-coherent rules, the program's data is coherent); trylock fails only when the node's submutex is taken (the base algorithms have no try path; PARSEC uses trylock only in spin loops); condition variables sleep in the kernel (aux real mutex per lock, LiTL's scheme). Interposition requirements: thread-to-slot mapping; protected-data writeback (interposition cannot scope it, so use full flush or uncached data for these apps and state which); `pthread_mutex_trylock` for every variant; condition-variable support; `pthread_create` interposition fix for glibc ≥ 2.34.
 
 ### 6.2 Microbenchmark axes
 
