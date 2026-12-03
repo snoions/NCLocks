@@ -1911,3 +1911,43 @@ CXL, sweep phases `react3` / `kvreact3` now run them): `+l` leaves the bakery fo
 tournament and back on the geometric mean acquisition time rather than the contention bit,
 and `+f` makes the bakery the bottom mode at <= 8 participants. Not model-checked (neither
 is `+k`).
+
+## Bakery-mode policy fixes `+l`, `+f` (`react3`, `kvreact3`, 2026-12-03 02:17)
+
+`results/cxl_20261203_0217/`: cf + clwb, CXL node 2, 2 reps (600 microbench runs, 480 KV
+runs, 0 KV errors), code at 60aefb5. Rep spread median 0.7% (max 8.3%). REACT_BEST
+(`12:4:64+t128:75+b16`) with `+k16`, `+k16+f8`, `+k16+l110`, `+k16+l110+f8`, and react+g2
+(4 slots) with `+k+l+f`, at 4x3, 8x3, 16x3 (`+k` is off above 16 nodes).
+
+**Ratio to the best fixed lock, summary over cells:**
+
+| variant | microbench min / median | cells < 0.9 (of 30) | KV min / median | cells < 0.9 (of 24) |
+|---|---|---|---|---|
+| react | 0.69 / 0.92 | 12 | 0.69 / 0.87 | 14 |
+| react+k | 0.75 / 0.94 | 9 | 0.76 / 0.90 | 12 |
+| react+k+f | 0.75 / 0.95 | 5 | 0.76 / 0.95 | 3 |
+| react+k+l | 0.79 / 0.95 | 4 | 0.81 / 0.91 | 10 |
+| **react+k+l+f** | **0.91 / 0.96** | **0** | **0.90 / 0.95** | **0** |
+| react+g2 | 0.68 / 0.91 | 12 | 0.69 / 0.87 | 15 |
+| react+g2+k+l+f | 0.90 / 0.94 | 0 | 0.92 / 0.95 | 0 |
+
+- **Both fixes work, and they are complementary.** `+f` fixes the cold cells (4x3 L=64/256,
+  8x3 L=256: bakery share 0 -> 1.00, one switch per lock; 0.79-0.91 -> 0.91-0.96 of the
+  bakery). `+l` fixes the bouncing cells (16x3 L=64: bakery share 0.25 -> 0.99, switches
+  ~250 -> ~67, 0.75 -> 0.93-0.95; 8x3 L=16: 0 -> 0.97, 0.85 -> 0.95; 4x3 L=16: 0.89 -> 0.93).
+- **Nothing gets worse.** react+k+l+f / react: microbench 0.97-1.35 (median 1.03); KV
+  1.00-1.34 (median 1.10). Where the tournament wins (L <= 4) `+l` keeps the tournament
+  (bakery share 0-0.09).
+- **KV, 4 and 8 nodes** (new cells): the flat bakery is the best fixed lock in 14 of 16;
+  react+k+l+f reaches 0.93-0.96 of it (react: 0.75-0.91), and beats every fixed lock at
+  8x3 Zipf (1.06-1.15x the 16-hottest map) and 16x3 Zipf L=64 (1.06x).
+- **Remaining gap: the reactive wrapper itself.** Cells with 100% of acquisitions in bakery
+  mode reach 0.91-0.96 of the fixed bakery: the mode read in the admitting batch, timing
+  (two clock reads per acquisition, which the default `+t` trigger already pays), and the
+  bookkeeping.
+- `+l` still switches often where bakery and tournament tie (16x3 2a L=16: ~1200 switches
+  per run, 21% bakery; tournament 4271 vs bakery 4264): harmless (0.96).
+- 32 nodes are unaffected by construction (P > 16: no bakery mode, no `+l` timing).
+
+Made the default (library and sweeps, 2026-12-03): `12:4:64+t128:75+b16+k16+l110+f8`. Not
+model-checked.

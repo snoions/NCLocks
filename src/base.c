@@ -1223,7 +1223,8 @@ static uint64_t tournament_lock_mode(struct ncl_base *b, int i, struct ncl_base_
     return mode;
 }
 
-/* Default 12:4:64+t128:75+b16 (docs/cxl_results.md, 2026-12-02 02:03). */
+/* Default 12:4:64+t128:75+b16+k16+l110+f8 (docs/cxl_results.md, 2026-12-02 02:03 and,
+ * for the bakery mode, 2026-12-03 02:17). */
 unsigned ncl_react_up = 12, ncl_react_down = 4, ncl_react_dwell = 64;
 int ncl_react_layout = 1; /* [x][y][mode]: measured faster (docs/cxl_results.md) */
 int ncl_react_off = 0;
@@ -1233,9 +1234,9 @@ int ncl_react_rate_scale = 0;
 
 int ncl_react_backoff = 16;
 unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
-int ncl_react_bak = 0; /* off until measured */
-unsigned ncl_react_bak_lat = 0;
-int ncl_react_bak_floor = 0;
+int ncl_react_bak = 16;
+unsigned ncl_react_bak_lat = 110;
+int ncl_react_bak_floor = 8;
 /* This node's acquisition time per mode (tournament [1], bakery [2]) over all
  * locks (EWMA, ns): the reference for locks that have not been in that mode yet
  * (latency trigger: the mode above Lamport; ncl_react_bak_lat: the other one). */

@@ -168,13 +168,16 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   time (EWMA kept in tournament mode; CSV columns `react_lam_slow_ns`, `react_tour_ns`);
   suffix `+k[N]`: the flat bakery as a third mode on locks with <= N participants (16),
   ladder Lamport <-> bakery <-> tournament, `mode` read in the bakery's admitting batch (design
-  §4f; off by default until measured; with `+k`: `+l[F]` switches bakery <-> tournament on
-  the geometric mean acquisition time (>= F% of the other mode's, 110), `+f[N]` makes the
-  bakery the bottom mode on locks with <= N participants (8), measured to be needed in `react3`; ctests `stress_reactive_bak_*`, sweep phases `react3`,
-  `kvreact3`, CSV columns `react_tour_frac`, `react_bak_frac`, KV `bakery_acq_frac`);
-  sweep phases `reactup`, `kvreactup`; default `12:4:64+t128:75+b16` in the library and in
-  sweeps (`REACT_BEST`): measured 2026-12-02, no microbench cell below 0.94 of the better of
-  Lamport and the tournament). Lamport's `y`
+  §4f); with `+k`: `+l[F]` switches bakery <-> tournament on the geometric mean
+  acquisition time (>= F% of the other mode's, 110), `+f[N]` makes the bakery the bottom
+  mode on locks with <= N participants (8); ctests `stress_reactive_bak*`, sweep phases
+  `react3`, `kvreact3` (base `REACT3_BASE`, without the bakery mode), CSV columns
+  `react_tour_frac`, `react_bak_frac`, KV `bakery_acq_frac`; sweep phases `reactup`,
+  `kvreactup`; default `12:4:64+t128:75+b16+k16+l110+f8` in the library and in sweeps
+  (`REACT_BEST`): measured 2026-12-03, at 4-16 nodes no cell below 0.91 (microbench) / 0.90
+  (KV) of the best of Lamport, the tournament and the flat bakery; at 32 nodes the bakery
+  mode is off (`12:4:64+t128:75+b16`, measured 2026-12-02: no microbench cell below 0.94 of
+  the better of Lamport and the tournament). Lamport's `y`
   holds INVALID while the tournament is active, so a Lamport fast-path acquisition needs no
   `mode` read; a slow-path success re-reads `mode`, and a tournament acquisition reads it
   in the root's entry check, ordered after the root's flag and turn (`ncl_fence_ll`;

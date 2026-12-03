@@ -80,7 +80,7 @@
 #              and 2a), t1 (BAKERY_T1_NT, Phase 1, L=1). CSV column bakery_wait.
 #   kvbkwait   KV store at KV_NT, 2a, L=1024: bakery strict vs classic at each BKWAIT_K;
 #              uniform, Zipf 0.99, Zipf 0.99 + affinity 0.9
-#   react3     the bakery as reactive's third mode (--react ...+k[+l][+f]): reactive (REACT_BEST)
+#   react3     the bakery as reactive's third mode (--react ...+k[+l][+f]): reactive (REACT3_BASE)
 #              without and with each suffix in REACT3_KS, and react+g2 (ROB_K slots) without
 #              and with each in REACT3_G2_KS, against Lamport, the tournament and the flat
 #              bakery; REACT3_NT x ROB_LOCKS, Phase 1 and 2a. CSV columns react_tour_frac,
@@ -184,7 +184,7 @@
 #      CONC_T ("1 2 4 8 16 24 32 48 60"), CONC_SECS (1), MEMCONC (build/ncl_memconc),
 #      RATES1 / RATES256 (open2b offered loads at L=1 / L=256), OPEN2B_N (16),
 #      BAKERY_NT ("4x3 8x3 16x2 16x3 32x2"), BAKERY_T1_NT ("16x1 32x1"),
-#      BAKERY_POLL_NT ("16x3 32x2"), REACT_BEST ("12:4:64+t128:75+b16"), BKTREE_K ("0 2 4 8"),
+#      BAKERY_POLL_NT ("16x3 32x2"), REACT_BEST ("12:4:64+t128:75+b16+k16+l110+f8"), REACT3_BASE ("12:4:64+t128:75+b16"), BKTREE_K ("0 2 4 8"),
 #      BKWAIT_K ("0 2 4"), BKH_OPEN_NT ("16x3 32x2"), BKH_OPEN_LOCKS ("64 256"),
 #      BKH_RATES ("500k 1000k 2000k 3000k"), BKH_OPEN_K ("0 4 8"), BKH_LAT_NT ("4x3 4x8 16x3"),
 #      BKH_LAT_LOCKS ("1 16 256"), BKH_LAT ("0 250 500 1000"), BKH_LAT_K ("0 2 4"), REACT3_KS ("+k +k+l +k+f +k+l+f"),
@@ -224,9 +224,10 @@ OPEN_T=${OPEN_T:-3}       # phase open: threads per node
 BAKERY_NT=${BAKERY_NT:-"4x3 8x3 16x2 16x3 32x2"} # phase bakery, part nt
 BAKERY_T1_NT=${BAKERY_T1_NT:-"16x1 32x1"}       # phase bakery, part t1
 BAKERY_POLL_NT=${BAKERY_POLL_NT:-"16x3 32x2"}   # phase bakery, parts poll_pred / poll_all
-REACT_BEST=${REACT_BEST:-12:4:64+t128:75+b16}                # reactive threshold in bakery / kvbakery
+REACT_BEST=${REACT_BEST:-12:4:64+t128:75+b16+k16+l110+f8}                # reactive threshold in bakery / kvbakery
 BKTREE_K=${BKTREE_K:-"0 2 4 8"}                  # phases bktree / kvbktree: bakery arities (0 = flat)
 BKWAIT_K=${BKWAIT_K:-"0 2 4"}                     # phases bkwait / kvbkwait
+REACT3_BASE=${REACT3_BASE:-12:4:64+t128:75+b16}   # phases react3 / kvreact3: reactive without the bakery mode
 REACT3_KS=${REACT3_KS:-"+k +k+l +k+f +k+l+f"}    # phases react3 / kvreact3: bakery-mode suffixes
 REACT3_G2_KS=${REACT3_G2_KS:-"+k+l+f"}           # the same, with g2
 REACT3_NT=${REACT3_NT:-"4x3 8x3 16x3"}           # phase react3 (+k is off above 16 nodes)
@@ -870,11 +871,11 @@ react3() {
   local csv=$OUT/react3.csv; header "$csv"
   local MODES=("-M phase1" "-M local -K 64")
   local G2="--retain --hot $ROB_K"
-  local V=("-a lamport" "-a tournament" "-a bakery" "-a reactive --react $REACT_BEST"
-           "-a reactive --react $REACT_BEST $G2")
+  local V=("-a lamport" "-a tournament" "-a bakery" "-a reactive --react $REACT3_BASE"
+           "-a reactive --react $REACT3_BASE $G2")
   local m v l k
-  for k in $REACT3_KS; do V+=("-a reactive --react $REACT_BEST$k"); done
-  for k in $REACT3_G2_KS; do V+=("-a reactive --react $REACT_BEST$k $G2"); done
+  for k in $REACT3_KS; do V+=("-a reactive --react $REACT3_BASE$k"); done
+  for k in $REACT3_G2_KS; do V+=("-a reactive --react $REACT3_BASE$k $G2"); done
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
     for nt in $REACT3_NT; do nt_split "$nt"; for l in $ROB_LOCKS; do
       for m in "${MODES[@]}"; do for v in "${V[@]}"; do
@@ -891,9 +892,9 @@ kvreact3() {
   local RUNBIN=$KV N T c nt v m l k
   local G2="@--retain@--hot@$ROB_K"
   local VM=("--algmap@top:0" "--algmap@top:16" "-a@bakery"
-            "-a@reactive@--react@$REACT_BEST" "-a@reactive@--react@$REACT_BEST$G2")
-  for k in $REACT3_KS; do VM+=("-a@reactive@--react@$REACT_BEST$k"); done
-  for k in $REACT3_G2_KS; do VM+=("-a@reactive@--react@$REACT_BEST$k$G2"); done
+            "-a@reactive@--react@$REACT3_BASE" "-a@reactive@--react@$REACT3_BASE$G2")
+  for k in $REACT3_KS; do VM+=("-a@reactive@--react@$REACT3_BASE$k"); done
+  for k in $REACT3_G2_KS; do VM+=("-a@reactive@--react@$REACT3_BASE$k$G2"); done
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
     for nt in $REACT3_KV_NT; do N=${nt%x*}; T=${nt#*x}
       local KC=(-n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local)

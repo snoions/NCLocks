@@ -339,7 +339,7 @@ int ncl_alg_parse(const char *s, ncl_alg_t *out);
  * this node's global acquisitions of the lock: to the tournament when at least
  * ncl_react_up of the last 16 met another node (<= 16); back to Lamport when
  * at most ncl_react_down of the last 64 did (<= 64), after at least
- * ncl_react_dwell acquisitions in tournament mode (>= 64). Default 12:4:64+t128:75+b16
+ * ncl_react_dwell acquisitions in tournament mode (>= 64). Default 12:4:64+t128:75+b16+k16+l110+f8
  * (with the latency trigger and backoff below); a --react string sets every part,
  * so "12:4:64" alone turns both off.
  * ncl_react_cost (prefix "c", e.g. "c4:4:64"): the up rule weighs each Lamport-mode
@@ -397,7 +397,7 @@ extern unsigned ncl_react_lat_win, ncl_react_lat_pct; /* 0: no latency trigger *
  * the tournament at moderate lock counts up to 16 nodes, and at 4 nodes at 16-256 locks.
  * Its slots are P more scan-region lines per lock. A bakery acquisition reads `mode` last
  * in the batch that admits it (design.md §4f). NOT model-checked. */
-extern int ncl_react_bak; /* N; 0 = off (two modes) */
+extern int ncl_react_bak; /* N; 0 = off (two modes); default 16 */
 /* With ncl_react_bak, suffix "+l[F]" (F 101..1000, default 110): bakery <-> tournament on
  * time instead of contention. Every W = ncl_react_dwell of the node's acquisitions in
  * either mode, switch to the other when their geometric mean acquisition time is >= F% of
@@ -409,13 +409,13 @@ extern int ncl_react_bak; /* N; 0 = off (two modes) */
  * (docs/cxl_results.md, react3): the bakery handles contention well at <= 16 nodes (it
  * beats the contended tournament at 4x3/8x3 L=16), so the contention bit bounces locks
  * between the two. Timing only; NOT model-checked. */
-extern unsigned ncl_react_bak_lat; /* F; 0 = off */
+extern unsigned ncl_react_bak_lat; /* F; 0 = off; default 110 */
 /* With ncl_react_bak, suffix "+f[N]" (N 2..ncl_react_bak, default 8): on locks with <= N
  * participants the bakery is the bottom mode: a Lamport-mode acquisition switches to the
  * bakery at once, and the bakery never switches down to Lamport (ladder bakery <->
  * tournament). Reason (react3, bkhost): at 4-8 nodes the bakery beats uncontended Lamport by
  * 1.08-1.25x; at 16 nodes Lamport wins. Uses the existing switch path; NOT model-checked. */
-extern int ncl_react_bak_floor; /* N; 0 = off */
+extern int ncl_react_bak_floor; /* N; 0 = off; default 8 */
 #define NCL_REACT_DWELL_MAX 16384u
 extern int ncl_react_off; /* 1: never switch (modes stay as initialized) */
 /* REACTIVE metadata block layout (set before ncl_sys_create): 1 (default) =
