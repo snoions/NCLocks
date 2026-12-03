@@ -1951,3 +1951,12 @@ runs, 0 KV errors), code at 60aefb5. Rep spread median 0.7% (max 8.3%). REACT_BE
 
 Made the default (library and sweeps, 2026-12-03): `12:4:64+t128:75+b16+k16+l110+f8`. Not
 model-checked.
+
+Wrapper overhead trimmed afterwards (2026-12-03, no policy change; dev box, cached-flush, not
+yet measured on CXL): the reactive timing reads the TSC (`ncl_cycles`) instead of
+`clock_gettime`, and the node-wide fallback EWMAs, which all of a node's threads write, are
+updated on every 16th acquisition of a lock only (their line moved between cores on every
+acquisition). 4x2 L=16, median of 5, of the fixed bakery: 0.881 -> 0.913 (TSC) -> 0.939
+(both); without any timed rule 0.947, so timing now costs < 1%; the rest is the `mode` read
+in the admitting batch, the probes in tournament mode (2.5% of acquisitions here) and
+bookkeeping. 8x2 L=4 / L=64: +8% / +6% for the reactive lock; 4x3 L=1 2a: level.

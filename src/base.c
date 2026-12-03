@@ -265,18 +265,24 @@ static uint64_t mono_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* REACTIVE timing: the TSC (ncl_cycles, a few ns; clock_gettime costs ~20 ns, two per
+ * acquisition were ~7% of a bakery-mode acquisition on cached-flush), converted to ns
+ * where stored. 0 means "not timed". */
+static inline uint64_t rx_now(void) { return ncl_cycles(); }
+static inline uint64_t rx_ns_since(uint64_t t0) { return ncl_cycles_to_ns(ncl_cycles() - t0); }
+
 /* REACTIVE latency trigger (ncl_react_lat_win): Lamport slow time is timed from the
  * first contention seen (a retry or the slow path) to the return. Nothing is timed
  * on an uncontended acquisition. */
 static inline void lat_mark(uint64_t *ts)
 {
     if (ncl_react_lat_win && !*ts)
-        *ts = mono_ns();
+        *ts = rx_now();
 }
 static inline void lat_done(uint64_t ts, struct ncl_base_stats *st)
 {
     if (ts)
-        st->react_slow_ns += mono_ns() - ts;
+        st->react_slow_ns += rx_ns_since(ts);
 }
 
 int ncl_debug_react = 0;
@@ -1455,7 +1461,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
             if (ncl_retain && atomic_load_explicit(&b->kept_levels, memory_order_relaxed))
                 ncl_tour_drop(b, i, 1, 0, st);
             if (ncl_react_lat_win || ncl_react_bak_lat)
-                t0 = mono_ns();
+                t0 = rx_now();
             uint64_t mv = 0;
             int waited = bak_node_lock(b->bak, b->P, i, st, b->mode, &mv);
             ncl_fence_acq(); /* admitted by the loads above */
@@ -1468,7 +1474,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         } else {
             path = NCL_PATH_TOURNAMENT;
             if (ncl_react_lat_win || ncl_react_bak_lat)
-                t0 = mono_ns();
+                t0 = rx_now();
             if (ncl_retain) {
                 rx_tour_lock(b, i, st);
                 if (b->rx_seen == 1 || (ncl_debug_react & 2))
@@ -1497,15 +1503,23 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
     if (m != 0 && t0) {
         /* This lock's acquisition time in mode m: the latency trigger's reference
          * (m == up1) and ncl_react_bak_lat's. */
-        dt = mono_ns() - t0;
+        dt = rx_ns_since(t0);
         b->rx_ens[m] = b->rx_ens[m] ? b->rx_ens[m] - b->rx_ens[m] / 16 + dt / 16 : dt;
-        uint64_t nt = atomic_load_explicit(&rx_node_ens[m], memory_order_relaxed);
-        atomic_store_explicit(&rx_node_ens[m], nt ? nt - nt / 16 + dt / 16 : dt, memory_order_relaxed);
+        /* The node-wide EWMAs (fallback references for locks without their own) are
+         * written by all of the node's threads, so their line moves between cores:
+         * update them on every 16th acquisition of a lock only. */
+        const int nodeupd = (b->rx_n & 15) == 0;
+        if (nodeupd) {
+            uint64_t nt = atomic_load_explicit(&rx_node_ens[m], memory_order_relaxed);
+            atomic_store_explicit(&rx_node_ens[m], nt ? nt - nt / 16 + dt / 16 : dt, memory_order_relaxed);
+        }
         if (ncl_react_bak_lat && b->bak) {
             uint64_t lg = rx_lg(dt), *e = &b->rx_lens[m];
             *e = *e ? *e - *e / 16 + lg / 16 : lg;
-            uint64_t nl = atomic_load_explicit(&rx_node_lens[m], memory_order_relaxed);
-            atomic_store_explicit(&rx_node_lens[m], nl ? nl - nl / 16 + lg / 16 : lg, memory_order_relaxed);
+            if (nodeupd) {
+                uint64_t nl = atomic_load_explicit(&rx_node_lens[m], memory_order_relaxed);
+                atomic_store_explicit(&rx_node_lens[m], nl ? nl - nl / 16 + lg / 16 : lg, memory_order_relaxed);
+            }
         }
         if (m == up1) {
             st->react_tour_ns += dt;

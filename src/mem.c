@@ -134,7 +134,7 @@ static int place_region(char *p, size_t len, int node, const char *what)
 /* Default VA for the shared region: high, unlikely to collide. */
 #define NCL_DEFAULT_BASE ((uintptr_t)0x600000000000ULL)
 
-static double tsc_per_ns = 1.0;
+static double tsc_per_ns = 1.0, ns_per_tsc = 1.0;
 static void emu_copy_lines(char *dst, const char *src, size_t len);
 
 static uint64_t now_ns(void)
@@ -166,11 +166,17 @@ static void calibrate_tsc(void)
 #else
     tsc_per_ns = 1.0;
 #endif
+    ns_per_tsc = 1.0 / tsc_per_ns;
 }
 
 uint64_t ncl_ns_to_cycles(uint64_t ns)
 {
     return (uint64_t)((double)ns * tsc_per_ns + 0.5);
+}
+
+uint64_t ncl_cycles_to_ns(uint64_t c)
+{
+    return (uint64_t)((double)c * ns_per_tsc + 0.5);
 }
 
 void ncl_lat_spin_cycles(uint64_t c)
