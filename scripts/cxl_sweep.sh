@@ -155,6 +155,11 @@
 #              L=1, open loop at SKEW_RATES with the dominant node issuing SKEW_F of it,
 #              static or moving every 1 ms to a far node). CSV columns skew, bg_rate, phase,
 #              dom_frac, dom_lock_*, bg_lock_*, dom_phase_bins
+#   domp1      skew's gap in Phase 1 (2026-12-03 20:59): one lock, a dominant node (closed
+#              loop) and background traffic DOMP1_BG, at DOMP1_NT, DOMP1_SECS s per run: the
+#              flat bakery, the tournament, reactive (REACT_BEST), reactive without +l, and
+#              reactive with the bakery mode up to 32 nodes (+k32). CSV columns
+#              react_bak_ns, react_l_evals, react_l_to_bak, react_l_to_tour, react_probe_up
 #   apps       SPLASH-2x programs (APPS, input APPS_SIZE) through the pthread interposition
 #              library (scripts/ncl_app.sh; all nodes in one process, block thread map),
 #              at APPS_NT: real pthread mutexes unpinned (plain) and with our thread
@@ -265,6 +270,9 @@ ROB_LOCKS=${ROB_LOCKS:-"1 4 16 64 256"}          # phase robust, part locks
 ROB_T1_NT=${ROB_T1_NT:-"16x1 32x1"}              # phase robust, part t1 (Phase 1)
 ROB_THINK=${ROB_THINK:-"0 2000"}                 # phase robust, part sub
 ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
+DOMP1_NT=${DOMP1_NT:-"16x3 32x2"}                # phase domp1
+DOMP1_BG=${DOMP1_BG:-"0 30k 100k 200k"}          # phase domp1: background req/s in total
+DOMP1_SECS=${DOMP1_SECS:-2}                      # phase domp1: seconds per run
 APPS=${APPS:-"barnes fmm ocean_cp ocean_ncp radiosity raytrace volrend water_nsquared water_spatial"}
 APPS_SIZE=${APPS_SIZE:-simlarge}                 # phase apps: PARSEC input size
 APPS_NT=${APPS_NT:-"4x4 8x4 16x2"}               # phase apps: nodes x threads per node
@@ -1182,6 +1190,20 @@ skew() {
   done; done
 }
 
+domp1() {
+  local csv=$OUT/domp1.csv; header "$csv"
+  local V=("-a bakery" "-a tournament" "-a reactive --react $REACT_BEST"
+           "-a reactive --react 12:4:64+t128:75+b16+k16+f8"
+           "-a reactive --react 12:4:64+t128:75+b16+k32+l110+f8")
+  local b v
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $DOMP1_NT; do nt_split "$nt"; for b in $DOMP1_BG; do for v in "${V[@]}"; do
+      run "$csv" "$rep" "$c:domp1" $v -M phase1 -n "$N" -t "$T" -l 1 --bg-rate "$b" ${CFG[$c]} \
+        -s "$DOMP1_SECS" -W "$WARMUP" -c "$CS" -B "$BACKOFF" -C
+    done; done; done
+  done; done
+}
+
 # One SPLASH-2x run through scripts/ncl_app.sh: CSV APP THREADS CONFIG NCL_OPTS...
 app_run() {
   local csv=$1 rep=$2 cfg=$3 app=$4 nt=$5; shift 5
@@ -1338,6 +1360,7 @@ for ph in $PHASES; do
     kvrobust) kvrobust ;;
     skew) skew ;;
     apps) apps ;;
+    domp1) domp1 ;;
     g2) g2 ;;
     g2grp) g2grp ;;
     kvg2) kvg2 ;;

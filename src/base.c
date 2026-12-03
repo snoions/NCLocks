@@ -1476,6 +1476,13 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
             st->react_tour_ns += dt;
             st->react_tour_acqs++;
         }
+        if (m == 2) {
+            st->react_bak_ns += dt;
+            st->react_bak_acqs++;
+        } else {
+            st->react_t_ns += dt;
+            st->react_t_acqs++;
+        }
     }
     if (m != b->rx_lastm) {
         /* Another node switched since our last acquisition: our history and
@@ -1517,8 +1524,10 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_lsum += rx_lg(dt);
         if (++b->rx_ln >= ncl_react_dwell) {
             /* geometric mean >= F% of ref: mean log2 >= log2(ref) + log2(F / 100) */
-            if (ref)
+            if (ref) {
                 lat_sw = b->rx_lsum >= (ref + rx_lg(ncl_react_bak_lat * 256 / 100) - 256 * 8) * b->rx_ln;
+                NCL_STAT(st->react_l_evals++);
+            }
             b->rx_ln = 0;
             b->rx_lsum = 0;
         }
@@ -1537,10 +1546,13 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         to = 2; /* +f: leave Lamport at once */
     else if (m == 0 && (lat_up || __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up))
         to = up1;
-    else if (lat_sw == 1)
+    else if (lat_sw == 1) {
         to = 3 - m; /* +l: the other mode was faster */
-    else if (m == 2 && lat_sw < 0 && __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up)
+        NCL_STAT(to == 2 ? st->react_l_to_bak++ : st->react_l_to_tour++);
+    } else if (m == 2 && lat_sw < 0 && __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up) {
         to = 1; /* without +l, or as a probe while the tournament is unmeasured */
+        NCL_STAT(st->react_probe_up++);
+    }
     else if (m != 0 && dwelt && cold && !(m == 2 && floor2))
         to = m == 1 && b->bak ? 2 : 0; /* tournament -> bakery (or Lamport), bakery -> Lamport */
     if (to != m) {

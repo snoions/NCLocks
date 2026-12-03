@@ -3,7 +3,7 @@
 
 Usage: scripts/cxl_summary.py results/cxl_<date>/ [phase ...]
 Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso kvg2
-kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost react3 kvreact3 skew apps (default: those whose CSV exists).
+kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost react3 kvreact3 skew apps domp1 (default: those whose CSV exists).
 Closed loop: throughput in k acq/s (median over reps), node fairness (min/max
 completions, median) and the rep spread (max-min)/min in %. Open loop: achieved
 rate, unserved fraction and sojourn p50/p99 in us.
@@ -640,6 +640,27 @@ def skew(d):
     return "\n\n".join(out)
 
 
+def domp1(d):
+    """Phase domp1: Phase 1, one lock, a dominant node and background traffic. The
+    dominant node's throughput (k req/s) per variant, background lock p99 (us), and the
+    reactive variants' diagnostics: mode shares, mean acquisition time per mode (us),
+    +l evaluations and switches, probes (bakery -> tournament on the contention count)."""
+    d = d.copy()
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["variant"] = d.alg.where(d.alg != "reactive", "react " + d.react.astype(str))
+    d["dom"] = d.dom_frac * d.achieved_rps / 1e3
+    k = ["NT", "bg_rate"]
+    out = ["dominant node, k req/s (median)\n" + d.pivot_table(index=k, columns="variant", values="dom", aggfunc="median").round(0).to_string(),
+           "background lock p99, us (median)\n" + (d.pivot_table(index=k, columns="variant", values="bg_lock_p99", aggfunc="median") / 1e3).round(0).to_string()]
+    r = d[d.alg == "reactive"]
+    g = r.groupby(k + ["variant", "rep"]).agg(dom=("dom", "first"), tour=("react_tour_frac", "first"), bak=("react_bak_frac", "first"),
+        tour_us=("react_t_ns", lambda x: x.iloc[0] / 1e3), bak_us=("react_bak_ns", lambda x: x.iloc[0] / 1e3),
+        evals=("react_l_evals", "first"), to_bak=("react_l_to_bak", "first"), to_tour=("react_l_to_tour", "first"),
+        probes=("react_probe_up", "first"), switches=("react_switches", "first"))
+    out.append("reactive diagnostics per run\n" + g.round(3).to_string())
+    return "\n\n".join(out)
+
+
 def app_variant(opts):
     """Label an apps row by its library options."""
     o = opts.strip('"').split()
@@ -965,7 +986,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     phases = sys.argv[2:] or ["p1", "abl", "2a", "2b", "own", "ho", "locks", "base", "open", "dram",
-                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost", "react3", "kvreact3", "skew", "apps"]
+                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost", "react3", "kvreact3", "skew", "apps", "domp1"]
     for ph in phases:
         f = os.path.join(root, ph + ".csv")
         if not os.path.exists(f):
@@ -1010,6 +1031,8 @@ def main():
             print(skew(d))
         elif ph == "apps":
             print(apps(d))
+        elif ph == "domp1":
+            print(domp1(d))
         elif ph == "kviso":
             print(kviso(d))
         elif ph == "kvbase":

@@ -215,8 +215,18 @@ struct ncl_base_stats {
     uint64_t react_slow_mode_reads; /* REACTIVE: mode re-reads after a Lamport slow-path success */
     uint64_t react_slow_ns;   /* REACTIVE latency trigger: Lamport time from first contention to return */
     uint64_t react_lam_acqs;  /* REACTIVE latency trigger: Lamport-mode global acquisitions */
-    uint64_t react_tour_ns;   /* REACTIVE latency trigger: tournament-mode acquisition time */
-    uint64_t react_tour_acqs; /* REACTIVE latency trigger: tournament-mode acquisitions timed */
+    uint64_t react_tour_ns;   /* REACTIVE latency trigger: acquisition time in the mode above
+                                 Lamport (the tournament; with +k the bakery) */
+    uint64_t react_tour_acqs; /* REACTIVE latency trigger: ...acquisitions timed */
+    uint64_t react_t_ns;      /* REACTIVE: tournament-mode acquisition time */
+    uint64_t react_t_acqs;    /* REACTIVE: tournament-mode acquisitions timed */
+    uint64_t react_bak_ns;    /* REACTIVE: bakery-mode acquisition time */
+    uint64_t react_bak_acqs;  /* REACTIVE: bakery-mode acquisitions timed */
+    uint64_t react_l_evals;   /* REACTIVE +l: windows compared against the other mode's time */
+    uint64_t react_l_to_bak;  /* REACTIVE +l: switches tournament -> bakery */
+    uint64_t react_l_to_tour; /* REACTIVE +l: switches bakery -> tournament */
+    uint64_t react_probe_up;  /* REACTIVE: bakery -> tournament on the contention count (no +l
+                                 reference for the tournament yet, or without +l) */
     uint64_t react_mode_acqs[3]; /* REACTIVE: global acquisitions completed per mode
                                     (Lamport, tournament, bakery) */
     uint64_t bak_choosing_seen; /* BAKERY: a blocker was in its doorway (choosing) when read */
