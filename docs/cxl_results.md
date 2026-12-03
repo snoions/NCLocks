@@ -1952,11 +1952,64 @@ runs, 0 KV errors), code at 60aefb5. Rep spread median 0.7% (max 8.3%). REACT_BE
 Made the default (library and sweeps, 2026-12-03): `12:4:64+t128:75+b16+k16+l110+f8`. Not
 model-checked.
 
-Wrapper overhead trimmed afterwards (2026-12-03, no policy change; dev box, cached-flush, not
-yet measured on CXL): the reactive timing reads the TSC (`ncl_cycles`) instead of
-`clock_gettime`, and the node-wide fallback EWMAs, which all of a node's threads write, are
-updated on every 16th acquisition of a lock only (their line moved between cores on every
-acquisition). 4x2 L=16, median of 5, of the fixed bakery: 0.881 -> 0.913 (TSC) -> 0.939
-(both); without any timed rule 0.947, so timing now costs < 1%; the rest is the `mode` read
-in the admitting batch, the probes in tournament mode (2.5% of acquisitions here) and
-bookkeeping. 8x2 L=4 / L=64: +8% / +6% for the reactive lock; 4x3 L=1 2a: level.
+Wrapper overhead trimmed afterwards (commit 795db29, no policy change): the reactive timing
+reads the TSC (`ncl_cycles`) instead of `clock_gettime`, and the node-wide fallback EWMAs,
+which all of a node's threads write, are updated on every 16th acquisition of a lock only
+(their line moved between cores on every acquisition). Dev box, cached-flush, 4x2 L=16,
+median of 5, of the fixed bakery: 0.881 -> 0.913 (TSC) -> 0.939 (both); without any timed
+rule 0.947. CXL: next section.
+
+## Trimmed reactive wrapper; robustness with the three-mode default (`react3`, `kvreact3`, `robust`, `kvrobust`, 2026-12-03 09:04)
+
+`results/cxl_20261203_0904/`: started 2 minutes after commit 795db29 (the trimmed wrapper;
+the CSVs carry no version), cf + clwb, CXL node 2, 2 reps (1 s), 600 + 480 + 1346 + 414
+runs, KV checks clean (0 errors); rep spread median 0.7% / 0.6% / 1.3% / 0.6% (1 / 0 / 10 / 6
+cells above 10%). `REACT_BEST` = the three-mode default `12:4:64+t128:75+b16+k16+l110+f8`
+for plain reactive and for react+g2 (first `robust` run with it; 02:46 had
+`12:4:64+t128:75+b16`).
+
+**Wrapper trim (react3 / kvreact3 against 02:17).** Min / median of the default
+(react+k+l+f) against the best fixed lock:
+
+| | now | 02:17 |
+|---|---|---|
+| microbench | 0.91 / 0.97, 0 cells < 0.9 | 0.91 / 0.96, 0 cells |
+| microbench, react+g2+k+l+f | 0.92 / 0.96 | 0.90 / 0.94 |
+| KV | 0.93 / 0.96 (max 1.17) | 0.90 / 0.95 (max 1.15) |
+
+- **Pure bakery-mode cells** (bakery share >= 0.99, 10 cells at 4-16 nodes, L=64-256): 0.91-0.98
+  of the fixed bakery, median 0.95 (02:17: 0.91-0.96, median 0.945). All four 4-node cells
+  gained 2-3 points (0.93-0.96); 8x3 2a L=64 and 16x3 2a L=64 lost 2 points, where the
+  fixed bakery itself ran 1-3% faster than at 02:17 (run-to-run noise of that size). On CXL an
+  acquisition takes ~1-4 us, so the ~50 ns saved per acquisition matters less than on the
+  dev box (~0.9 us). The rest of the gap is the `mode` read in the admitting batch, the probes
+  in tournament mode and bookkeeping.
+
+**Robustness of the three-mode default (robust / kvrobust against 02:46).** Min / median
+against the best other variant:
+
+| part | react+g2 now | react+g2 02:46 | react now | react 02:46 |
+|---|---|---|---|---|
+| microbench, all nodes busy | 0.90 / 0.96 | 0.70 / 0.95 | | |
+| microbench, subsets of nodes | 0.74 / 0.98 | 0.76 / 0.98 | | |
+| microbench, 1 thread per node | 0.91 / 0.96 | 0.93 / 0.94 | | |
+| microbench, all parts | | | 0.41 / 0.97, 29 cells < 0.9 | 0.42 / 0.94, 44 cells |
+| KV, 16x3 | 0.94 / 0.98 | 0.69 / 0.95 | | |
+| KV, 32x2 | 0.82 / 0.99 | 0.83 / 0.99 | | |
+| KV, all | | | 0.72 / 0.99, 2 cells < 0.9 | 0.66 / 0.98, 6 cells |
+
+- **The bakery regime is closed** for both: react+g2's worst microbench cells at 02:46 (16x3 /
+  8x3 / 4x3 L=64, 0.70-0.81 of the bakery) are now >= 0.90; KV 16x3 L=64 went from 0.69-0.91 to
+  0.94-0.98, and plain reactive is now the best variant other than react+g2 in 9 of 16 KV 16x3 cells.
+- **What remains below 0.9 is g2's territory, unchanged:** for react+g2, one node per lock
+  ("one" subsets, the tournament + g2 at 0.74-0.85: reactive stays on Lamport or the bakery when
+  nothing contends, while g1 keeps the whole path); for plain reactive, additionally the
+  cells where two to four nodes share a lock (near2 / far2 / near4: 0.41-0.53, react+g2 up to
+  2.29x) and KV 32x2 share2:adj L=64 (0.72-0.74; react+g2 0.82-0.86 of the tournament + g2).
+  32x2 is unaffected by the bakery mode (P > 16).
+- **Open loop (KV, Zipf, L=1024):** p99 at 6M ops/s react+g2 160 us, reactive 125, top16 141
+  (02:46: 258 / 201 / 209; near saturation, noisy); equal below.
+- **Verdict:** the three-mode default holds up in the robustness sweep. reactive + g1 + g2
+  (k4) remains the choice where a few nodes share a lock; the plain three-mode reactive lock
+  is the library default.
+
