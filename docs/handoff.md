@@ -19,7 +19,7 @@ local`), as is the no-submutex ablation.
 - **Release** (never enters the gate): data writeback as before; `pick_waiter`; fence;
   store the chosen waiter (handoff) or FREE; then the submutex unlock. Local cohort passing
   happens first, exactly as in 2a.
-- **Announce placement (§3.5 Open), `-G`:** `before` (**default** since the backend
+- **Announce placement (§3.5, decided: `before`), `-G`:** `before` (**default** since the backend
   study, see "Announce placement revisited" below): announce, fence, then the gate.
   `inside` (the spec's baseline): announce right after entering the gate. `lazy` (the
   default before that, **removed 2026-11-17**: it collapses with a slow gate, cannot use

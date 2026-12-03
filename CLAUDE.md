@@ -236,6 +236,9 @@ ctests are skipped when it isn't loaded. Never fake uncached memory without sayi
 the driver is unavailable, say which backend was used.
 Under `emu`, `--skip-wb` and `--skip-inv` must make the stress test FAIL. ctest checks
 this, to confirm the emulator really models missing cache maintenance.
+Negative tests whose detection is probabilistic (`hot_detects_*`, `kv_emu_detects_no-dirty-wb`)
+run through `scripts/ncl_detect.sh 5` (`NCL_DETECT`): detected if any of up to 5 attempts
+fails. One attempt missed about half the time under `ctest -j4` load.
 
 ## What this project is
 

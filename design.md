@@ -89,7 +89,7 @@ Applies to variants (a), (b), (d). The base algorithm is **not** held during the
 
 ```
 acquire(L):                      # caller holds node-local submutex
-    announce[L][me] = 1          # Open: announce inside gate (current) or before entering it (see 3.5)
+    announce[L][me] = 1          # before entering the gate (default -G before; -G inside: see 3.5)
 gate:                            # try to acquire through the gate
     gate_enter(L)                # base algorithm (a), (b) or (d)
     o = L.owner
@@ -127,11 +127,10 @@ Properties:
 
 For Phase 1 of the evaluation, the base algorithm **is** held across the critical section (no gate, no owner field): `acquire = base_lock()`, `release = base_unlock()`. Keep this as a build/runtime mode.
 
-### 3.5 Open items in the handoff design
+### 3.5 Handoff design choices
 
-- **Announce before entering the gate** (instead of inside it) would shorten gate hold time and is safe given the "owner == me means handoff" rule. Evaluate both; current baseline announces inside.
-- Epoch bits in the owner word: useful for debugging and data-writeback versioning; bit allocation TBD.
-- *Measured (Phase 2b, `docs/handoff.md`):* both placements are implemented (`-G inside|before`), plus a third, **lazy** (announce inside the gate only after reading a held owner; removed 2026-11-17). **Default: `before`.** Lazy (the earlier default) collapses when the gate is slow relative to the handoff: waiters pile up in the gate unannounced, releasers store FREE, and 2b degrades to Phase 1 (Lamport-2b on cached-flush: 1.03M with `before` vs 0.52M, fairness 0.76, with lazy). A releaser's `pick_waiter` may also probe a single slot when its own acquisition was uncontended, instead of scanning (`-X adaptive`, default; a miss stores FREE and the waiter recovers through the gate). Always probing (`-X probe`, removed 2026-11-17) misses waiters under contention. Neither changes the safety argument above. `before` cuts missed-announcement recoveries ~100x with otherwise similar latency and capacity. The uncontended cost is ≈ +4 round trips, not +1 (announce store, owner load, owner store, announce clear, plus fences), and the release scan of `announce[]` adds up to N−1 loads.
+- **Announce before entering the gate (Decided by measurement).** Announcing before the gate instead of inside it shortens gate hold time and is safe given the "owner == me means handoff" rule. Measured (Phase 2b, `docs/handoff.md`): both placements are implemented (`-G inside|before`), plus a third, **lazy** (announce inside the gate only after reading a held owner; removed 2026-11-17). **Default: `before`.** Lazy (the earlier default) collapses when the gate is slow relative to the handoff: waiters pile up in the gate unannounced, releasers store FREE, and 2b degrades to Phase 1 (Lamport-2b on cached-flush: 1.03M with `before` vs 0.52M, fairness 0.76, with lazy). A releaser's `pick_waiter` may also probe a single slot when its own acquisition was uncontended, instead of scanning (`-X adaptive`, default; a miss stores FREE and the waiter recovers through the gate). Always probing (`-X probe`, removed 2026-11-17) misses waiters under contention. Neither changes the safety argument above. `before` cuts missed-announcement recoveries ~100x with otherwise similar latency and capacity. The uncontended cost is ≈ +4 round trips, not +1 (announce store, owner load, owner store, announce clear, plus fences), and the release scan of `announce[]` adds up to N−1 loads.
+- **Open:** epoch bits in the owner word, useful for debugging and data-writeback versioning; bit allocation TBD, not implemented. (Phase 2b is deprioritized.)
 
 ## 4. Global algorithms
 

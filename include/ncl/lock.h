@@ -33,7 +33,7 @@
  *                     means a missed announcement, so they go back through the
  *                     gate. Not for FASTSRV or the no-submutex ablation; SERVER
  *                     uses holder-to-waiter passing instead (below).
- *                     cfg.announce_place selects the §3.5 Open placement:
+ *                     cfg.announce_place selects the §3.5 announce placement:
  *                     NCL_ANNOUNCE_BEFORE (default: announce, fence, then
  *                     the gate), _INSIDE (spec baseline). (A LAZY variant,
  *                     announcing only after reading a held owner, was removed:

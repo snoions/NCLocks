@@ -48,6 +48,9 @@ target_link_libraries(ncl_kv ncl m)
 enable_testing()
 # Every node is a separate process: tests run the binaries through the launcher.
 set(NCL_RUN ${CMAKE_SOURCE_DIR}/scripts/ncl_run.sh)
+# Negative tests whose detection is probabilistic: up to 5 attempts, detected if any fails
+# (scripts/ncl_detect.sh). Use with WILL_FAIL.
+set(NCL_DETECT ${CMAKE_SOURCE_DIR}/scripts/ncl_detect.sh 5)
 # Launcher and harness: ncl_bench smoke runs (closed and open loop, server
 # threads, 2a), and a node whose command line differs from the creator's must be
 # rejected (exit 2, WILL_FAIL).
@@ -333,7 +336,7 @@ foreach(d skip-inv skip-wb no-local-refresh)
   set_tests_properties(kv_emu_detects_${d} PROPERTIES WILL_FAIL TRUE)
 endforeach()
 add_test(NAME kv_emu_detects_no-dirty-wb
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -n 2 -t 4 -l 2 -k 2000 -M local -K 256 -s 1 -W 0.1 -P --debug no-dirty-wb)
+  COMMAND ${NCL_DETECT} ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -n 2 -t 4 -l 2 -k 2000 -M local -K 256 -s 1 -W 0.1 -P --debug no-dirty-wb)
 add_test(NAME kv_emu_dirty_wb_long_runs
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -n 2 -t 4 -l 2 -k 2000 -M local -K 256 -s 1 -W 0.1 -P)
 set_tests_properties(kv_emu_detects_no-dirty-wb PROPERTIES WILL_FAIL TRUE)
@@ -835,7 +838,7 @@ foreach(case "lease_without_submutex;1" "unlocked_claim;2" "r_released_late;4" "
   list(GET case 0 name)
   list(GET case 1 bits)
   add_test(NAME hot_detects_${name}
-    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${HOT_ARGS} -l 2 -i 20000 --hot-delay 2000 --debug-hot ${bits} --timeout 60)
+    COMMAND ${NCL_DETECT} ${NCL_RUN} $<TARGET_FILE:ncl_stress> ${HOT_ARGS} -l 2 -i 20000 --hot-delay 2000 --debug-hot ${bits} --timeout 60)
   set_tests_properties(hot_detects_${name} PROPERTIES WILL_FAIL TRUE)
 endforeach()
 # Reactive with g1 / g2 in its tournament mode: `mode` is read in the last level's
