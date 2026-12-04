@@ -237,7 +237,9 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   glibc: fmm `gets`, ferret `HUGE`, canneal's missing return, bodytrack/facesim C++98, x264
   `-no-pie`, OpenSSL docs), then `bin/parsecmgmt -a build -p splash2x.APP|parsec.APP -c
   gcc-pthreads`. facesim and x264 still crash without the library; PARSEC's raytrace needs
-  the X11 headers for Mesa.
+  the X11 headers for Mesa. `scripts/parsec_pack.sh SIZE OUT.tar.gz splash|parsec|APP...`
+  packs only the binaries, inputs and runconfs (simlarge: splash 7 MB, parsec 147 MB) for
+  hosts without room for the tree; `APPS=splash` (or `parsec`) runs one group.
 - Not yet implemented: home migration/NACK (2c), partial-write stress test (§5).
 
 Emulated nodes are separate processes, launched by `scripts/ncl_run.sh` (no fork; preparing

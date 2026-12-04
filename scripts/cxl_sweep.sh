@@ -170,7 +170,8 @@
 #              programs' data stays in coherent memory on the CPU node; lock state on
 #              MEMNODE. Needs PARSEC (default ../parsec/parsec-3.0 next to the repo) with the
 #              programs built (gcc-pthreads, scripts/parsec_patches applied) and their
-#              inputs (SPLASH-2x programs and PARSEC packages). CSV columns from
+#              inputs (SPLASH-2x programs and PARSEC packages); scripts/parsec_pack.sh packs
+#              just those. APPS=splash or APPS=parsec runs one group. CSV columns from
 #              scripts/ncl_app.sh -H; compare run_s (time after the library's setup).
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive, the bakery, the 16-hottest
@@ -281,7 +282,12 @@ DOMP1_SECS=${DOMP1_SECS:-2}                      # phase domp1: seconds per run
 # vips 0.1-0.2M/s, ferret 8k/s; blackscholes, canneal, swaptions ~none; facesim and x264
 # crash with GCC 9 without the library; PARSEC's raytrace (not SPLASH-2x's) needs the X11
 # headers for Mesa).
-APPS=${APPS:-"barnes fmm ocean_cp ocean_ncp radiosity raytrace volrend water_nsquared water_spatial fluidanimate streamcluster dedup bodytrack vips ferret"}
+# APPS: program names, or the groups "splash" and "parsec" (default: both).
+APPS_SPLASH="barnes fmm ocean_cp ocean_ncp radiosity raytrace volrend water_nsquared water_spatial"
+APPS_PARSEC="fluidanimate streamcluster dedup bodytrack vips ferret"
+APPS=${APPS:-"splash parsec"}
+APPS=${APPS//splash/$APPS_SPLASH}
+APPS=${APPS//parsec/$APPS_PARSEC}
 APPS_SIZE=${APPS_SIZE:-simlarge}                 # phase apps: PARSEC input size
 APPS_NT=${APPS_NT:-"4x4 8x4 16x2"}               # phase apps: nodes x threads per node
 APPS_POOL=${APPS_POOL:-131072}                   # phase apps: max mutexes (library -l;
