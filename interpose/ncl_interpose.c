@@ -258,6 +258,21 @@ static struct ment *map_find(const pthread_mutex_t *m, int force_real)
     }
 }
 
+/* The entry of m if it has one (no insert), else NULL. */
+static struct ment *map_lookup(const pthread_mutex_t *m)
+{
+    const uintptr_t k = (uintptr_t)m;
+    for (unsigned i = 0, h = hash(k); i < MAP_SIZE; i++) {
+        struct ment *e = &map[(h + i) & (MAP_SIZE - 1)];
+        uintptr_t cur = atomic_load_explicit(&e->key, memory_order_acquire);
+        if (!cur)
+            return NULL;
+        if (cur == k)
+            return e;
+    }
+    return NULL;
+}
+
 /* Our lock index of m, or -1 for a real pthread mutex. */
 static inline int lock_of(const pthread_mutex_t *m)
 {
@@ -365,8 +380,12 @@ EXPORT int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *att
     int rc = real_mutex_init(m, attr);
     if (rc)
         return rc;
-    /* An address reused for a mutex of another kind: the entry follows the new kind. */
-    struct ment *e = map_find(m, kind_is_real(m->__data.__kind));
+    /* Mapped at the first lock, not here: programs initialise many more mutexes than they
+     * lock (fluidanimate: 128 per border cell, over a million). An address reused for a
+     * mutex of another kind: the entry follows the new kind. */
+    struct ment *e = map_lookup(m);
+    if (!e)
+        return 0;
     int x;
     while (!(x = atomic_load_explicit(&e->idx, memory_order_acquire)))
         ncl_cpu_relax();
@@ -378,7 +397,8 @@ EXPORT int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *att
 EXPORT int pthread_mutex_destroy(pthread_mutex_t *m)
 {
     resolve();
-    if (lock_of(m) < 0)
+    struct ment *e = map_lookup(m);
+    if (!e || atomic_load_explicit(&e->idx, memory_order_acquire) == 1)
         return real_mutex_destroy(m);
     return 0; /* the address keeps its lock (reused if a mutex is created there again) */
 }

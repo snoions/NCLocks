@@ -173,7 +173,10 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   ladder Lamport <-> bakery <-> tournament, `mode` read in the bakery's admitting batch (design
   §4f); with `+k`: `+l[F]` switches bakery <-> tournament on the geometric mean
   acquisition time (>= F% of the other mode's, 110), `+f[N]` makes the bakery the bottom
-  mode on locks with <= N participants (8); ctests `stress_reactive_bak*`, sweep phases
+  mode on locks with <= N participants (8); `+e[G]` (with +l, not in the default yet): after G +l windows
+  that kept the mode, re-probe the other mode with its time forgotten (backoff x2 per lost
+  probe, up to 1024); without it a lock that left the bakery on a bad burst never measures it
+  again (CXL domp1 2026-12-03 23:47, sweep phase `domp1`, CSV column `react_l_reprobes`); ctests `stress_reactive_bak*`, sweep phases
   `react3`, `kvreact3` (base `REACT3_BASE`, without the bakery mode), CSV columns
   `react_tour_frac`, `react_bak_frac`, KV `bakery_acq_frac`; sweep phases `reactup`,
   `kvreactup`; default `12:4:64+t128:75+b16+k16+l110+f8` in the library and in sweeps
@@ -224,12 +227,17 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   other executables (run scripts). Report on stderr (`--stats FILE`). Test program
   `ncl_ip_test`, ctests `ip_*`. `--real`: real mutexes with the same thread placement (the
   baseline); the report has `setup_s` and `run_s` (time after setup: compare that).
-  `scripts/ncl_app.sh APP SIZE THREADS WORKDIR OPTS|plain` runs one SPLASH-2x program and
-  prints a CSV row; sweep phase `apps` (`APPS`, `APPS_SIZE`, `APPS_NT`). PARSEC 3.0 (with
-  SPLASH-2x, sim and native inputs) is in /scratch/simon/CXL/parsec (env `PARSEC`, default
-  `../parsec/parsec-3.0` next to the repo); build with `bin/parsecmgmt -a build -p
-  splash2x.APP -c gcc-pthreads` after applying `scripts/parsec_patches/*.patch` (fmm: `gets`
-  is undeclared in current glibc headers and segfaults on 64-bit).
+  Mutexes are mapped at their first lock, not at `pthread_mutex_init` (fluidanimate
+  initialises over a million and locks ~54k). `scripts/ncl_app.sh APP SIZE THREADS WORKDIR
+  OPTS|plain` runs one SPLASH-2x program or PARSEC package (arguments from its
+  `parsec/SIZE.runconf`) and prints a CSV row; sweep phase `apps` (`APPS`, `APPS_SIZE`,
+  `APPS_NT`, `APPS_POOL`). PARSEC 3.0 (with SPLASH-2x, sim and native inputs) is in
+  /scratch/simon/CXL/parsec (env `PARSEC`, default `../parsec/parsec-3.0` next to the repo);
+  apply `scripts/parsec_patches/*.patch` (`patch -p1` in parsec-3.0; for GCC 9 / current
+  glibc: fmm `gets`, ferret `HUGE`, canneal's missing return, bodytrack/facesim C++98, x264
+  `-no-pie`, OpenSSL docs), then `bin/parsecmgmt -a build -p splash2x.APP|parsec.APP -c
+  gcc-pthreads`. facesim and x264 still crash without the library; PARSEC's raytrace needs
+  the X11 headers for Mesa.
 - Not yet implemented: home migration/NACK (2c), partial-write stress test (§5).
 
 Emulated nodes are separate processes, launched by `scripts/ncl_run.sh` (no fork; preparing

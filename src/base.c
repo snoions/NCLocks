@@ -1243,6 +1243,7 @@ int ncl_react_backoff = 16;
 unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
 int ncl_react_bak = 16;
 unsigned ncl_react_bak_lat = 110;
+unsigned ncl_react_reprobe = 0;
 int ncl_react_bak_floor = 8;
 static uint64_t rx_lg(uint64_t ns)
 {
@@ -1261,7 +1262,7 @@ int ncl_react_parse(const char *s)
     }
     unsigned u, d, w = 64, ta = 0, tp = 0;
     int bo = 0, bk = 0, bf = 0;
-    unsigned bl = 0;
+    unsigned bl = 0, re = 0;
     const char *plus = strchr(s, '+');
     for (const char *p = plus; p; p = strchr(p + 1, '+')) {
         const char *q = strchr(p + 1, '+');
@@ -1292,6 +1293,15 @@ int ncl_react_parse(const char *s)
                 if ((size_t)(end - p) != len || kl < 101 || kl > 1000)
                     return -1;
                 bl = (unsigned)kl;
+            }
+        } else if (p[1] == 'e' && !re) {
+            char *end;
+            re = 8;
+            if (len > 2) {
+                unsigned long ke = strtoul(p + 2, &end, 10);
+                if ((size_t)(end - p) != len || ke < 1 || ke > 1024)
+                    return -1;
+                re = (unsigned)ke;
             }
         } else if (p[1] == 'f' && !bf) {
             char *end;
@@ -1324,6 +1334,8 @@ int ncl_react_parse(const char *s)
     /* +l and +f refine the bakery mode: they need +k, and +f's N at most +k's. */
     if ((bl || bf) && (!bk || bf > bk))
         return -1;
+    if (re && !bl) /* +e re-probes for +l */
+        return -1;
     int k = sscanf(head, "%u:%u:%u", &u, &d, &w);
     if (k < 2 || u > 16 || d > 64 || w < 64 || w > 1000000)
         return -1;
@@ -1335,6 +1347,7 @@ int ncl_react_parse(const char *s)
     ncl_react_lat_pct = tp;
     ncl_react_bak = bk;
     ncl_react_bak_lat = bl;
+    ncl_react_reprobe = re;
     ncl_react_bak_floor = bf;
     ncl_react_off = 0;
     return 0;
@@ -1357,6 +1370,8 @@ const char *ncl_react_describe(char *buf, size_t n)
         snprintf(bk, sizeof bk, "+k%d", ncl_react_bak);
     if (ncl_react_bak_lat)
         snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+l%u", ncl_react_bak_lat);
+    if (ncl_react_reprobe)
+        snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+e%u", ncl_react_reprobe);
     if (ncl_react_bak_floor)
         snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+f%d", ncl_react_bak_floor);
     snprintf(buf, n, "%u:%u:%u%s%s%s", ncl_react_up, ncl_react_down, ncl_react_dwell, lat, bo, bk);
@@ -1494,6 +1509,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_tsum = 0;
         b->rx_ln = 0;
         b->rx_lsum = 0;
+        b->rx_lkeep = 0;
         b->rx_n = 0;
         b->rx_lastm = m;
     }
@@ -1527,6 +1543,21 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
             if (ref) {
                 lat_sw = b->rx_lsum >= (ref + rx_lg(ncl_react_bak_lat * 256 / 100) - 256 * 8) * b->rx_ln;
                 NCL_STAT(st->react_l_evals++);
+                if (ncl_react_reprobe) {
+                    unsigned gap = b->rx_lgap ? b->rx_lgap : ncl_react_reprobe;
+                    if (b->rx_lprobe) {
+                        /* A re-probe's first window: did the probed mode lose? */
+                        b->rx_lgap = lat_sw ? (gap * 2 > 1024 ? 1024 : gap * 2) : 0;
+                        b->rx_lprobe = 0;
+                    } else if (!lat_sw && ++b->rx_lkeep >= gap) {
+                        /* Re-measure the other mode: forget its time, switch to it. */
+                        lat_sw = 2;
+                        b->rx_lens[o] = 0;
+                        b->rx_lprobe = 1;
+                    }
+                    if (lat_sw)
+                        b->rx_lkeep = 0;
+                }
             }
             b->rx_ln = 0;
             b->rx_lsum = 0;
@@ -1546,7 +1577,10 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         to = 2; /* +f: leave Lamport at once */
     else if (m == 0 && (lat_up || __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up))
         to = up1;
-    else if (lat_sw == 1) {
+    else if (lat_sw == 2) {
+        to = 3 - m; /* +e: re-probe the other mode */
+        NCL_STAT(st->react_l_reprobes++);
+    } else if (lat_sw == 1) {
         to = 3 - m; /* +l: the other mode was faster */
         NCL_STAT(to == 2 ? st->react_l_to_bak++ : st->react_l_to_tour++);
     } else if (m == 2 && lat_sw < 0 && __builtin_popcountll(b->rx_hist & 0xffff) >= (int)ncl_react_up) {
@@ -1597,6 +1631,7 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_tsum = 0;
         b->rx_ln = 0;
         b->rx_lsum = 0;
+        b->rx_lkeep = 0;
         b->rx_n = 0;
     }
     return path;

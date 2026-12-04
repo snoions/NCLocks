@@ -1,0 +1,22 @@
+--- a/pkgs/apps/bodytrack/parsec/gcc-pthreads.bldconf
++++ b/pkgs/apps/bodytrack/parsec/gcc-pthreads.bldconf
+@@ -18,7 +18,7 @@
+ build_deps=""
+ 
+ # Environment to use for configure script and Makefile
+-build_env="CXXFLAGS=\"${CXXFLAGS} -fexceptions\""
++build_env="CXXFLAGS=\"${CXXFLAGS} -fexceptions -std=gnu++98\""
+ 
+ # Whether the build system supports only in-place compilation.
+ # If TRUE, then all sources will be copied to the build directory before we
+--- a/pkgs/apps/facesim/parsec/gcc-pthreads.bldconf
++++ b/pkgs/apps/facesim/parsec/gcc-pthreads.bldconf
+@@ -18,7 +18,7 @@
+ build_deps=""
+ 
+ # Environment to use for configure script and Makefile
+-build_env="version=pthreads PHYSBAM=${PARSECDIR}/pkgs/apps/facesim/obj/${PARSECPLAT} CXXFLAGS=\"${CXXFLAGS} -fexceptions\""
++build_env="version=pthreads PHYSBAM=${PARSECDIR}/pkgs/apps/facesim/obj/${PARSECPLAT} CXXFLAGS=\"${CXXFLAGS} -fexceptions -std=gnu++98\""
+ 
+ # Whether the build system supports only in-place compilation.
+ # If TRUE, then all sources will be copied to the build directory before we

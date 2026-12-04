@@ -135,6 +135,12 @@ struct ncl_base {
                             per mode (EWMA, 1/256 units: a geometric mean; 0 = none yet) */
     unsigned rx_ln;    /* REACTIVE, holder, ncl_react_bak_lat: acquisitions in the window */
     uint64_t rx_lsum;  /* REACTIVE, holder, ncl_react_bak_lat: sum of their log2 times (1/256) */
+    unsigned rx_lkeep; /* REACTIVE, holder, ncl_react_reprobe: +l windows in a row that kept
+                          the mode */
+    unsigned rx_lgap;  /* REACTIVE, holder, ncl_react_reprobe: windows before the next
+                          re-probe (0 = ncl_react_reprobe) */
+    int rx_lprobe;     /* REACTIVE, holder, ncl_react_reprobe: 1 = in a re-probe, its first
+                          +l window not yet evaluated */
     unsigned rx_n;     /* REACTIVE, holder: global acquisitions in the current mode */
     uint64_t rx_seen;  /* REACTIVE with g1/g2 (ncl_retain): `mode` as read in the entry check
                           that admitted this tournament acquisition (C's top, or R) */
@@ -225,6 +231,7 @@ struct ncl_base_stats {
     uint64_t react_l_evals;   /* REACTIVE +l: windows compared against the other mode's time */
     uint64_t react_l_to_bak;  /* REACTIVE +l: switches tournament -> bakery */
     uint64_t react_l_to_tour; /* REACTIVE +l: switches bakery -> tournament */
+    uint64_t react_l_reprobes; /* REACTIVE +e: switches to the other mode to re-measure it */
     uint64_t react_probe_up;  /* REACTIVE: bakery -> tournament on the contention count (no +l
                                  reference for the tournament yet, or without +l) */
     uint64_t react_mode_acqs[3]; /* REACTIVE: global acquisitions completed per mode
@@ -411,6 +418,15 @@ extern int ncl_react_bak; /* N; 0 = off (two modes); default 16 */
  * beats the contended tournament at 4x3/8x3 L=16), so the contention bit bounces locks
  * between the two. Timing only; NOT model-checked. */
 extern unsigned ncl_react_bak_lat; /* F; 0 = off; default 110 */
+/* With +l, suffix "+e[G]" (G 1..1024, default 8): re-probe. +l compares against the other
+ * mode's time as measured when the lock was last in it, and a lock that left the bakery on a
+ * bad burst never measured it again (CXL domp1 2026-12-03 23:47: bakery mean 70-150 us from
+ * the few acquisitions before a switch, 4.6 us when re-measured; the flat bakery 1.4-1.9x
+ * faster). After G +l windows in a row that kept the mode, a node switches to the other
+ * mode and forgets this lock's time for it, so the next window measures it afresh. A
+ * re-probe whose first window switches back doubles this node's G for the lock (up to
+ * 1024); one that stays resets it. Timing only; NOT model-checked. */
+extern unsigned ncl_react_reprobe; /* G; 0 = off */
 /* With ncl_react_bak, suffix "+f[N]" (N 2..ncl_react_bak, default 8): on locks with <= N
  * participants the bakery is the bottom mode: a Lamport-mode acquisition switches to the
  * bakery at once, and the bakery never switches down to Lamport (ladder bakery <->

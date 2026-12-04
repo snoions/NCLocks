@@ -656,7 +656,8 @@ def domp1(d):
     g = r.groupby(k + ["variant", "rep"]).agg(dom=("dom", "first"), tour=("react_tour_frac", "first"), bak=("react_bak_frac", "first"),
         tour_us=("react_t_ns", lambda x: x.iloc[0] / 1e3), bak_us=("react_bak_ns", lambda x: x.iloc[0] / 1e3),
         evals=("react_l_evals", "first"), to_bak=("react_l_to_bak", "first"), to_tour=("react_l_to_tour", "first"),
-        probes=("react_probe_up", "first"), switches=("react_switches", "first"))
+        probes=("react_probe_up", "first"), switches=("react_switches", "first"),
+        **({"reprobes": ("react_l_reprobes", "first")} if "react_l_reprobes" in d else {}))
     out.append("reactive diagnostics per run\n" + g.round(3).to_string())
     return "\n\n".join(out)
 

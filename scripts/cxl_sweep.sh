@@ -157,9 +157,11 @@
 #              dom_frac, dom_lock_*, bg_lock_*, dom_phase_bins
 #   domp1      skew's gap in Phase 1 (2026-12-03 20:59): one lock, a dominant node (closed
 #              loop) and background traffic DOMP1_BG, at DOMP1_NT, DOMP1_SECS s per run: the
-#              flat bakery, the tournament, reactive (REACT_BEST), reactive without +l, and
-#              reactive with the bakery mode up to 32 nodes (+k32). CSV columns
-#              react_bak_ns, react_l_evals, react_l_to_bak, react_l_to_tour, react_probe_up
+#              flat bakery, the tournament, reactive (REACT_BEST), with the re-probe (+e8),
+#              and with the bakery mode up to 32 nodes (+k32+e8). CSV columns react_t_ns,
+#              react_bak_ns, react_l_evals, react_l_to_bak, react_l_to_tour, react_probe_up,
+#              react_l_reprobes. First run 2026-12-03 23:47 (without +e): locks stuck in
+#              the tournament on a stale bakery time; +e added for that
 #   apps       SPLASH-2x programs (APPS, input APPS_SIZE) through the pthread interposition
 #              library (scripts/ncl_app.sh; all nodes in one process, block thread map),
 #              at APPS_NT: real pthread mutexes unpinned (plain) and with our thread
@@ -167,7 +169,8 @@
 #              (REACT_BEST) and react+g2 (ROB_K slots), Phase 1 and 2a. Lock cost only: the
 #              programs' data stays in coherent memory on the CPU node; lock state on
 #              MEMNODE. Needs PARSEC (default ../parsec/parsec-3.0 next to the repo) with the
-#              splash2x programs built (gcc-pthreads) and their inputs. CSV columns from
+#              programs built (gcc-pthreads, scripts/parsec_patches applied) and their
+#              inputs (SPLASH-2x programs and PARSEC packages). CSV columns from
 #              scripts/ncl_app.sh -H; compare run_s (time after the library's setup).
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive, the bakery, the 16-hottest
@@ -273,10 +276,16 @@ ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
 DOMP1_NT=${DOMP1_NT:-"16x3 32x2"}                # phase domp1
 DOMP1_BG=${DOMP1_BG:-"0 30k 100k 200k"}          # phase domp1: background req/s in total
 DOMP1_SECS=${DOMP1_SECS:-2}                      # phase domp1: seconds per run
-APPS=${APPS:-"barnes fmm ocean_cp ocean_ncp radiosity raytrace volrend water_nsquared water_spatial"}
+# SPLASH-2x, then the PARSEC programs that take locks (dev box, simlarge 4x2: fluidanimate
+# 6M acquisitions/s, streamcluster 0.6M/s plus trylock barrier spins, dedup, bodytrack,
+# vips 0.1-0.2M/s, ferret 8k/s; blackscholes, canneal, swaptions ~none; facesim and x264
+# crash with GCC 9 without the library; PARSEC's raytrace (not SPLASH-2x's) needs the X11
+# headers for Mesa).
+APPS=${APPS:-"barnes fmm ocean_cp ocean_ncp radiosity raytrace volrend water_nsquared water_spatial fluidanimate streamcluster dedup bodytrack vips ferret"}
 APPS_SIZE=${APPS_SIZE:-simlarge}                 # phase apps: PARSEC input size
 APPS_NT=${APPS_NT:-"4x4 8x4 16x2"}               # phase apps: nodes x threads per node
-APPS_POOL=${APPS_POOL:-16384}                    # phase apps: max mutexes (library -l)
+APPS_POOL=${APPS_POOL:-131072}                   # phase apps: max mutexes (library -l;
+                                                 # simlarge: dedup locks ~83k, fluidanimate ~54k)
 SKEW_NT=${SKEW_NT:-"16x3 32x2"}                  # phase skew, parts dom / phase
 SKEW_BG=${SKEW_BG:-"0 100k 400k"}                # phase skew, part dom: background req/s in total
 SKEW_PHASES=${SKEW_PHASES:-"100 1000 10000 100000"} # phase skew, part phase: phase length, us
@@ -1193,8 +1202,8 @@ skew() {
 domp1() {
   local csv=$OUT/domp1.csv; header "$csv"
   local V=("-a bakery" "-a tournament" "-a reactive --react $REACT_BEST"
-           "-a reactive --react 12:4:64+t128:75+b16+k16+f8"
-           "-a reactive --react 12:4:64+t128:75+b16+k32+l110+f8")
+           "-a reactive --react 12:4:64+t128:75+b16+k16+l110+e8+f8"
+           "-a reactive --react 12:4:64+t128:75+b16+k32+l110+e8+f8")
   local b v
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
     for nt in $DOMP1_NT; do nt_split "$nt"; for b in $DOMP1_BG; do for v in "${V[@]}"; do

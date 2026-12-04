@@ -1,0 +1,8 @@
+--- a/pkgs/kernels/canneal/src/main.cpp
++++ b/pkgs/kernels/canneal/src/main.cpp
+@@ -138,4 +138,5 @@
+ {
+ 	annealer_thread* ptr = static_cast<annealer_thread*>(data);
+ 	ptr->Run();
++	return NULL; /* missing: undefined behaviour, GCC 9 -O3 jumps to garbage */
+ }

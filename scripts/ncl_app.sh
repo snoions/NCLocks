@@ -1,12 +1,15 @@
 #!/bin/bash
-# Run one SPLASH-2x program once, plain or on our locks (interpose/ncl_interpose.c),
-# and print one CSV row (header with -H).
+# Run one SPLASH-2x or PARSEC program once, plain or on our locks
+# (interpose/ncl_interpose.c), and print one CSV row (header with -H).
 #
 #   ncl_app.sh APP SIZE THREADS WORKDIR NCL_OPTS...
 #   ncl_app.sh -H
 #
-# APP: barnes fmm ocean_cp ocean_ncp radiosity raytrace volrend water_nsquared
-# water_spatial. SIZE: a PARSEC input size (test simdev simsmall simmedium simlarge
+# APP: SPLASH-2x barnes fmm ocean_cp ocean_ncp radiosity raytrace volrend water_nsquared
+# water_spatial (arguments below, from their run.sh), or a PARSEC package under pkgs/apps or
+# pkgs/kernels, e.g. fluidanimate streamcluster dedup (arguments from its
+# parsec/SIZE.runconf, with NTHREADS=THREADS; pipeline programs such as dedup and ferret
+# start more threads than that). SIZE: a PARSEC input size (test simdev simsmall simmedium simlarge
 # native). NCL_OPTS: "plain" (no library: unpinned real mutexes), or the library's
 # options, e.g. "--real -n 4 -t 4" (real mutexes, same thread placement) or "-a reactive
 # -b cached-flush -M local -n 4 -t 4 --mem-node 2". WORKDIR/APP.SIZE.THREADS holds the
@@ -30,6 +33,12 @@ PARSEC=${PARSEC:-$ROOT/../parsec/parsec-3.0}
 NCL_LIB=${NCL_LIB:-$ROOT/build/libncl_interpose.so}
 APP_TIMEOUT=${APP_TIMEOUT:-600}
 D=$PARSEC/ext/splash2x/apps/$APP
+PKG=""
+if [ ! -d "$D" ]; then
+  for k in apps kernels; do [ -d "$PARSEC/pkgs/$k/$APP" ] && PKG=$PARSEC/pkgs/$k/$APP; done
+  [ -n "$PKG" ] || { echo "ncl_app: unknown app $APP" >&2; exit 2; }
+  D=$PKG
+fi
 BIN=$D/inst/amd64-linux.gcc-pthreads/bin/$APP
 [ -x "$BIN" ] || { echo "ncl_app: $BIN not built" >&2; exit 2; }
 
@@ -72,7 +81,18 @@ args() {
     *) echo "ncl_app: unknown app $APP" >&2; exit 2 ;;
   esac
 }
-A=$(args) || exit 2
+if [ -n "$PKG" ]; then
+  # PARSEC's run configuration: sets run_args (and may export variables, e.g. vips's
+  # IM_CONCURRENCY).
+  CONF=$PKG/parsec/$SIZE.runconf
+  [ -f "$CONF" ] || { echo "ncl_app: no $CONF" >&2; exit 2; }
+  NTHREADS=$NT
+  run_args=""
+  . "$CONF"
+  A=$run_args
+else
+  A=$(args) || exit 2
+fi
 [ -n "$A" ] || { echo "ncl_app: no arguments for $APP $SIZE" >&2; exit 2; }
 
 RUN=$WORK/$APP.$SIZE.$NT

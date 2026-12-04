@@ -543,6 +543,21 @@ foreach(be emu cached-flush)
       COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 12:4:64+t128:75+b16+k+l101 --timeout 90)
   endforeach()
 endforeach()
+# +e (re-probe): +l1000 keeps the mode at nearly every window and +e1 re-probes after each,
+# so the switch path runs constantly. +e without +l must be rejected.
+foreach(be emu cached-flush)
+  foreach(m phase1 local)
+    add_test(NAME stress_reactive_bakle_${be}_${m}
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b ${be} -n 6 -t 2 -l 3 -i 20000 -d 2000 -M ${m} --react 12:4:64+t128:75+b16+k+l1000+e1+f --timeout 90)
+  endforeach()
+endforeach()
+add_test(NAME bench_cached-flush_reactive_bakle
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive --react 12:4:64+t128:75+b16+k+l1000+e1+f8 -b cached-flush -n 4 -t 2 -l 1 -s 0.3 -W 0.1 -C)
+set_tests_properties(bench_cached-flush_reactive_bakle PROPERTIES
+  PASS_REGULAR_EXPRESSION "reactive,cached-flush.*,[1-9][0-9]*\n")
+add_test(NAME bench_rejects_react_e_without_l
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+k+e)
+set_tests_properties(bench_rejects_react_e_without_l PROPERTIES WILL_FAIL TRUE)
 add_test(NAME stress_reactive_baklf_emu_local_toggle
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 6 -t 2 -l 3 -i 20000 -d 2000 -M local --react 12:4:64+k+l+f --debug-react 8 --timeout 90)
 add_test(NAME stress_reactive_baklf_hot_emu_local

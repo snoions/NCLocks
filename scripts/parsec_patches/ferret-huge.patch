@@ -1,0 +1,60 @@
+--- a/pkgs/apps/ferret/src/src/lsh/LSH_query.c
++++ b/pkgs/apps/ferret/src/src/lsh/LSH_query.c
+@@ -18,6 +18,9 @@
+ Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+ */
+ #include <math.h>
++#ifndef HUGE /* SVID macro, gone from current glibc */
++#define HUGE HUGE_VAL
++#endif
+ #include "LSH.h"
+ #include <cass_topk.h>
+ #include "local.h"
+--- a/pkgs/apps/ferret/src/src/lsh/LSH_query_batch.c
++++ b/pkgs/apps/ferret/src/src/lsh/LSH_query_batch.c
+@@ -18,6 +18,9 @@
+ Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+ */
+ #include <math.h>
++#ifndef HUGE /* SVID macro, gone from current glibc */
++#define HUGE HUGE_VAL
++#endif
+ #ifdef _OPENMP
+ #include <omp.h>
+ #endif
+--- a/pkgs/apps/ferret/src/benchmark/ferret-pthreads.c
++++ b/pkgs/apps/ferret/src/benchmark/ferret-pthreads.c
+@@ -22,6 +22,9 @@
+ #include <assert.h>
+ #include <string.h>
+ #include <math.h>
++#ifndef HUGE /* SVID macro, gone from current glibc */
++#define HUGE HUGE_VAL
++#endif
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <dirent.h>
+--- a/pkgs/apps/ferret/src/benchmark/ferret-serial.c
++++ b/pkgs/apps/ferret/src/benchmark/ferret-serial.c
+@@ -19,6 +19,9 @@
+ */
+ #include <stdio.h>
+ #include <math.h>
++#ifndef HUGE /* SVID macro, gone from current glibc */
++#define HUGE HUGE_VAL
++#endif
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <dirent.h>
+--- a/pkgs/apps/ferret/src/benchmark/ferret-tbb.cpp
++++ b/pkgs/apps/ferret/src/benchmark/ferret-tbb.cpp
+@@ -20,6 +20,9 @@
+ */
+ #include <stdio.h>
+ #include <math.h>
++#ifndef HUGE /* SVID macro, gone from current glibc */
++#define HUGE HUGE_VAL
++#endif
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <dirent.h>
