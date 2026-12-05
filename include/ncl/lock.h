@@ -68,9 +68,8 @@
  * Ablation (cfg.no_submutex): no local submutex; the global algorithm is sized
  * for every thread and each thread is its own participant (§6.4). Not
  * supported for SERVER/FASTSRV (design: they would need per-thread queues).
- * Correct only with all nodes on one host (host coherence): across hosts, two
- * participants on one host break the base algorithms' causality (design.md §1,
- * "Multi-copy atomicity at the device"). A cost measurement only.
+ * Correct on one host; with several participants per host on multi-host
+ * hardware its correctness is open (design.md §3.1). A cost measurement only.
  *
  * SERVER/FASTSRV start a server thread per node in ncl_node_attach. Every node
  * must call ncl_node_detach() when done: it waits until ALL nodes are done

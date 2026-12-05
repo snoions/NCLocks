@@ -319,7 +319,10 @@ The spec is in `CXL-3.1-Specification.pdf` (untracked, not for git). The cached 
 correct only if no caching agent issues *clean writebacks* of prefetched lines ("No Clean
 Writebacks" bit, spec §2.4.4); "own cache line" means the host's writeback granularity
 (may exceed 64 B). CXL.mem orders nothing across addresses (§3.3.11), so store-fence-load
-patterns rely on the host's fence waiting for write completion. Untorn aligned 8-byte words
+patterns rely on the host's fence waiting until the write is visible to every host
+(assumed: x86 promises it only within one host, and CXL separates "locally observed" from
+"observed throughout the system"; design §1, Open: a cross-host store-buffering litmus test).
+Multi-copy atomicity beyond that is not needed. Untorn aligned 8-byte words
 are guaranteed by x86 and the CXL link but only *assumed* at the device. Partial writes
 (`MemWrPtl`, byte enables) exist, but their atomicity is unspecified: packing single-writer
 lines is low risk; multi-writer lines need verification on the target device. Measured on
