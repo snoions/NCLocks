@@ -171,8 +171,11 @@
 #              MEMNODE. Needs PARSEC (default ../parsec/parsec-3.0 next to the repo) with the
 #              programs built (gcc-pthreads, scripts/parsec_patches applied) and their
 #              inputs (SPLASH-2x programs and PARSEC packages); scripts/parsec_pack.sh packs
-#              just those. APPS=splash or APPS=parsec runs one group. CSV columns from
-#              scripts/ncl_app.sh -H; compare run_s (time after the library's setup).
+#              just those. APPS=splash or APPS=parsec runs one group. Hung runs: after
+#              APP_TIMEOUT s (600) the library prints a thread dump into the kept log
+#              (apps_work/APP.SIZE.T/fail.*.log); APPS_OPTS=--check adds the mutual-exclusion
+#              check. CSV columns from scripts/ncl_app.sh -H; compare run_s (time after the
+#              library's setup).
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive, the bakery, the 16-hottest
 #              map on g1+g2 and the candidate; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
@@ -290,6 +293,8 @@ APPS=${APPS//splash/$APPS_SPLASH}
 APPS=${APPS//parsec/$APPS_PARSEC}
 APPS_SIZE=${APPS_SIZE:-simlarge}                 # phase apps: PARSEC input size
 APPS_NT=${APPS_NT:-"4x4 8x4 16x2"}               # phase apps: nodes x threads per node
+APPS_OPTS=${APPS_OPTS:-}                         # phase apps: extra library options for our locks
+                                                 # (e.g. --check: abort on a mutual-exclusion violation)
 APPS_POOL=${APPS_POOL:-131072}                   # phase apps: max mutexes (library -l;
                                                  # simlarge: dedup locks ~83k, fluidanimate ~54k)
 SKEW_NT=${SKEW_NT:-"16x3 32x2"}                  # phase skew, parts dom / phase
@@ -1245,7 +1250,7 @@ apps() {
         app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) plain
         app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) --real -n "$N" -t "$T"
         for m in phase1 local; do for a in "${A[@]}"; do
-          app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" ${CFG[$c]}
+          app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" ${CFG[$c]} $APPS_OPTS
         done; done
       done
     done

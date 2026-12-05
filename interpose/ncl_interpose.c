@@ -38,7 +38,8 @@
  * violation, checked with a process-wide occupancy count per lock; adds a coherent
  * atomic per acquisition, so not for timing). SIGUSR1 prints where every thread is
  * (acquiring which lock, in a condition wait, or in program code; with --check also
- * the holder of the awaited lock).
+ * the holder of the awaited lock; for a thread in program code, its PC, registers and
+ * backtrace, through SIGUSR2, the PC as module+offset for addr2line).
  * NCL_IP_EXE=NAME: stay inactive (real mutexes) in every executable not named
  * NAME, e.g. the shells and `timeout` of a run script that LD_PRELOAD also
  * reaches. Not with
@@ -46,9 +47,11 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -294,6 +297,7 @@ static inline int lock_of(const pthread_mutex_t *m)
 #define MAX_HELD 32
 struct tstate {
     int inited, k, node;
+    pthread_t self; /* for the dump's per-thread backtrace */
     volatile int wait_lock; /* lock being acquired (-1 none): for the SIGUSR1 dump */
     volatile int cond_lock; /* lock of a condition wait in progress (-1 none) */
     struct ncl_thread t;
@@ -349,6 +353,7 @@ static void thread_register(int k)
     ts.node = node;
     ts.wait_lock = -1;
     ts.cond_lock = -1;
+    ts.self = pthread_self();
     if (k < MAX_THREADS)
         ttab[k] = &ts;
     ts.inited = 1;
@@ -590,6 +595,8 @@ EXPORT int pthread_cond_broadcast(pthread_cond_t *c) { return cond_wake(c, 1); }
 /* ---- SIGUSR1: where every thread is (for hung runs; scripts/ncl_app.sh sends it at its
  * timeout). Not async-signal-safe (snprintf); used only on a process about to be killed. */
 
+static _Atomic int bt_done;
+
 static void dump_threads(int sig)
 {
     (void)sig;
@@ -619,7 +626,52 @@ static void dump_threads(int sig)
         len += snprintf(b + len, sizeof b - len, "\n");
         if (write(2, b, (size_t)len) < 0)
             return;
+        /* A thread in program code: where (it may spin on a program flag). One at a time,
+         * so the backtraces do not interleave. */
+        if (w < 0 && c < 0) {
+            atomic_store(&bt_done, 0);
+            if (pthread_kill(t->self, SIGUSR2) == 0)
+                for (int i = 0; i < 1000000 && !atomic_load(&bt_done); i++)
+                    ncl_cpu_relax();
+        }
     }
+}
+
+/* SIGUSR2 (sent by the dump): this thread's interrupted PC (module + offset, for
+ * addr2line) and backtrace. */
+static void dump_self(int sig, siginfo_t *si, void *uc)
+{
+    (void)sig, (void)si;
+    char b[512];
+    int len;
+#if defined(__x86_64__)
+    const greg_t *g = ((ucontext_t *)uc)->uc_mcontext.gregs;
+    void *pc = (void *)g[REG_RIP];
+    Dl_info di;
+    if (dladdr(pc, &di) && di.dli_fname)
+        len = snprintf(b, sizeof b, "    pc %s+0x%lx", di.dli_fname,
+                       (unsigned long)((char *)pc - (char *)di.dli_fbase));
+    else
+        len = snprintf(b, sizeof b, "    pc %p", pc);
+    static const struct { int r; const char *n; } R[] = {
+        {REG_RAX, "rax"}, {REG_RBX, "rbx"}, {REG_RCX, "rcx"}, {REG_RDX, "rdx"},
+        {REG_RSI, "rsi"}, {REG_RDI, "rdi"}, {REG_RBP, "rbp"}, {REG_R8, "r8"},
+        {REG_R9, "r9"},   {REG_R10, "r10"}, {REG_R11, "r11"}, {REG_R12, "r12"},
+        {REG_R13, "r13"}, {REG_R14, "r14"}, {REG_R15, "r15"}};
+    for (unsigned i = 0; i < sizeof R / sizeof R[0] && len < (int)sizeof b - 32; i++)
+        len += snprintf(b + len, sizeof b - len, " %s=%llx", R[i].n, (unsigned long long)g[R[i].r]);
+    len += snprintf(b + len, sizeof b - len, "\n");
+#else
+    (void)uc;
+    len = snprintf(b, sizeof b, "    backtrace:\n");
+#endif
+    if (write(2, b, (size_t)len) < 0) {
+        atomic_store(&bt_done, 1);
+        return;
+    }
+    void *f[24];
+    backtrace_symbols_fd(f, backtrace(f, 24), 2);
+    atomic_store(&bt_done, 1);
 }
 
 /* ---- setup and report ----------------------------------------------------------- */
@@ -670,6 +722,15 @@ __attribute__((constructor)) static void ncl_ip_init(void)
             fatal("out of memory");
     }
     signal(SIGUSR1, dump_threads);
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = dump_self;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigaction(SIGUSR2, &sa, NULL);
+        void *f[2];
+        backtrace(f, 2); /* loads the unwinder now, not in the signal handler */
+    }
     char rb[64] = "-";
     if (cfg.alg == NCL_ALG_REACTIVE)
         ncl_react_describe(rb, sizeof rb);
