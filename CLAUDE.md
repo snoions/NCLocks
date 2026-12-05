@@ -234,7 +234,9 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   `APPS_NT`, `APPS_POOL`). PARSEC 3.0 (with SPLASH-2x, sim and native inputs) is in
   /scratch/simon/CXL/parsec (env `PARSEC`, default `../parsec/parsec-3.0` next to the repo);
   apply `scripts/parsec_patches/*.patch` (`patch -p1` in parsec-3.0; for GCC 9 / current
-  glibc: fmm `gets`, ferret `HUGE`, canneal's missing return, bodytrack/facesim C++98, x264
+  glibc: fmm `gets`, fmm's tree-merge race (`fmm-remove-race`: `RemoveBoxFromGrid` removed a
+  box another thread had turned into a parent, orphaning its children: rare hangs in
+  `SetColleagues`, more frequent with slower locks), ferret `HUGE`, canneal's missing return, bodytrack/facesim C++98, x264
   `-no-pie`, OpenSSL docs), then `bin/parsecmgmt -a build -p splash2x.APP|parsec.APP -c
   gcc-pthreads`. facesim and x264 still crash without the library; PARSEC's raytrace needs
   the X11 headers for Mesa. `scripts/parsec_pack.sh SIZE OUT.tar.gz splash|parsec|APP...`

@@ -1,0 +1,25 @@
+--- a/ext/splash2x/apps/fmm/src/construct_grid.C
++++ b/ext/splash2x/apps/fmm/src/construct_grid.C
+@@ -774,7 +774,12 @@
+ 
+    if (pb == NULL) {
+       LOCK(G_Memory->single_lock);
+-      if (Grid == b) {
++      /* NCLocks patch: callers checked b->type == CHILDLESS without the lock; another
++	 thread may have removed b, subdivided it into a PARENT and reinserted it since.
++	 Removing a PARENT orphans its children (their parent pointers stay), and
++	 SetColleagues then waits forever on a flag no one sets. Only remove leaves; on
++	 failure the callers retry with the current box. */
++      if (Grid == b && b->type == CHILDLESS) {
+ 	 Grid = NULL;
+ 	 success = TRUE;
+       }
+@@ -784,7 +789,7 @@
+    }
+    else {
+       ALOCK(G_Memory->lock_array, pb->particle_lock_index);
+-      if (pb->children[b->child_num] == b) {
++      if (pb->children[b->child_num] == b && b->type == CHILDLESS) {
+ 	 pb->children[b->child_num] = NULL;
+ 	 b->parent = NULL;
+ 	 pb->num_children -= 1;
