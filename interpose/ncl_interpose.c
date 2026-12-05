@@ -36,7 +36,8 @@
  * (baseline: every mutex stays a real pthread mutex, threads are mapped and
  * pinned as above; no shared region), --check (debug: abort on a mutual-exclusion
  * violation, checked with a process-wide occupancy count per lock; adds a coherent
- * atomic per acquisition, so not for timing). SIGUSR1 prints where every thread is
+ * atomic per acquisition, so not for timing; --check-plain: the holder word only, with
+ * plain loads and stores, so it adds no fence or locked instruction). SIGUSR1 prints where every thread is
  * (acquiring which lock, in a condition wait, or in program code; with --check also
  * the holder of the awaited lock; for a thread in program code, its PC, registers and
  * backtrace, through SIGUSR2, the PC as module+offset for addr2line).
@@ -182,6 +183,7 @@ static int parse_opts(const char *s)
         else if (!strcmp(o, "--nopin")) pin = 0;
         else if (!strcmp(o, "--real")) real_mode = 1;
         else if (!strcmp(o, "--check")) check = 1;
+        else if (!strcmp(o, "--check-plain")) check = 2;
         else if (!strcmp(o, "--stats")) { ARG(); stats_path = strdup(a); }
         else {
             fprintf(stderr, "ncl_interpose: unknown option %s\n", o);
@@ -316,6 +318,18 @@ static void check_enter(int x, int k)
 {
     if (!check)
         return;
+    if (check == 2) {
+        /* plain: no locked instruction, no fence (plain movs; the program's own ordering
+         * is left as it is). Detects an overlap seen at entry or at exit. */
+        int h = atomic_load_explicit(&holder[x], memory_order_relaxed);
+        if (h != 0) {
+            fprintf(stderr, "ncl_interpose: MUTUAL EXCLUSION VIOLATED (plain check): lock %d "
+                            "entered by thread %d while held by thread %d\n", x, k, h - 1);
+            abort();
+        }
+        atomic_store_explicit(&holder[x], k + 1, memory_order_relaxed);
+        return;
+    }
     int o = atomic_fetch_add_explicit(&occ[x], 1, memory_order_acq_rel);
     if (o != 0) {
         fprintf(stderr, "ncl_interpose: MUTUAL EXCLUSION VIOLATED: lock %d entered by thread %d "
@@ -326,10 +340,20 @@ static void check_enter(int x, int k)
     atomic_store_explicit(&holder[x], k + 1, memory_order_relaxed);
 }
 
-static void check_leave(int x)
+static void check_leave(int x, int k)
 {
     if (!check)
         return;
+    if (check == 2) {
+        int h = atomic_load_explicit(&holder[x], memory_order_relaxed);
+        if (h != k + 1) {
+            fprintf(stderr, "ncl_interpose: MUTUAL EXCLUSION VIOLATED (plain check): lock %d "
+                            "released by thread %d but holder is thread %d\n", x, k, h - 1);
+            abort();
+        }
+        atomic_store_explicit(&holder[x], 0, memory_order_relaxed);
+        return;
+    }
     atomic_store_explicit(&holder[x], 0, memory_order_relaxed);
     atomic_fetch_sub_explicit(&occ[x], 1, memory_order_acq_rel);
 }
@@ -505,7 +529,7 @@ EXPORT int pthread_mutex_unlock(pthread_mutex_t *m)
     if (x < 0)
         return real_mutex_unlock(m);
     struct tstate *s = me();
-    check_leave(x);
+    check_leave(x, s->k);
     ncl_release(x, NULL, 0);
     q_put(s, x);
     return 0;
@@ -555,7 +579,7 @@ static int cond_wait_common(pthread_cond_t *c, pthread_mutex_t *m, const struct 
      * association and takes aux, which we hold until we are waiting. */
     atomic_store_explicit(&cond_entry(c, 1)->idx, x + 1, memory_order_release);
     real_mutex_lock(&aux[x]);
-    check_leave(x);
+    check_leave(x, s->k);
     ncl_release(x, NULL, 0);
     q_put(s, x);
     s->cond_lock = x;
@@ -741,7 +765,7 @@ __attribute__((constructor)) static void ncl_ip_init(void)
             ncl_alg_name(cfg.alg), rb, ncl_backend_name(cfg.backend), ncl_mode_name(cfg.mode),
             cfg.nnodes, map_rr ? "rr" : "block", map_T, pool,
             (double)ncl_lines_per_lock() * NCL_CACHELINE * pool / 1e6, pin ? ncl_cpus_describe() : "no",
-            check ? " check=on" : "",
+            check == 2 ? " check=plain" : check ? " check=on" : "",
             ncl_mem_describe());
     thread_register(atomic_fetch_add(&next_k, 1)); /* the main thread: k = 0 */
     t_ready = mono_s();
