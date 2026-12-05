@@ -137,8 +137,9 @@ struct ncl_base {
     uint64_t rx_lsum;  /* REACTIVE, holder, ncl_react_bak_lat: sum of their log2 times (1/256) */
     unsigned rx_lkeep; /* REACTIVE, holder, ncl_react_reprobe: +l windows in a row that kept
                           the mode */
-    unsigned rx_lgap;  /* REACTIVE, holder, ncl_react_reprobe: windows before the next
-                          re-probe (0 = ncl_react_reprobe) */
+    unsigned rx_lgap;  /* REACTIVE, holder, ncl_react_reprobe: the lock's re-probe gap
+                          (windows) as last read from word 1 of `mode` (0 = not read:
+                          ncl_react_reprobe) */
     int rx_lprobe;     /* REACTIVE, holder, ncl_react_reprobe: 1 = in a re-probe, its first
                           +l window not yet evaluated */
     unsigned rx_n;     /* REACTIVE, holder: global acquisitions in the current mode */
@@ -232,6 +233,7 @@ struct ncl_base_stats {
     uint64_t react_l_to_bak;  /* REACTIVE +l: switches tournament -> bakery */
     uint64_t react_l_to_tour; /* REACTIVE +l: switches bakery -> tournament */
     uint64_t react_l_reprobes; /* REACTIVE +e: switches to the other mode to re-measure it */
+    uint64_t react_l_lost;     /* REACTIVE +e: re-probes whose mode lost (the lock's gap doubled) */
     uint64_t react_probe_up;  /* REACTIVE: bakery -> tournament on the contention count (no +l
                                  reference for the tournament yet, or without +l) */
     uint64_t react_mode_acqs[3]; /* REACTIVE: global acquisitions completed per mode
@@ -424,8 +426,13 @@ extern unsigned ncl_react_bak_lat; /* F; 0 = off; default 110 */
  * the few acquisitions before a switch, 4.6 us when re-measured; the flat bakery 1.4-1.9x
  * faster). After G +l windows in a row that kept the mode, a node switches to the other
  * mode and forgets this lock's time for it, so the next window measures it afresh. A
- * re-probe whose first window switches back doubles this node's G for the lock (up to
- * 1024); one that stays resets it. Timing only; NOT model-checked. */
+ * re-probe is judged on its first 16 acquisitions (not a full window); if it switches back
+ * (or another node does first) the lock's gap doubles (up to 1024 windows), if it stays it
+ * resets to G. The gap is per lock, not per node: its exponent is word 1 of the `mode` line,
+ * written only by the lock's holder, re-read by a node when its own count reaches its last
+ * view of the gap, and a mode change resets every node's count (robust 2026-12-05: with
+ * per-node gaps, 16 nodes each probing at G = 8 kept tournament-best locks 8-12% of the
+ * time in the bakery, up to 25% slower). Timing only; NOT model-checked. */
 extern unsigned ncl_react_reprobe; /* G; 0 = off */
 /* With ncl_react_bak, suffix "+f[N]" (N 2..ncl_react_bak, default 8): on locks with <= N
  * participants the bakery is the bottom mode: a Lamport-mode acquisition switches to the

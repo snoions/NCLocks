@@ -1244,6 +1244,15 @@ unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
 int ncl_react_bak = 16;
 unsigned ncl_react_bak_lat = 110;
 unsigned ncl_react_reprobe = 0;
+/* +e: the re-probe's judging window (acquisitions) and the gap's cap (windows). */
+#define RX_PROBE_WIN 16u
+#define RX_GAP_MAX 1024u
+/* The re-probe gap for the lock's exponent e (word 1 of its `mode` line). */
+static unsigned rx_gap(uint64_t e)
+{
+    uint64_t g = (uint64_t)ncl_react_reprobe << (e > 10 ? 10 : e);
+    return g > RX_GAP_MAX ? RX_GAP_MAX : (unsigned)g;
+}
 int ncl_react_bak_floor = 8;
 static uint64_t rx_lg(uint64_t ns)
 {
@@ -1510,6 +1519,16 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         b->rx_ln = 0;
         b->rx_lsum = 0;
         b->rx_lkeep = 0;
+        b->rx_lgap = 0; /* re-read the lock's gap when next due */
+        if (b->rx_lprobe) {
+            /* Another node switched back before our probe's window ended: the probed
+             * mode lost. We hold the lock: double its gap. */
+            uint64_t e = ncl_uc_load_w(b->mode, 1);
+            if (rx_gap(e) < RX_GAP_MAX)
+                ncl_uc_store_w(b->mode, 1, e + 1);
+            b->rx_lprobe = 0;
+            NCL_STAT(st->react_l_lost++);
+        }
         b->rx_n = 0;
         b->rx_lastm = m;
     }
@@ -1538,24 +1557,41 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
                                      : atomic_load_explicit(&b->rxn->lens[o], memory_order_relaxed);
         lat_sw = ref ? 0 : -1;
         b->rx_lsum += rx_lg(dt);
-        if (++b->rx_ln >= ncl_react_dwell) {
+        /* A re-probe is judged on a short first window: a lost probe holds the whole lock
+         * in the slower mode until the prober decides (robust 2026-12-05: with a full
+         * window, 8-12% of a tournament-best lock's acquisitions ran in the bakery). */
+        const unsigned win = b->rx_lprobe && RX_PROBE_WIN < ncl_react_dwell ? RX_PROBE_WIN
+                                                                           : ncl_react_dwell;
+        if (++b->rx_ln >= win) {
             /* geometric mean >= F% of ref: mean log2 >= log2(ref) + log2(F / 100) */
             if (ref) {
                 lat_sw = b->rx_lsum >= (ref + rx_lg(ncl_react_bak_lat * 256 / 100) - 256 * 8) * b->rx_ln;
                 NCL_STAT(st->react_l_evals++);
                 if (ncl_react_reprobe) {
-                    unsigned gap = b->rx_lgap ? b->rx_lgap : ncl_react_reprobe;
                     if (b->rx_lprobe) {
-                        /* A re-probe's first window: did the probed mode lose? */
-                        b->rx_lgap = lat_sw ? (gap * 2 > 1024 ? 1024 : gap * 2) : 0;
+                        /* A re-probe's first window: did the probed mode lose? The lock's
+                         * gap exponent (word 1 of `mode`; we hold the lock, so we are its
+                         * only writer) doubles the gap for every node, or resets it. */
+                        uint64_t e = ncl_uc_load_w(b->mode, 1);
+                        uint64_t ne = lat_sw ? (rx_gap(e) < RX_GAP_MAX ? e + 1 : e) : 0;
+                        if (ne != e)
+                            ncl_uc_store_w(b->mode, 1, ne);
+                        b->rx_lgap = rx_gap(ne);
                         b->rx_lprobe = 0;
-                    } else if (!lat_sw && ++b->rx_lkeep >= gap) {
-                        /* Re-measure the other mode: forget its time, switch to it. */
-                        lat_sw = 2;
-                        b->rx_lens[o] = 0;
-                        b->rx_lprobe = 1;
+                        if (lat_sw)
+                            NCL_STAT(st->react_l_lost++);
+                    } else if (!lat_sw && ++b->rx_lkeep >= (b->rx_lgap ? b->rx_lgap : ncl_react_reprobe)) {
+                        /* Due by our last view of the lock's gap: re-read it (another
+                         * node's lost probe may have doubled it). */
+                        b->rx_lgap = rx_gap(ncl_uc_load_w(b->mode, 1));
+                        if (b->rx_lkeep >= b->rx_lgap) {
+                            /* Re-measure the other mode: forget its time, switch to it. */
+                            lat_sw = 2;
+                            b->rx_lens[o] = 0;
+                            b->rx_lprobe = 1;
+                        }
                     }
-                    if (lat_sw)
+                    if (lat_sw > 0)
                         b->rx_lkeep = 0;
                 }
             }

@@ -2139,3 +2139,107 @@ completed are valid (the race, once it fires, hangs).
 - **Unpinned (`plain`) differs from `--real` by 0.7-1.85x**, by program (radiosity faster
   unpinned, water slower): the thread placement matters as much as the lock in some programs,
   which is why the baseline is `--real` with the same placement.
+
+## Phase 1 gap with a dominant node: the `+e` re-probe (`domp1`, 2026-12-03 23:47 and 2026-12-05 07:47)
+
+Gap 1 of the skew sweep, isolated: one lock, Phase 1, a dominant node (closed loop) and
+Poisson background traffic from the others (0-200k req/s in total), 16x3 and 32x2, 2 s per run,
+cf + clwb, 2 reps. Variants: flat bakery, tournament, reactive default
+(`12:4:64+t128:75+b16+k16+l110+f8`), with the re-probe `+e8`, and `+k32+e8` (bakery mode up to
+32 nodes).
+
+**Cause (first run, `results/cxl_20261203_2347`, without `+e`).** The `+l` rule compares each
+mode's geometric-mean acquisition time, and a mode's time is only measured while the lock is in
+it. A lock that left the bakery on a bad burst kept a stale bakery time of 70-150 us, against
+4.6 us when measured again, and never went back. Without `+l` it flapped and was worse. At
+32x2 the bakery mode is off in the default; `+k32` gave 192-199k against 104k at 30k background.
+
+**With `+e8`** (`results/cxl_20261205_0747/domp1.csv`; after 8 `+l` windows that kept the mode,
+switch to the other one with its time forgotten; a lost probe doubles the gap, up to 1024).
+Dominant node, k acquisitions/s (median of 2):
+
+| NT | bg | bakery | tournament | default | +e8 | +k32+e8 |
+|---|---|---|---|---|---|---|
+| 16x3 | 0 | **292** | 130 | 247 | 266 | 257 |
+| 16x3 | 30k | **272** | 121 | 257 | 249 | 249 |
+| 16x3 | 100k | **195** | 112 | 156 | 184 | 189 |
+| 16x3 | 200k | 62 | 89 | 89 | **91** | 86 |
+| 32x2 | 0 | 223 | 109 | 255 | **269** | 268 |
+| 32x2 | 30k | **200** | 105 | 105 | 104 | 197 |
+| 32x2 | 100k | **166** | 96 | 94 | 92 | 155 |
+| 32x2 | 200k | **88** | 78 | 76 | 74 | 76 |
+
+- **16x3, 100k (the gap):** the default spends 32-44% of acquisitions in tournament mode (156k);
+  `+e8` re-probes the bakery 4 times per run, stays there 95% of the time and reaches 184k
+  (0.94 of the bakery).
+- **32x2, 30k / 100k:** `+e8` alone cannot help (the bakery mode is off at 32 nodes); `+k32+e8`
+  reaches 197k / 155k (0.98 / 0.93 of the bakery), 96-99% in bakery mode.
+- **200k background, where the bakery is the slower mode** (15-18 us per acquisition against
+  8-11 us in the tournament): throughput is unchanged (0.98-1.02 of the tournament), but the
+  probes raise the background p99: 59 us against 39 us (16x3, `+e8`), 76 us against 38 us (32x2,
+  `+k32+e8`). At 32x2 `+k32+e8` re-probes ~100 times per run and spends 36% in bakery mode: the
+  doubling backoff does not keep it away for long. The default never re-probes (0).
+- **No background:** reactive is 0.88-0.91 of the bakery at 16x3 and beats it at 32x2 (269 vs
+  223k); no re-probes happen.
+- Against the best variant per row: default 0.53-0.98, `+e8` 0.52-1.00 (low at 32x2 30k /
+  100k), `+k32+e8` 0.86-1.00.
+
+**Status:** `+e8` closes the gap at up to 16 nodes, but in the wide grids (next section) its
+per-node probe schedule cost up to 25% where the tournament is best, and `+k32` cost up to 35% at
+32 nodes. The re-probe was changed (per-lock gap, short judging window) and needs this phase
+and the wide grids again. Not model-checked.
+
+
+## Wide grids with the `+e8` re-probe (`robust`, `kvrobust`, 2026-12-05 08:12 and 18:56)
+
+`results/cxl_20261205_0812/` (`REACT_BEST=12:4:64+t128:75+b16+k32+l110+e8+f8`) and
+`results/cxl_20261205_1856/` (`...+k16+l110+e8+f8`): cf + clwb, CXL node 2, 2 reps (1 s), 1346 +
+414 runs each (plus `react3` / `kvreact3`, which do not use `REACT_BEST`), KV checks clean (0
+errors). Compared with 2026-12-03 09:04 (the default `+k16+l110+f8`). The fixed locks reproduce:
+the best fixed lock per cell is at a median of 1.00 (0.92-1.01) of 09:04, so the differences
+are the policy's. Metric: plain reactive against the best fixed lock (Lamport, tournament, flat
+bakery, bakery tree), min / median:
+
+| | default (09:04) | +k16+e8 | +k32+e8 |
+|---|---|---|---|
+| microbench, all cells | 0.69 / 0.99, 4 cells < 0.9 | 0.72 / 0.98, 9 cells | 0.67 / 0.98, 19 cells |
+| microbench, all nodes busy, 16x3 | 0.95 / 0.98 | 0.72 / 0.94 | 0.71 / 0.92 |
+| microbench, all nodes busy, 32x2 | 0.95 / 0.98 | 0.95 / 0.98 | 0.67 / 0.82 |
+| KV 16x3 | 0.92 / 1.00 | 0.78 / 0.95 | 0.78 / 0.95 |
+| KV 32x2 | 0.79 / 1.01 | 0.80 / 1.01 | 0.65 / 1.01 |
+
+- **`+e8` loses where the tournament is clearly best** (all nodes busy, 1-4 locks; KV Zipf at
+  16x3, whose hot stripes run as tournament locks). Reactive throughput against the default:
+  16x3 P1 L=4 1180k vs 1566k (0.75), 8x3 P1 L=4 0.83, 16x3 2a L=4 0.91, 16x3 P1 L=1 0.92; KV
+  16x3 Zipf (A and B, L=64 and 1024) 0.76-0.79. The default runs these locks in bakery mode for
+  0.1-1.2% of acquisitions, `+e8` for 8-12%, and the bakery is up to 4x slower there (16x3 P1
+  L=4: 61 us vs 14 us per acquisition).
+- **Cause: the probe schedule was per node, the mode is per lock.** Each node kept its own
+  window count and gap for the lock, and a lost probe doubled only the prober's gap, so 16 nodes
+  each probed at G = 8; every probe held the whole lock in the slow mode for the prober's full
+  64-acquisition window (~1000 lock acquisitions at 16 contending nodes). 16x3 P1 L=4: 135
+  probes per run (1 s runs give each node ~240 windows per lock, so no node's backoff got far).
+- **`+k32` (bakery mode at 32 nodes):** all-busy 32x2 cells 0.67-0.85 and KV 32x2 Zipf L=1024
+  0.65-0.68 (bakery share 10-27%; the flat bakery is bandwidth-bound there). It wins at 32x2
+  near2 (2 of 32 nodes on 1 lock): 1.6-1.9x the best fixed lock (512k vs the tournament's
+  225k, P1 and 2a): the bakery suits few active nodes even when N is large, which points to
+  limiting the bakery mode on active nodes instead of N. `+k32` was not run without `+e8`, so
+  the two costs are not separated.
+- **react+g2** (also `REACT_BEST`) shows the same: against the best other variant, min /
+  median and cells below 0.9: 0.69 / 0.96, 15 cells (`+k16+e8`) and 0.66 / 0.95, 31 cells
+  (`+k32+e8`) against 0.74 / 0.97, 7 cells at 09:04 (microbench).
+
+**Change (after these runs, not yet measured on CXL).**
+- The re-probe gap is per lock: its exponent is word 1 of the lock's `mode` line, written only
+  by the holder (a probe's judge). A node re-reads it when its own count of kept windows
+  reaches its last view of the gap, and every mode change resets all nodes' counts, so the lock
+  probes about once per gap of the busiest node's windows.
+- A probe is judged on its first 16 acquisitions instead of a full 64-acquisition window, and
+  a probe that another node ends first (by switching back) also counts as lost. The CSV column
+  `react_l_lost` counts lost probes.
+- Dev box (cached-flush, 8x1 P1, 2 s; not CXL): with `+e8` the bakery share of
+  tournament-best locks is 0.06% (L=1) and 0.36% (L=4), against 0.02% for the default; 60 of 67
+  probes lost.
+- Next: `domp1` (does it still close the gap?) and `robust` / `kvrobust` with
+  `REACT_BEST=12:4:64+t128:75+b16+k16+l110+e8+f8`. The default stays `+k16+l110+f8`. Not
+  model-checked.

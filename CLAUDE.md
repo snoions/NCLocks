@@ -174,9 +174,12 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   §4f); with `+k`: `+l[F]` switches bakery <-> tournament on the geometric mean
   acquisition time (>= F% of the other mode's, 110), `+f[N]` makes the bakery the bottom
   mode on locks with <= N participants (8); `+e[G]` (with +l, not in the default yet): after G +l windows
-  that kept the mode, re-probe the other mode with its time forgotten (backoff x2 per lost
-  probe, up to 1024); without it a lock that left the bakery on a bad burst never measures it
-  again (CXL domp1 2026-12-03 23:47, sweep phase `domp1`, CSV column `react_l_reprobes`); ctests `stress_reactive_bak*`, sweep phases
+  that kept the mode, re-probe the other mode with its time forgotten, judged on its first 16
+  acquisitions; the gap is per lock (exponent in word 1 of the `mode` line, written by the
+  holder; x2 per lost probe, up to 1024, reset by a won one; per-node gaps made 16 nodes probe
+  8-12% of the time, robust 2026-12-05); without it a lock that left the bakery on a bad burst
+  never measures it again (CXL domp1 2026-12-03 23:47, sweep phase `domp1`, CSV columns
+  `react_l_reprobes`, `react_l_lost`); ctests `stress_reactive_bak*`, sweep phases
   `react3`, `kvreact3` (base `REACT3_BASE`, without the bakery mode), CSV columns
   `react_tour_frac`, `react_bak_frac`, KV `bakery_acq_frac`; sweep phases `reactup`,
   `kvreactup`; default `12:4:64+t128:75+b16+k16+l110+f8` in the library and in sweeps
