@@ -97,6 +97,7 @@ else
 fi
 [ -n "$A" ] || { echo "ncl_app: no arguments for $APP $SIZE" >&2; exit 2; }
 
+mkdir -p "$WORK" && WORK=$(cd "$WORK" && pwd) || exit 2 # absolute: the run cds into RUN
 RUN=$WORK/$APP.$SIZE.$NT
 if [ ! -e "$RUN/.ready" ]; then
   mkdir -p "$RUN"
