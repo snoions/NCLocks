@@ -13,7 +13,9 @@
 # native). NCL_OPTS: "plain" (no library: unpinned real mutexes), or the library's
 # options, e.g. "--real -n 4 -t 4" (real mutexes, same thread placement) or "-a reactive
 # -b cached-flush -M local -n 4 -t 4 --mem-node 2". WORKDIR/APP.SIZE.THREADS holds the
-# unpacked input (made once). The program must exit 0 within APP_TIMEOUT (600 s).
+# unpacked input (made once). The program must exit 0 within APP_TIMEOUT (600 s); a hung
+# run gets SIGUSR1 first (the library's thread dump, in the log), then SIGKILL (rc 124).
+# Failed runs' logs are kept as WORKDIR/APP.SIZE.THREADS/fail.*.log.
 # Environment: PARSEC (default ../parsec/parsec-3.0 next to this repo), NCL_LIB
 # (default build/libncl_interpose.so), NUMA (a command prefix, e.g. "numactl
 # --cpunodebind=0 --membind=0").
@@ -111,13 +113,36 @@ cd "$RUN" || exit 2
 STATS=$(mktemp)
 LOG=$RUN/last.log
 t0=$(date +%s.%N)
+# The program runs in the background (every wrapper execs, so $! is its pid); a watchdog
+# kills it after APP_TIMEOUT s, first sending SIGUSR1 so the library prints where every
+# thread is (rc 124, as timeout(1) would give).
 if [ "$OPTS" = plain ]; then
-  timeout "$APP_TIMEOUT" ${NUMA:-} bash -c "exec $BIN $A" >"$LOG" 2>&1
+  ${NUMA:-} bash -c "exec $BIN $A" >"$LOG" 2>&1 &
 else
-  timeout "$APP_TIMEOUT" ${NUMA:-} env LD_PRELOAD="$NCL_LIB" NCL_IP_EXE="$APP" \
-    NCL_OPTS="$OPTS --stats $STATS" bash -c "exec $BIN $A" >"$LOG" 2>&1
+  ${NUMA:-} env LD_PRELOAD="$NCL_LIB" NCL_IP_EXE="$APP" \
+    NCL_OPTS="$OPTS --stats $STATS" bash -c "exec $BIN $A" >"$LOG" 2>&1 &
 fi
+pid=$!
+HUNG=$RUN/.hung.$$
+rm -f "$HUNG"
+(
+  for ((s = 0; s < APP_TIMEOUT; s++)); do
+    sleep 1
+    kill -0 "$pid" 2>/dev/null || exit 0
+  done
+  touch "$HUNG"
+  [ "$OPTS" = plain ] || { kill -USR1 "$pid" 2>/dev/null; sleep 2; }
+  kill -KILL "$pid" 2>/dev/null
+) &
+wd=$!
+wait "$pid"
 rc=$?
+kill "$wd" 2>/dev/null
+wait "$wd" 2>/dev/null
+if [ -e "$HUNG" ]; then
+  rc=124
+  rm -f "$HUNG"
+fi
 t1=$(date +%s.%N)
 secs=$(echo "$t1 - $t0" | bc)
 # The report's key=value fields, in FIELDS order ("" if absent).
@@ -129,4 +154,9 @@ for k in $FIELDS; do
   vals="$vals,$v"
 done
 echo "$APP,$SIZE,$NT,\"$OPTS\",$secs,$rc$vals"
-[ $rc -eq 0 ] || echo "ncl_app: $APP exited $rc (log $LOG)" >&2
+if [ $rc -ne 0 ]; then
+  # Keep the failed run's log: later runs of this program overwrite last.log.
+  KEEP=$RUN/fail.$(date +%Y%m%d_%H%M%S).$$.log
+  { echo "# rc=$rc opts=$OPTS"; cat "$LOG"; } >"$KEEP"
+  echo "ncl_app: $APP exited $rc (log $KEEP)" >&2
+fi

@@ -94,6 +94,14 @@ add_test(NAME ip_cached-flush_n8_many_threads
 add_test(NAME ip_uc_reactive_local
   COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b uc -M local -n 4 -t 2 -l 512 --nopin"
           $<TARGET_FILE:ncl_ip_test> 8 5000 16 5000)
+# --check (mutual-exclusion check in the library) on every algorithm the apps sweep uses.
+foreach(alg lamport tournament bakery reactive)
+  add_test(NAME ip_cached-flush_check_${alg}
+    COMMAND ${IP_RUN} "NCL_OPTS=-a ${alg} -b cached-flush -M local -n 4 -t 3 -l 512 --nopin --check"
+            $<TARGET_FILE:ncl_ip_test> 12 5000 32 5000)
+  set_tests_properties(ip_cached-flush_check_${alg} PROPERTIES
+    PASS_REGULAR_EXPRESSION "check=on(.|\n)*-> PASS" FAIL_REGULAR_EXPRESSION "VIOLATED")
+endforeach()
 set_tests_properties(ip_cached-flush_react_g2_local ip_cached-flush_n8_many_threads ip_uc_reactive_local
   PROPERTIES PASS_REGULAR_EXPRESSION "PASS")
 set_tests_properties(ip_uc_reactive_local PROPERTIES RESOURCE_LOCK ncl_uc_device

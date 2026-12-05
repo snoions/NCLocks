@@ -34,7 +34,11 @@
  * --hot K, --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
  * --nopin, --stats FILE (append the report there instead of stderr), --real
  * (baseline: every mutex stays a real pthread mutex, threads are mapped and
- * pinned as above; no shared region).
+ * pinned as above; no shared region), --check (debug: abort on a mutual-exclusion
+ * violation, checked with a process-wide occupancy count per lock; adds a coherent
+ * atomic per acquisition, so not for timing). SIGUSR1 prints where every thread is
+ * (acquiring which lock, in a condition wait, or in program code; with --check also
+ * the holder of the awaited lock).
  * NCL_IP_EXE=NAME: stay inactive (real mutexes) in every executable not named
  * NAME, e.g. the shells and `timeout` of a run script that LD_PRELOAD also
  * reaches. Not with
@@ -44,6 +48,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,7 +113,7 @@ static void fatal(const char *msg)
 /* ---- configuration -------------------------------------------------------- */
 
 static struct ncl_sys_cfg cfg;
-static int pool = 16384, map_T = 1, map_rr = 0, pin = 1, real_mode = 0;
+static int pool = 16384, map_T = 1, map_rr = 0, pin = 1, real_mode = 0, check = 0;
 static const char *stats_path;
 static _Atomic int ready;
 static double t_start, t_ready; /* constructor entry, end of setup (CLOCK_MONOTONIC s) */
@@ -173,6 +178,7 @@ static int parse_opts(const char *s)
         }
         else if (!strcmp(o, "--nopin")) pin = 0;
         else if (!strcmp(o, "--real")) real_mode = 1;
+        else if (!strcmp(o, "--check")) check = 1;
         else if (!strcmp(o, "--stats")) { ARG(); stats_path = strdup(a); }
         else {
             fprintf(stderr, "ncl_interpose: unknown option %s\n", o);
@@ -287,12 +293,42 @@ static inline int lock_of(const pthread_mutex_t *m)
 
 #define MAX_HELD 32
 struct tstate {
-    int inited, k;
+    int inited, k, node;
+    volatile int wait_lock; /* lock being acquired (-1 none): for the SIGUSR1 dump */
+    volatile int cond_lock; /* lock of a condition wait in progress (-1 none) */
     struct ncl_thread t;
     int held_lock[MAX_HELD]; /* lock held with qn[i], or -1 */
     struct ncl_qnode qn[MAX_HELD];
 };
 static TLS struct tstate ts;
+#define MAX_THREADS 4096
+static struct tstate *ttab[MAX_THREADS]; /* by creation index k: the SIGUSR1 dump */
+
+/* --check: a mutual-exclusion check across all nodes (they share this process):
+ * occupancy per lock, and its holder (thread k + 1, 0 = none) for the dump. */
+static _Atomic int *occ, *holder;
+
+static void check_enter(int x, int k)
+{
+    if (!check)
+        return;
+    int o = atomic_fetch_add_explicit(&occ[x], 1, memory_order_acq_rel);
+    if (o != 0) {
+        fprintf(stderr, "ncl_interpose: MUTUAL EXCLUSION VIOLATED: lock %d entered by thread %d "
+                        "while held (occupancy %d, holder thread %d)\n",
+                x, k, o + 1, atomic_load(&holder[x]) - 1);
+        abort();
+    }
+    atomic_store_explicit(&holder[x], k + 1, memory_order_relaxed);
+}
+
+static void check_leave(int x)
+{
+    if (!check)
+        return;
+    atomic_store_explicit(&holder[x], 0, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&occ[x], 1, memory_order_acq_rel);
+}
 static _Atomic int next_k, node_threads[NCL_MAX_NODES];
 static _Atomic uint64_t n_try_busy, n_try_ok, n_timedlock, n_cond_waits, n_foreign_unlock;
 
@@ -310,6 +346,11 @@ static void thread_register(int k)
     if (pin)
         ncl_pin_self(ncl_cpu_slot(k));
     ts.k = k;
+    ts.node = node;
+    ts.wait_lock = -1;
+    ts.cond_lock = -1;
+    if (k < MAX_THREADS)
+        ttab[k] = &ts;
     ts.inited = 1;
 }
 
@@ -410,7 +451,10 @@ EXPORT int pthread_mutex_lock(pthread_mutex_t *m)
     if (x < 0)
         return real_mutex_lock(m);
     struct tstate *s = me();
+    s->wait_lock = x;
     ncl_acquire_q(&s->t, x, q_take(s, x));
+    s->wait_lock = -1;
+    check_enter(x, s->k);
     return 0;
 }
 
@@ -421,7 +465,11 @@ EXPORT int pthread_mutex_trylock(pthread_mutex_t *m)
     if (x < 0)
         return real_mutex_trylock(m);
     struct tstate *s = me();
-    if (ncl_try_acquire_q(&s->t, x, q_take(s, x))) {
+    s->wait_lock = x;
+    const int got = ncl_try_acquire_q(&s->t, x, q_take(s, x));
+    s->wait_lock = -1;
+    if (got) {
+        check_enter(x, s->k);
         atomic_fetch_add_explicit(&n_try_ok, 1, memory_order_relaxed);
         return 0;
     }
@@ -438,7 +486,10 @@ EXPORT int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *ab
         return real_mutex_timedlock(m, abstime);
     atomic_fetch_add_explicit(&n_timedlock, 1, memory_order_relaxed);
     struct tstate *s = me();
+    s->wait_lock = x;
     ncl_acquire_q(&s->t, x, q_take(s, x));
+    s->wait_lock = -1;
+    check_enter(x, s->k);
     return 0;
 }
 
@@ -449,6 +500,7 @@ EXPORT int pthread_mutex_unlock(pthread_mutex_t *m)
     if (x < 0)
         return real_mutex_unlock(m);
     struct tstate *s = me();
+    check_leave(x);
     ncl_release(x, NULL, 0);
     q_put(s, x);
     return 0;
@@ -498,11 +550,17 @@ static int cond_wait_common(pthread_cond_t *c, pthread_mutex_t *m, const struct 
      * association and takes aux, which we hold until we are waiting. */
     atomic_store_explicit(&cond_entry(c, 1)->idx, x + 1, memory_order_release);
     real_mutex_lock(&aux[x]);
+    check_leave(x);
     ncl_release(x, NULL, 0);
     q_put(s, x);
+    s->cond_lock = x;
     int rc = abstime ? real_cond_timedwait(c, &aux[x], abstime) : real_cond_wait(c, &aux[x]);
+    s->cond_lock = -1;
     real_mutex_unlock(&aux[x]);
+    s->wait_lock = x;
     ncl_acquire_q(&s->t, x, q_take(s, x));
+    s->wait_lock = -1;
+    check_enter(x, s->k);
     return rc;
 }
 
@@ -528,6 +586,41 @@ static int cond_wake(pthread_cond_t *c, int all)
 
 EXPORT int pthread_cond_signal(pthread_cond_t *c) { return cond_wake(c, 0); }
 EXPORT int pthread_cond_broadcast(pthread_cond_t *c) { return cond_wake(c, 1); }
+
+/* ---- SIGUSR1: where every thread is (for hung runs; scripts/ncl_app.sh sends it at its
+ * timeout). Not async-signal-safe (snprintf); used only on a process about to be killed. */
+
+static void dump_threads(int sig)
+{
+    (void)sig;
+    char b[512];
+    const int n = atomic_load(&next_k);
+    int len = snprintf(b, sizeof b, "ncl_interpose: dump: %d threads%s\n", n,
+                       check ? "" : " (holders need --check)");
+    if (write(2, b, (size_t)len) < 0)
+        return;
+    for (int k = 0; k < n && k < MAX_THREADS; k++) {
+        const struct tstate *t = ttab[k];
+        if (!t)
+            continue;
+        len = snprintf(b, sizeof b, "  thread %d node %d: ", k, t->node);
+        const int w = t->wait_lock, c = t->cond_lock;
+        if (w >= 0)
+            len += snprintf(b + len, sizeof b - len, "ACQUIRING lock %d (holder thread %d) ", w,
+                            check ? atomic_load(&holder[w]) - 1 : -2);
+        else if (c >= 0)
+            len += snprintf(b + len, sizeof b - len, "in cond wait (lock %d) ", c);
+        else
+            len += snprintf(b + len, sizeof b - len, "running (program code) ");
+        len += snprintf(b + len, sizeof b - len, "holds:");
+        for (int i = 0; i < MAX_HELD && len < (int)sizeof b - 16; i++)
+            if (t->held_lock[i] >= 0 && t->held_lock[i] != w)
+                len += snprintf(b + len, sizeof b - len, " %d", t->held_lock[i]);
+        len += snprintf(b + len, sizeof b - len, "\n");
+        if (write(2, b, (size_t)len) < 0)
+            return;
+    }
+}
 
 /* ---- setup and report ----------------------------------------------------------- */
 
@@ -570,16 +663,24 @@ __attribute__((constructor)) static void ncl_ip_init(void)
     aux = calloc((size_t)pool, sizeof *aux); /* zeroed = PTHREAD_MUTEX_INITIALIZER */
     if (!aux)
         fatal("out of memory");
+    if (check) {
+        occ = calloc((size_t)pool, sizeof *occ);
+        holder = calloc((size_t)pool, sizeof *holder);
+        if (!occ || !holder)
+            fatal("out of memory");
+    }
+    signal(SIGUSR1, dump_threads);
     char rb[64] = "-";
     if (cfg.alg == NCL_ALG_REACTIVE)
         ncl_react_describe(rb, sizeof rb);
     fprintf(stderr,
             "ncl_interpose: alg=%s react=%s backend=%s mode=%s nodes=%d map=%s/%d pool=%d "
-            "(%.1f MB of lock state) pin=%s; lock cost only (program data coherent)\n"
+            "(%.1f MB of lock state) pin=%s%s; lock cost only (program data coherent)\n"
             "ncl_interpose: mem: %s\n",
             ncl_alg_name(cfg.alg), rb, ncl_backend_name(cfg.backend), ncl_mode_name(cfg.mode),
             cfg.nnodes, map_rr ? "rr" : "block", map_T, pool,
             (double)ncl_lines_per_lock() * NCL_CACHELINE * pool / 1e6, pin ? ncl_cpus_describe() : "no",
+            check ? " check=on" : "",
             ncl_mem_describe());
     thread_register(atomic_fetch_add(&next_k, 1)); /* the main thread: k = 0 */
     t_ready = mono_s();
