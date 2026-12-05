@@ -2080,3 +2080,62 @@ Two gaps: in Phase 1 at one lock with light background, the flat bakery is up to
 bakery mode is off); and a single node cycling over many uncontended locks is 1.2x faster on
 tournament + g2 (the known g2 gap). With a moving dominant node in open loop at high load,
 react+g2 has the best tail (56 us p99 vs 377 us for plain reactive).
+
+## SPLASH-2x through the interposition library (`apps`, 2026-12-04 22:03)
+
+All nine SPLASH-2x programs (simlarge) run unmodified through `libncl_interpose.so`: every
+normal pthread mutex becomes one of our locks, cached-flush + clwb on CXL node 2, all nodes as
+thread groups in one process (block thread map, pinned on socket 0). **Lock cost only:** the
+lock state follows the non-coherent rules, program data stays coherent and is not written back
+or invalidated. Baseline `--real`: real pthread mutexes (coherent futex) with the same thread
+placement. Times are `run_s` (after setup), medians of 2 runs (fmm: 7, adding
+`results/cxl_20261205_0113`). 4x4, 8x4, 16x2 = nodes x threads per node.
+
+fmm hung in 3 of these runs. The cause was a race in fmm itself, not in the locks:
+`RemoveBoxFromGrid` removed a box that another thread had subdivided into a parent since the
+caller checked its type, orphaning its children, which then wait forever in `SetColleagues`.
+Slower locks widen the window (about 1 in 60 runs at 32 threads; never seen with pthread
+mutexes). 600 runs with `--check` / `--check-plain` found no mutual-exclusion violation; the
+patch `scripts/parsec_patches/fmm-remove-race.patch` (only remove leaves, under the lock) gave
+0 hangs in 300 runs (`results/fmmfix_*`). Splash-3 still has the race. The fmm runs that
+completed are valid (the race, once it fires, hangs).
+
+**Run time relative to `--real`, 8x4, Phase 2a** (lock acquisitions/s with real mutexes):
+
+| program | acq/s | Lamport | tournament | bakery | reactive | react+g2 k4 |
+|---|---|---|---|---|---|---|
+| radiosity | 3.6M | 4.27 | 1.32 | 2.73 | 1.33 | 1.35 |
+| raytrace | 3.0M | 6.31 | 2.02 | 3.86 | 1.83 | 1.87 |
+| volrend | 3.4M | 1.90 | 1.56 | 1.53 | 1.49 | 1.87 |
+| barnes | 5.1M | 1.86 | 1.96 | 1.61 | 1.65 | 1.76 |
+| fmm | 1.4M | 1.03 | 1.50 | 1.16 | 1.20 | 1.03 |
+| water_nsquared | 1.9M | 1.17 | 1.32 | 1.16 | 1.20 | 1.29 |
+| ocean_cp | 0.23M | 1.27 | 1.09 | 1.12 | 1.09 | 1.21 |
+| ocean_ncp | 0.13M | 1.13 | 0.98 | 1.02 | 1.00 | 1.09 |
+| water_spatial | 15k | 1.01 | 1.00 | 0.99 | 0.99 | 1.04 |
+
+- **Reactive matches the best fixed lock in every program.** Its time against the best of
+  Lamport, the tournament and the bakery over all 27 cells: geometric mean 0.985 (2a, range
+  0.86-1.10) and 0.98 (Phase 1, 0.87-1.08). The best fixed lock differs by program (tournament:
+  radiosity, raytrace, ocean at 8-16 nodes; bakery: barnes, water, volrend at 4-8 nodes;
+  Lamport: fmm), so no fixed choice gets this. The cells below 0.9 are fmm and water_spatial
+  16x2, with 2 runs each and the most run-to-run spread.
+- **Lamport collapses on the hot locks** (raytrace Phase 1: 21-69x, radiosity 8-22x), as in the
+  microbenchmarks; the bakery is 1.6-20x on raytrace and 1.6-6.7x on radiosity.
+- **Phase 2a pays on the lock-heavy programs:** reactive's Phase 1 time over its 2a time,
+  geometric mean 1.24, up to 3.1x (raytrace 16x2: 5.47 vs 2.58 of `--real`; radiosity 2.06 vs
+  1.41).
+- **The locks still cost a lot where locking is frequent:** reactive 2a is 1.3-2.6x of `--real`
+  on radiosity, raytrace, volrend and barnes, the programs with 3-5M acquisitions/s. Where
+  locking is rare (ocean, water_spatial) the tournament and reactive are within 0-18% (water_spatial
+  16x2: 1.4-1.6x for every lock, 2 noisy runs).
+- **react+g2 (k4) loses at 16x2:** raytrace 37.8x vs reactive's 2.58x (2a), ocean_cp 5.5 vs
+  1.18, ocean_ncp 4.2 vs 1.12, volrend 4.6 vs 2.05; geometric mean 0.76 of reactive over all
+  cells. At 4x4 and 8x4 it is within 0-20% of reactive. Two likely causes, not yet verified:
+  g1's sweeper drops kept levels only every ~61 us (nanosleep's default 50 us timer slack), so
+  nodes whose threads sit in barriers or condition waits hold levels others wait for; and
+  retained acquisitions look uncontended to the reactive rule, so hot locks can fall to Lamport
+  mode. g2's own hot subtree keeps nothing between acquisitions.
+- **Unpinned (`plain`) differs from `--real` by 0.7-1.85x**, by program (radiosity faster
+  unpinned, water slower): the thread placement matters as much as the lock in some programs,
+  which is why the baseline is `--real` with the same placement.
