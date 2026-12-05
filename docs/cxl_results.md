@@ -2243,3 +2243,58 @@ bakery, bakery tree), min / median:
 - Next: `domp1` (does it still close the gap?) and `robust` / `kvrobust` with
   `REACT_BEST=12:4:64+t128:75+b16+k16+l110+e8+f8`. The default stays `+k16+l110+f8`. Not
   model-checked.
+
+
+## The per-lock re-probe (`domp1`, `robust`, `kvrobust`, 2026-12-05 20:24 and 20:28)
+
+`results/cxl_20261205_2024/domp1.csv` and `results/cxl_20261205_2028/` (`robust`, `kvrobust`),
+commit 7ef7bc4 (per-lock gap, probe judged on 16 acquisitions), run one after the other; cf +
+clwb, CXL node 2, 2 reps, no errors, KV checks clean. `REACT_BEST=12:4:64+t128:75+b16+k16+l110+e8+f8`.
+The fixed locks reproduce (best fixed lock per cell at a median of 1.00 of 09:04; 0.90-1.08).
+
+**Wide grids: the probe cost is gone in closed loop.** Plain reactive against the best fixed
+lock, min / median (cells below 0.9):
+
+| | default (09:04) | +e8, per node (18:56) | +e8, per lock (20:28) |
+|---|---|---|---|
+| microbench | 0.69 / 0.99 (4) | 0.72 / 0.98 (9) | 0.72 / 0.99 (3) |
+| KV 16x3 | 0.92 / 1.00 | 0.78 / 0.95 | 0.91 / 1.00 |
+| KV 32x2 | 0.79 / 1.01 | 0.80 / 1.01 | 0.78 / 0.99 |
+| react+g2 (microbench) vs best other | 0.74 / 0.97 (7) | 0.69 / 0.96 (15) | 0.74 / 0.96 |
+
+- The cells that lost 17-25% are back: 16x3 P1 L=4 1542k (default 1566k), 8x3 P1 L=4 1412k
+  (1487k), KV 16x3 Zipf 0.97-1.00 of the default. Tournament-best locks now spend 0.3-1.3% of
+  acquisitions in the bakery (per node: 8-12%), with 5-8 probes per lock per 1 s run, all lost.
+- Against the default per cell: microbench 0.87-1.13, median 1.00; the lowest cells (16x3 2a
+  far2/far4, 32x2 near2) are where the fixed locks also moved 4-10% between the runs. The
+  cells below 0.9 are the default's (32x2 near2, g2's territory).
+
+**Open loop (KV, Zipf, 1024 locks): the probes still cost tail latency near saturation.**
+Reactive op p99: 4M ops/s 121 us (default 37; per node 2228), 6M 836 us (default 125; per node
+94 ms, 9% unserved), 8M saturated for all. Below 2M the same (11 us at 1M; 31 vs 17 at 2M).
+Mode switches per run at 4M: 87-98 against 31-35.
+
+**domp1 (one lock, Phase 1, dominant node, k acquisitions/s of the dominant node):**
+
+| NT | bg | bakery | tournament | default | +e8 | +k32+e8 |
+|---|---|---|---|---|---|---|
+| 16x3 | 30k | 267 | 124 | 253 | 253 | 256 |
+| 16x3 | 100k | 192 | 112 | 150 | 188 | 183 |
+| 16x3 | 200k | 86 | 89 | 89 | 88 | 89 |
+| 32x2 | 30k | 203 | 106 | 103 | 105 | 193 |
+| 32x2 | 100k | 160 | 95 | 94 | 95 | 155 |
+| 32x2 | 200k | 87 | 76 | 76 | 73 | 76 |
+
+- The gap stays closed: 16x3 100k at 188k (0.98 of the bakery; one default rep stayed in
+  tournament mode at 109k, the other reached 192k), with 5 probes per run.
+- **200k background, where the bakery is the slower mode:** 87-150 probes per run (37-54
+  lost), 15-20% of acquisitions in the bakery, background p99 92 us against the default's 39
+  (16x3; `+k32+e8` 80 us at 16x3, 72 us at 32x2 against 39). Most probes passed the
+  16-acquisition window by chance, reset the gap to 8, and `+l` switched back to the
+  tournament a window later (151-224 such switches per run).
+
+**Change (after these runs, not yet measured on CXL).** A probe that passes its short window
+must also keep the mode through the next full window to count as won; a won probe halves the
+gap instead of resetting it to G. Dev box (8x1 P1, not CXL): all 11 / 36 probes lost, bakery
+share 0.06% / 0.16%. Next: `domp1` and `kvrobust` (its open-loop part) again; `+e8` becomes the
+default if the 200k tail and the KV open-loop p99 come back to the default's. Not model-checked.

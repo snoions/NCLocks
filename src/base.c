@@ -1560,20 +1560,27 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         /* A re-probe is judged on a short first window: a lost probe holds the whole lock
          * in the slower mode until the prober decides (robust 2026-12-05: with a full
          * window, 8-12% of a tournament-best lock's acquisitions ran in the bakery). */
-        const unsigned win = b->rx_lprobe && RX_PROBE_WIN < ncl_react_dwell ? RX_PROBE_WIN
-                                                                           : ncl_react_dwell;
+        const unsigned win = b->rx_lprobe == 1 && RX_PROBE_WIN < ncl_react_dwell ? RX_PROBE_WIN
+                                                                                : ncl_react_dwell;
         if (++b->rx_ln >= win) {
             /* geometric mean >= F% of ref: mean log2 >= log2(ref) + log2(F / 100) */
             if (ref) {
                 lat_sw = b->rx_lsum >= (ref + rx_lg(ncl_react_bak_lat * 256 / 100) - 256 * 8) * b->rx_ln;
                 NCL_STAT(st->react_l_evals++);
                 if (ncl_react_reprobe) {
-                    if (b->rx_lprobe) {
-                        /* A re-probe's first window: did the probed mode lose? The lock's
-                         * gap exponent (word 1 of `mode`; we hold the lock, so we are its
-                         * only writer) doubles the gap for every node, or resets it. */
+                    if (b->rx_lprobe == 1 && !lat_sw) {
+                        /* The probe's short first window kept the probed mode: it wins
+                         * only if the next, full window keeps it too (16 acquisitions
+                         * are noisy: domp1 2026-12-05 20:24, at 200k background most
+                         * probes passed it and +l switched back a window later). */
+                        b->rx_lprobe = 2;
+                    } else if (b->rx_lprobe) {
+                        /* The probe is decided. The lock's gap exponent (word 1 of
+                         * `mode`; we hold the lock, so we are its only writer) goes up
+                         * by one for every node if the probed mode lost, down by one if
+                         * it won (not to 0: a lucky window would restart the ramp). */
                         uint64_t e = ncl_uc_load_w(b->mode, 1);
-                        uint64_t ne = lat_sw ? (rx_gap(e) < RX_GAP_MAX ? e + 1 : e) : 0;
+                        uint64_t ne = lat_sw ? (rx_gap(e) < RX_GAP_MAX ? e + 1 : e) : (e ? e - 1 : 0);
                         if (ne != e)
                             ncl_uc_store_w(b->mode, 1, ne);
                         b->rx_lgap = rx_gap(ne);

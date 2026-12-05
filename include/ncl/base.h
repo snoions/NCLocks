@@ -140,8 +140,8 @@ struct ncl_base {
     unsigned rx_lgap;  /* REACTIVE, holder, ncl_react_reprobe: the lock's re-probe gap
                           (windows) as last read from word 1 of `mode` (0 = not read:
                           ncl_react_reprobe) */
-    int rx_lprobe;     /* REACTIVE, holder, ncl_react_reprobe: 1 = in a re-probe, its first
-                          +l window not yet evaluated */
+    int rx_lprobe;     /* REACTIVE, holder, ncl_react_reprobe: in a re-probe: 1 = its short
+                          first window not yet evaluated, 2 = the confirming full window */
     unsigned rx_n;     /* REACTIVE, holder: global acquisitions in the current mode */
     uint64_t rx_seen;  /* REACTIVE with g1/g2 (ncl_retain): `mode` as read in the entry check
                           that admitted this tournament acquisition (C's top, or R) */
@@ -426,9 +426,9 @@ extern unsigned ncl_react_bak_lat; /* F; 0 = off; default 110 */
  * the few acquisitions before a switch, 4.6 us when re-measured; the flat bakery 1.4-1.9x
  * faster). After G +l windows in a row that kept the mode, a node switches to the other
  * mode and forgets this lock's time for it, so the next window measures it afresh. A
- * re-probe is judged on its first 16 acquisitions (not a full window); if it switches back
- * (or another node does first) the lock's gap doubles (up to 1024 windows), if it stays it
- * resets to G. The gap is per lock, not per node: its exponent is word 1 of the `mode` line,
+ * re-probe that switches back after its first 16 acquisitions, or after the full window
+ * that follows (or that another node ends first), lost: the lock's gap doubles (up to 1024
+ * windows); one that keeps the mode through both won: the gap halves (down to G). The gap is per lock, not per node: its exponent is word 1 of the `mode` line,
  * written only by the lock's holder, re-read by a node when its own count reaches its last
  * view of the gap, and a mode change resets every node's count (robust 2026-12-05: with
  * per-node gaps, 16 nodes each probing at G = 8 kept tournament-best locks 8-12% of the

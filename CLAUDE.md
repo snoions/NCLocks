@@ -174,9 +174,10 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   §4f); with `+k`: `+l[F]` switches bakery <-> tournament on the geometric mean
   acquisition time (>= F% of the other mode's, 110), `+f[N]` makes the bakery the bottom
   mode on locks with <= N participants (8); `+e[G]` (with +l, not in the default yet): after G +l windows
-  that kept the mode, re-probe the other mode with its time forgotten, judged on its first 16
-  acquisitions; the gap is per lock (exponent in word 1 of the `mode` line, written by the
-  holder; x2 per lost probe, up to 1024, reset by a won one; per-node gaps made 16 nodes probe
+  that kept the mode, re-probe the other mode with its time forgotten, lost if its first 16
+  acquisitions or the full window after them switch back; the gap is per lock (exponent in
+  word 1 of the `mode` line, written by the holder; x2 per lost probe, up to 1024, /2 per
+  won one; per-node gaps made 16 nodes probe
   8-12% of the time, robust 2026-12-05); without it a lock that left the bakery on a bad burst
   never measures it again (CXL domp1 2026-12-03 23:47, sweep phase `domp1`, CSV columns
   `react_l_reprobes`, `react_l_lost`); ctests `stress_reactive_bak*`, sweep phases
