@@ -235,7 +235,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   initialises over a million and locks ~54k). `scripts/ncl_app.sh APP SIZE THREADS WORKDIR
   OPTS|plain` runs one SPLASH-2x program or PARSEC package (arguments from its
   `parsec/SIZE.runconf`) and prints a CSV row; sweep phase `apps` (`APPS`, `APPS_SIZE`,
-  `APPS_NT`, `APPS_POOL`, `APPS_ALGS` with `tour+g1` / `tour+g2` for g1 / g2 alone, `APPS_MODES`). PARSEC 3.0 (with SPLASH-2x, sim and native inputs) is in
+  `APPS_NT`, `APPS_POOL`, `APPS_ALGS` with `tour+g1` / `tour+g2` / `react+g1` for g1 / g2 alone, `APPS_MODES`). PARSEC 3.0 (with SPLASH-2x, sim and native inputs) is in
   /scratch/simon/CXL/parsec (env `PARSEC`, default `../parsec/parsec-3.0` next to the repo);
   apply `scripts/parsec_patches/*.patch` (`patch -p1` in parsec-3.0; for GCC 9 / current
   glibc: fmm `gets`, fmm's tree-merge race (`fmm-remove-race`: `RemoveBoxFromGrid` removed a

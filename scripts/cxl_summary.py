@@ -705,12 +705,13 @@ def apps(d):
         tm = t[m]
         r = pd.DataFrame(index=tm.index)
         locks = [c for c in tm.columns if "react" not in c and "+g" not in c]
-        r["best"] = tm[locks].idxmin(axis=1)
-        for v in ("react", "tour+g1", "tour+g2", "react+g2"):
-            if v in tm.columns:
+        if locks:
+            r["best"] = tm[locks].idxmin(axis=1)
+        for v in ("react", "tour+g1", "tour+g2", "react+g1", "react+g2"):
+            if v in tm.columns and locks:
                 r[v + "/best"] = (tm[locks].min(axis=1) / tm[v]).round(2)
         # g2 against the same lock without it (time ratio, > 1 = g2 faster)
-        for v, g in (("tour", "g1"), ("tour", "g2"), ("react", "g2")):
+        for v, g in (("tour", "g1"), ("tour", "g2"), ("react", "g1"), ("react", "g2")):
             if v in tm.columns and v + "+" + g in tm.columns:
                 r[v + ":" + g] = (tm[v] / tm[v + "+" + g]).round(2)
         out.append(f"{m}: best fixed lock, the adaptive and g2 variants against it (time ratio, 1 = as fast;"

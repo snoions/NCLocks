@@ -167,7 +167,7 @@
 #              at APPS_NT: real pthread mutexes unpinned (plain) and with our thread
 #              placement (--real), then APPS_ALGS (default: Lamport, the tournament, the
 #              flat bakery, reactive (REACT_BEST), tour+g2 and react+g2 with ROB_K slots;
-#              also tour+g1: g1's retention alone) in APPS_MODES (default Phase 1 and 2a).
+#              also tour+g1, react+g1: g1's retention alone) in APPS_MODES (default Phase 1 and 2a).
 #              Lock cost only: the
 #              programs' data stays in coherent memory on the CPU node; lock state on
 #              MEMNODE. Needs PARSEC (default ../parsec/parsec-3.0 next to the repo) with the
@@ -1253,6 +1253,7 @@ apps() {
     tour+g1) A+=("-a tournament --retain") ;;
     tour+g2) A+=("-a tournament --retain --hot $ROB_K") ;;
     react) A+=("-a reactive --react $REACT_BEST") ;;
+    react+g1) A+=("-a reactive --react $REACT_BEST --retain") ;;
     react+g2) A+=("-a reactive --react $REACT_BEST --retain --hot $ROB_K") ;;
     *) die "APPS_ALGS: unknown variant $v" ;;
   esac; done
