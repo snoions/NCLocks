@@ -2424,3 +2424,25 @@ vips, simlarge, 4x4, 8x4, 16x2, Phase 1 and 2a, 2 reps, cf + clwb, CXL node 2, n
 
 So, in applications: g1 helps the plain tournament on fluidanimate but nothing beyond what
 reactive already gets; g2 helps nowhere and breaks at 16 nodes.
+
+## PARSEC: reactive with g1 (`apps`, 2026-12-06 04:50)
+
+`results/cxl_20261206_0450/apps.csv`, commit 172db3c, same setup as 02:12 (fluidanimate,
+streamcluster, bodytrack, vips, simlarge, 4x4, 8x4, 16x2, Phase 1 and 2a, 2 reps, no failures).
+Variants: tournament, tournament + g1, reactive, react+g1 (`--retain`, no hot slots), react+g2.
+The repeated cells reproduce 02:12 (react+g2 at 16x2: streamcluster 9.1-9.4 s, bodytrack
+1.2-1.7 s; tournament + g1 on fluidanimate 1.6-1.8x the tournament at 16x2).
+
+**react+g1 against reactive (reactive's time / react+g1's):** fluidanimate 0.95-1.01,
+streamcluster 0.96-1.10, bodytrack 0.75-1.02 (0.75-0.90 at 16x2 and 8x4), vips 0.83-1.07. g1
+gains nothing on reactive and costs on bodytrack and vips, as it does on the tournament.
+
+**Why g1 does not carry over on fluidanimate:** reactive never puts its locks in tournament
+mode, where g1 acts. At 4x4 and 8x4, 99.4% of acquisitions are in the bakery (one switch per
+lock: `+f8` makes the bakery the bottom mode at <= 8 nodes); at 16x2, 100% Lamport. Those modes
+already give the 1.3-2.1x over the tournament that g1 gives (reactive 3.6-4.1 s, tournament + g1
+3.6-4.9 s, tournament 5.2-7.8 s). Streamcluster runs 99.8-100% in tournament mode, and there g1
+is neutral, as on the plain tournament (0.96-1.10).
+
+**Conclusion for applications (SPLASH-2x and PARSEC):** neither g1 nor g2 improves on plain
+reactive in any program; g2 breaks at 16 nodes, g1 makes bodytrack and vips up to 1.33x slower.
