@@ -177,10 +177,11 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   that kept the mode, re-probe the other mode with its time forgotten, lost if its first 16
   acquisitions or the full window after them switch back; the gap is per lock (exponent in
   word 1 of the `mode` line, written by the holder; x2 per lost probe, up to 1024, /2 per
-  won one; per-node gaps made 16 nodes probe
+  won one; `+eG:M`: while judged, a probe is lost unless the probed mode's time is below M% of the old
+  mode's (default: the +l threshold F; sweep phase `kvprobe`, open-loop KV, `REPROBE_EXT`); per-node gaps made 16 nodes probe
   8-12% of the time, robust 2026-12-05); without it a lock that left the bakery on a bad burst
   never measures it again (CXL domp1 2026-12-03 23:47, sweep phase `domp1`, CSV columns
-  `react_l_reprobes`, `react_l_lost`); ctests `stress_reactive_bak*`, sweep phases
+  `react_l_reprobes`, `react_l_lost`, also in `ncl_kv`); ctests `stress_reactive_bak*`, sweep phases
   `react3`, `kvreact3` (base `REACT3_BASE`, without the bakery mode), CSV columns
   `react_tour_frac`, `react_bak_frac`, KV `bakery_acq_frac`; sweep phases `reactup`,
   `kvreactup`; default `12:4:64+t128:75+b16+k16+l110+f8` in the library and in sweeps
@@ -197,8 +198,9 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   read in the entry check of the acquisition's last level (C's top or R), a stale acquisition
   releases everything at once, and a node drops its kept levels before any Lamport attempt
   (else deadlock: its sweeper cannot take the submutex). `--debug-react 64` (mode read before
-  the climb) must FAIL. In sweeps `g2grp` and `kvg2`; candidate default (k4), checked against
-  the earlier winners in sweep phases `robust` and `kvrobust`. Not model-checked.
+  the climb) must FAIL. In sweeps `g2grp` and `kvg2`. It was the candidate default (k4); plain reactive is the
+  default since 2026-12-06 (no SPLASH-2x or PARSEC program gains from g1/g2, and g2 loses at 16 nodes);
+  react+g2 stays a reference in sweep phases `robust`, `kvrobust`, `apps`. Not model-checked.
 - Lock metadata stride rule (`src/lock.c`, design §2.1): a per-lock line count (meta or scan
   region) that is a multiple of 8 gets 2 more lines; strides that are multiples of 512 B cost
   4-6% on the CXL host. `cfg.raw_layout` / `ncl_kv --raw-layout` turns it off.

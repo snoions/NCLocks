@@ -96,6 +96,7 @@ struct result {
     uint64_t bak_acq;                        /* bakery acquisitions (-a bakery, reactive's bakery mode) */
     uint64_t slow_mode_reads, lamport_slow;
     uint64_t ret_hits, ret_skipped, hot_acqs, hot_r_acqs, hot_claims, hot_frees; /* g1, g2 */
+    uint64_t l_evals, l_to_bak, l_to_tour, l_reprobes, l_lost; /* REACTIVE +l / +e */
     struct hist h[H__N];
 };
 
@@ -343,6 +344,11 @@ static int node_main(int node)
     tot->hot_r_acqs = st.base.hot_r_acqs;
     tot->hot_claims = st.base.hot_claims;
     tot->hot_frees = st.base.hot_free_fair + st.base.hot_free_lease;
+    tot->l_evals = st.base.react_l_evals;
+    tot->l_to_bak = st.base.react_l_to_bak;
+    tot->l_to_tour = st.base.react_l_to_tour;
+    tot->l_reprobes = st.base.react_l_reprobes;
+    tot->l_lost = st.base.react_l_lost;
     harness_put_result(tot);
     free(tot);
     free(ws);
@@ -444,7 +450,8 @@ static void usage(const char *a0)
     "no_submutex,react_layout,pad_lines,lamport_slow_frac,slow_mode_reads_per_acq,"          \
     "lines_per_lock,raw_layout,bakery_arity,bakery_wait,share,retain,hot,"                 \
     "ret_hits_per_tacq,ret_skipped_per_tacq,hot_path_frac,hot_r_frac,hot_claims_per_tacq,"   \
-    "hot_frees_per_tacq,bakery_acq_frac"
+    "hot_frees_per_tacq,bakery_acq_frac,react_l_evals,react_l_to_bak,react_l_to_tour,"       \
+    "react_l_reprobes,react_l_lost"
 
 int main(int argc, char **argv)
 {
@@ -734,6 +741,11 @@ int main(int argc, char **argv)
         tot->hot_r_acqs += nr->hot_r_acqs;
         tot->hot_claims += nr->hot_claims;
         tot->hot_frees += nr->hot_frees;
+        tot->l_evals += nr->l_evals;
+        tot->l_to_bak += nr->l_to_bak;
+        tot->l_to_tour += nr->l_to_tour;
+        tot->l_reprobes += nr->l_reprobes;
+        tot->l_lost += nr->l_lost;
         for (int h = 0; h < H__N; h++)
             hist_merge(&tot->h[h], &nr->h[h]);
     }
@@ -778,7 +790,7 @@ int main(int argc, char **argv)
     if (csv) {
         printf("%c,%s,%.2f,%.2f,%ld,%zu,%d,%s,%d,%d,%s,%s,%d,%s,%s,%d,%d,%.0f,%.0f,%.5f,%lu,%lu,"
                "%lu,%lu,%lu,%lu,%.3f,%.4f,%.4f,%lu,%.4f,%lu,%s,%d,%s,%d,%.4f,%.4f,%zu,%d,%s,%s,"
-               "%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.5f,%.5f,%.4f\n",
+               "%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.5f,%.5f,%.4f,%llu,%llu,%llu,%llu,%llu\n",
                workload, zipf ? "zipf" : "uniform", zipf ? theta : 0.0, affinity, nkeys, vbytes,
                nlocks, algmap_top >= 0 && !react_map ? "map" : ncl_alg_name(cfg.alg), algmap_top, ntour,
                ncl_backend_name(cfg.backend), modebuf,
@@ -797,7 +809,10 @@ int main(int argc, char **argv)
                share, ret_buf, hot_buf, PER_T(tot->ret_hits), PER_T(tot->ret_skipped),
                PER_T(tot->hot_acqs), PER_T(tot->hot_r_acqs), PER_T(tot->hot_claims),
                PER_T(tot->hot_frees),
-               tot->global_acq ? (double)tot->bak_acq / (double)tot->global_acq : 0.0);
+               tot->global_acq ? (double)tot->bak_acq / (double)tot->global_acq : 0.0,
+               (unsigned long long)tot->l_evals, (unsigned long long)tot->l_to_bak,
+               (unsigned long long)tot->l_to_tour, (unsigned long long)tot->l_reprobes,
+               (unsigned long long)tot->l_lost);
     } else {
         printf("kv: workload %c, %s, affinity %.2f, %ld keys x %zu B, %d locks, alg %s "
                "(%d tournament), %s, mode %s, data %s, %dx%d\n",

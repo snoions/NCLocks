@@ -1244,6 +1244,7 @@ unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
 int ncl_react_bak = 16;
 unsigned ncl_react_bak_lat = 110;
 unsigned ncl_react_reprobe = 0;
+unsigned ncl_react_probe_pct = 0;
 /* +e: the re-probe's judging window (acquisitions) and the gap's cap (windows). */
 #define RX_PROBE_WIN 16u
 #define RX_GAP_MAX 1024u
@@ -1271,7 +1272,7 @@ int ncl_react_parse(const char *s)
     }
     unsigned u, d, w = 64, ta = 0, tp = 0;
     int bo = 0, bk = 0, bf = 0;
-    unsigned bl = 0, re = 0;
+    unsigned bl = 0, re = 0, rm = 0;
     const char *plus = strchr(s, '+');
     for (const char *p = plus; p; p = strchr(p + 1, '+')) {
         const char *q = strchr(p + 1, '+');
@@ -1304,13 +1305,23 @@ int ncl_react_parse(const char *s)
                 bl = (unsigned)kl;
             }
         } else if (p[1] == 'e' && !re) {
-            char *end;
+            /* +e[G][:M] */
+            char *end = (char *)p + 2;
             re = 8;
-            if (len > 2) {
+            if (len > 2 && p[2] != ':') {
                 unsigned long ke = strtoul(p + 2, &end, 10);
-                if ((size_t)(end - p) != len || ke < 1 || ke > 1024)
+                if (end == p + 2 || ke < 1 || ke > 1024)
                     return -1;
                 re = (unsigned)ke;
+            }
+            if ((size_t)(end - p) < len) {
+                if (*end != ':')
+                    return -1;
+                const char *m0 = end + 1;
+                unsigned long km = strtoul(m0, &end, 10);
+                if (end == m0 || (size_t)(end - p) != len || km < 50 || km > 1000)
+                    return -1;
+                rm = (unsigned)km;
             }
         } else if (p[1] == 'f' && !bf) {
             char *end;
@@ -1357,6 +1368,7 @@ int ncl_react_parse(const char *s)
     ncl_react_bak = bk;
     ncl_react_bak_lat = bl;
     ncl_react_reprobe = re;
+    ncl_react_probe_pct = rm;
     ncl_react_bak_floor = bf;
     ncl_react_off = 0;
     return 0;
@@ -1381,6 +1393,8 @@ const char *ncl_react_describe(char *buf, size_t n)
         snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+l%u", ncl_react_bak_lat);
     if (ncl_react_reprobe)
         snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+e%u", ncl_react_reprobe);
+    if (ncl_react_reprobe && ncl_react_probe_pct)
+        snprintf(bk + strlen(bk), sizeof bk - strlen(bk), ":%u", ncl_react_probe_pct);
     if (ncl_react_bak_floor)
         snprintf(bk + strlen(bk), sizeof bk - strlen(bk), "+f%d", ncl_react_bak_floor);
     snprintf(buf, n, "%u:%u:%u%s%s%s", ncl_react_up, ncl_react_down, ncl_react_dwell, lat, bo, bk);
@@ -1563,9 +1577,15 @@ static int reactive_lock(struct ncl_base *b, int i, struct ncl_base_stats *st)
         const unsigned win = b->rx_lprobe == 1 && RX_PROBE_WIN < ncl_react_dwell ? RX_PROBE_WIN
                                                                                 : ncl_react_dwell;
         if (++b->rx_ln >= win) {
-            /* geometric mean >= F% of ref: mean log2 >= log2(ref) + log2(F / 100) */
+            /* geometric mean >= F% of ref: mean log2 >= log2(ref) + log2(F / 100). While a
+             * re-probe is judged, +e's M% instead (if given): the probed mode must beat the
+             * old one's time by that margin to stay (KV open loop 2026-12-05 22:25: with F
+             * = 110, probes into the bakery that were up to 10% slower stayed, tripling the
+             * mode switches and the p99 near saturation). */
             if (ref) {
-                lat_sw = b->rx_lsum >= (ref + rx_lg(ncl_react_bak_lat * 256 / 100) - 256 * 8) * b->rx_ln;
+                const unsigned f = b->rx_lprobe && ncl_react_probe_pct ? ncl_react_probe_pct
+                                                                       : ncl_react_bak_lat;
+                lat_sw = b->rx_lsum >= (ref + rx_lg(f * 256 / 100) - 256 * 8) * b->rx_ln;
                 NCL_STAT(st->react_l_evals++);
                 if (ncl_react_reprobe) {
                     if (b->rx_lprobe == 1 && !lat_sw) {

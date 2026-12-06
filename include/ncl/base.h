@@ -434,6 +434,11 @@ extern unsigned ncl_react_bak_lat; /* F; 0 = off; default 110 */
  * per-node gaps, 16 nodes each probing at G = 8 kept tournament-best locks 8-12% of the
  * time in the bakery, up to 25% slower). Timing only; NOT model-checked. */
 extern unsigned ncl_react_reprobe; /* G; 0 = off */
+/* "+eG:M" (M 50..1000): while a re-probe is judged, it is lost unless the probed mode's
+ * geometric-mean acquisition time is below M% of the old mode's (M = 90: at least 10%
+ * faster); without :M (0) the +l threshold F applies, so a probed mode up to F-100% slower
+ * stays. Timing only; NOT model-checked. */
+extern unsigned ncl_react_probe_pct;
 /* With ncl_react_bak, suffix "+f[N]" (N 2..ncl_react_bak, default 8): on locks with <= N
  * participants the bakery is the bottom mode: a Lamport-mode acquisition switches to the
  * bakery at once, and the bakery never switches down to Lamport (ladder bakery <->

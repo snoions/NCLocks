@@ -2446,3 +2446,8 @@ is neutral, as on the plain tournament (0.96-1.10).
 
 **Conclusion for applications (SPLASH-2x and PARSEC):** neither g1 nor g2 improves on plain
 reactive in any program; g2 breaks at 16 nodes, g1 makes bodytrack and vips up to 1.33x slower.
+
+**Default changed (2026-12-06): plain reactive (`REACT_BEST`), not react+g2.** The sweep
+summaries (`robust`, `kvrobust`, `skew`) now rate plain reactive against the best other variant
+and against react+g2, which stays as a reference. g1 and g2 remain options for the
+microbenchmark's few-contender pattern.

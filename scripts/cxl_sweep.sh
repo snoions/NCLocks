@@ -138,9 +138,10 @@
 #              all = one group of N. Lamport, reactive (REACT_BEST), tournament, g1
 #              (--retain) and g1+g2 per G2_SLOTS, and reactive with g1 / g1+g2 in its
 #              tournament mode (-a reactive --retain [--hot K]). CSV column groups.
-#   robust     robustness of the candidate default, reactive + g1 + g2 (-a reactive --retain
-#              --hot ROB_K), against Lamport, the tournament, reactive (REACT_BEST), the
-#              flat bakery, the bakery tree K2 and tournament + g2. Parts: locks (ROB_NT x
+#   robust     robustness of the default, plain reactive (REACT_BEST), against Lamport, the
+#              tournament, the flat bakery, the bakery tree K2, tournament + g2 and react+g2
+#              (-a reactive --retain --hot ROB_K, the earlier candidate: no application gains
+#              from it and it loses at 16 nodes, cxl_results 2026-12-06). Parts: locks (ROB_NT x
 #              ROB_LOCKS, Phase 1 and 2a), t1 (ROB_T1_NT, Phase 1, L=1 and 256), the g1/g2
 #              subsets one / near2 / far2 / near4 / far4 (ROB_NT with N >= 8, think
 #              ROB_THINK, Phase 1 and 2a), open (MT_MAIN, 2a, L=1 and 256 at MT_RATES1 /
@@ -157,11 +158,15 @@
 #              dom_frac, dom_lock_*, bg_lock_*, dom_phase_bins
 #   domp1      skew's gap in Phase 1 (2026-12-03 20:59): one lock, a dominant node (closed
 #              loop) and background traffic DOMP1_BG, at DOMP1_NT, DOMP1_SECS s per run: the
-#              flat bakery, the tournament, reactive (REACT_BEST), with the re-probe (+e8),
-#              and with the bakery mode up to 32 nodes (+k32+e8). CSV columns react_t_ns,
+#              flat bakery, the tournament, reactive (REACT_BEST), with each re-probe
+#              variant in REPROBE_EXT, and with the bakery mode up to 32 nodes (+k32+e8). CSV columns react_t_ns,
 #              react_bak_ns, react_l_evals, react_l_to_bak, react_l_to_tour, react_probe_up,
 #              react_l_reprobes. First run 2026-12-03 23:47 (without +e): locks stuck in
 #              the tournament on a stale bakery time; +e added for that
+#   kvprobe    the re-probe's tail in the KV store's open loop (2026-12-05 22:25: +e8 tripled
+#              the p99 near saturation): KV_NT, Zipf 0.99, L=1024, 2a, KV_RATES, reactive
+#              (REACT_BEST) and with each REPROBE_EXT (+eG[:M]: M = the probe's margin). CSV
+#              columns react_l_reprobes, react_l_lost, react_l_to_bak, react_l_to_tour
 #   apps       SPLASH-2x programs (APPS, input APPS_SIZE) through the pthread interposition
 #              library (scripts/ncl_app.sh; all nodes in one process, block thread map),
 #              at APPS_NT: real pthread mutexes unpinned (plain) and with our thread
@@ -179,8 +184,8 @@
 #              check. CSV columns from scripts/ncl_app.sh -H; compare run_s (time after the
 #              library's setup).
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
-#              for the Lamport map, the 16-hottest map, reactive, the bakery, the 16-hottest
-#              map on g1+g2 and the candidate; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
+#              for the Lamport map, the 16-hottest map, reactive (the default), the bakery,
+#              the 16-hottest map on g1+g2 and react+g2; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
 #   reactup    reactive's switch rules at each RUP_THR (default: 12:4:64 with the down-switch
 #              backoff +b16, alone and with the latency trigger +tA:F; the cost rule, the
 #              rate trigger and the backoff were measured 2026-12-01 22:18 / 22:48 / 23:43),
@@ -273,7 +278,7 @@ G2_NT=${G2_NT:-"16x1 16x3 32x2"}                 # phases g2bound, g2bypass
 G2BYPASS_THINK=${G2BYPASS_THINK:-"0 2000"}       # phase g2bypass
 G2_SLOTS=${G2_SLOTS:-"2 4"}                      # phases g2, kvg2: hot slots K
 KVG2_NT=${KVG2_NT:-"16x3 32x2"}                  # phase kvg2
-ROB_K=${ROB_K:-4}                                # phases robust, kvrobust: the candidate's hot slots
+ROB_K=${ROB_K:-4}                                # phases robust, kvrobust: react+g2's hot slots
 ROB_NT=${ROB_NT:-"4x3 8x3 16x3 32x2"}            # phase robust, parts locks / sub
 ROB_LOCKS=${ROB_LOCKS:-"1 4 16 64 256"}          # phase robust, part locks
 ROB_T1_NT=${ROB_T1_NT:-"16x1 32x1"}              # phase robust, part t1 (Phase 1)
@@ -282,6 +287,8 @@ ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
 DOMP1_NT=${DOMP1_NT:-"16x3 32x2"}                # phase domp1
 DOMP1_BG=${DOMP1_BG:-"0 30k 100k 200k"}          # phase domp1: background req/s in total
 DOMP1_SECS=${DOMP1_SECS:-2}                      # phase domp1: seconds per run
+REPROBE_EXT=${REPROBE_EXT:-"+e8 +e8:90"}         # phases domp1, kvprobe: re-probe suffixes,
+REPROBE_BASE=${REPROBE_BASE:-12:4:64+t128:75+b16+k16+l110} # inserted between this and +f8
 # SPLASH-2x, then the PARSEC programs that take locks (dev box, simlarge 4x2: fluidanimate
 # 6M acquisitions/s, streamcluster 0.6M/s plus trylock barrier spins, dedup, bodytrack,
 # vips 0.1-0.2M/s, ferret 8k/s; blackscholes, canneal, swaptions ~none; facesim and x264
@@ -1144,9 +1151,10 @@ kvg2() {
   done; done
 }
 
-# Robustness check of the candidate default, reactive + g1 + g2 (ROB_K slots), against
-# the earlier winners. Variants: Lamport, the tournament, reactive, the flat bakery, the
-# bakery tree K2, tournament + g2 (ROB_K) and the candidate. Config column <cfg>:<part>.
+# Robustness check of the default, plain reactive (REACT_BEST), against the earlier
+# winners. Variants: Lamport, the tournament, reactive, the flat bakery, the bakery tree
+# K2, tournament + g2 (ROB_K) and react+g2 (reactive + g1 + g2, the earlier candidate,
+# kept as a reference; CAND below). Config column <cfg>:<part>.
 robust() {
   local csv=$OUT/robust.csv; header "$csv"
   local MODES=("-M phase1" "-M local -K 64")
@@ -1217,15 +1225,31 @@ skew() {
 
 domp1() {
   local csv=$OUT/domp1.csv; header "$csv"
-  local V=("-a bakery" "-a tournament" "-a reactive --react $REACT_BEST"
-           "-a reactive --react 12:4:64+t128:75+b16+k16+l110+e8+f8"
-           "-a reactive --react 12:4:64+t128:75+b16+k32+l110+e8+f8")
-  local b v
+  local V=("-a bakery" "-a tournament" "-a reactive --react $REACT_BEST") b v
+  for v in $REPROBE_EXT; do V+=("-a reactive --react $REPROBE_BASE$v+f8"); done
+  V+=("-a reactive --react 12:4:64+t128:75+b16+k32+l110+e8+f8")
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
     for nt in $DOMP1_NT; do nt_split "$nt"; for b in $DOMP1_BG; do for v in "${V[@]}"; do
       run "$csv" "$rep" "$c:domp1" $v -M phase1 -n "$N" -t "$T" -l 1 --bg-rate "$b" ${CFG[$c]} \
         -s "$DOMP1_SECS" -W "$WARMUP" -c "$CS" -B "$BACKOFF" -C
     done; done; done
+  done; done
+}
+
+# The re-probe in the KV store's open loop: KV_NT, Zipf 0.99, L=1024, 2a, KV_RATES.
+kvprobe() {
+  [ -x "$KV" ] || die "$KV not built"
+  local csv=$OUT/kvprobe.csv
+  [ -s "$csv" ] || echo "rep,config,$("$KV" -H)" >"$csv"
+  local RUNBIN=$KV N T c r v
+  N=${KV_NT%x*}; T=${KV_NT#*x}
+  local V=("$REACT_BEST")
+  for v in $REPROBE_EXT; do V+=("$REPROBE_BASE$v+f8"); done
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for r in $KV_RATES; do for v in "${V[@]}"; do
+      run "$csv" "$rep" "$c:open" -z 0.99 -l 1024 -a reactive --react "$v" -r "$r" -n "$N" -t "$T" \
+        -s "$SECS" -W "$WARMUP" -C -M local ${CFG[$c]}
+    done; done
   done; done
 }
 
@@ -1394,6 +1418,7 @@ for ph in $PHASES; do
     skew) skew ;;
     apps) apps ;;
     domp1) domp1 ;;
+    kvprobe) kvprobe ;;
     g2) g2 ;;
     g2grp) g2grp ;;
     kvg2) kvg2 ;;
