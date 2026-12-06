@@ -323,7 +323,7 @@ static void usage(const char *argv0)
             "  --keep        -M local: keep the global lock at a release without a local waiter\n"
             "                (design.md §3.6); a per-node sweeper releases it on another node's\n"
             "                request (want line) or after the lease\n"
-            "  --keep-poll US|off  sweeper poll period (5; 0 = yield; off = no sweeper: UNSAFE,\n"
+            "  --keep-poll US|off  sweeper poll period (1; 0 = yield; off = no sweeper: UNSAFE,\n"
             "                other nodes wait for a kept lock forever)\n"
             "  --keep-lease US  release a kept lock not acquired for this long (200)\n"
             "  --debug-keep BITS  keep, UNSAFE: 1 = sweeper releases without the submutex,\n"

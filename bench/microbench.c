@@ -568,7 +568,7 @@ static void usage(const char *argv0)
             "                levels at w-1; probe one level higher after P releases, doubling\n"
             "                per lowering (16; 0 = always keep depth-1 levels)\n"
             "  --keep [--keep-poll US --keep-lease US]  -M local: keep the global lock at a\n"
-            "                release without a local waiter (design.md §3.6; poll 5, lease 200)\n"
+            "                release without a local waiter (design.md §3.6; poll 1, lease 200)\n"
             "  --hot K       -a tournament --retain: hot-slot subtree with K slots (design.md\n"
             "                §4g g2): nodes whose g1 cap shows contenders meeting low claim a\n"
             "                slot and acquire through a K-leaf subtree under a new root R\n"

@@ -408,7 +408,7 @@ static void usage(const char *a0)
             "  --retain [--retain-check|-poll|-lease|-max|-probe ...]  tournament locks: prefix\n"
             "                retention (design.md §4g g1; options as ncl_bench)\n"
             "  --keep [--keep-poll US --keep-lease US]  -M local: keep the global lock at a\n"
-            "                release without a local waiter (design.md §3.6; poll 5, lease 200)\n"
+            "                release without a local waiter (design.md §3.6; poll 1, lease 200)\n"
             "  --hot K [--hot-window US --hot-lease US --hot-admit cap|always]  with --retain:\n"
             "                hot-slot subtree on the tournament locks (§4g g2; as ncl_bench)\n"
             "  --bakery-arity K  -a bakery: tree of K-way nodes (0 = flat, default)\n"

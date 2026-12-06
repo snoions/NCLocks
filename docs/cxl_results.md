@@ -2549,3 +2549,7 @@ reactive with and without keep, 72 runs each, all exit 0. Run time after setup (
   locks cannot keep (`keep_full`, not in the apps CSV). The 200 us lease stays.
 
 Not model-checked.
+
+**Default changed (2026-12-06): `--keep-poll 1`.** The apps CSV now also has `keep_skips` and
+`keep_full`. Sweeper CPU on the dev box (ncl_bench 4x2, 2 s, cf): poll 1 used ~1.9 core-seconds
+more than poll 5 over the 4 sweepers, about 0.23 of a core each; not measured on CXL.

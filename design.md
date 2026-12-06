@@ -174,7 +174,10 @@ access, no data invalidation: the data never left the node).
 - **Policy.** Keeping costs only when another node must wait for the sweeper. A run that
   ends by a request with fewer than 8 acquisitions served doubles the lock's backoff
   (releases at this node that do not keep, up to 16384); a run with 8 or more resets it; a
-  lease end leaves it.
+  lease end leaves it. The sweeper polls every 1 us (`--keep-poll`): at 5 us local
+  acquisitions piled up while a requester waited, so runs looked long, the backoff never
+  engaged, and raytrace ran 1.5x slower with keep on CXL (`docs/cxl_results.md`, 2026-12-06
+  09:41).
 - Phase 2a only (`-M local`, needs the submutex); not with g1/g2 or the lock servers. Cost
   on every global acquisition: one want store. Not model-checked.
 

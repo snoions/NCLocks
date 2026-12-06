@@ -727,7 +727,9 @@ static void *sweeper_main(void *arg)
  * ended by another node's request with few acquisitions served doubles the lock's backoff
  * (releases not kept at this node, up to 16384). Not
  * model-checked. */
-int ncl_keep_poll_us = 5, ncl_keep_lease_us = 200, ncl_debug_keep = 0;
+/* Poll 1 us (CXL apps 2026-12-06 09:41: at 5 us raytrace ran 1.5x slower with keep; local
+ * acquisitions piled up while a requester waited, so the backoff never engaged). */
+int ncl_keep_poll_us = 1, ncl_keep_lease_us = 200, ncl_debug_keep = 0;
 
 int ncl_keep_opt(const char *opt, const char *arg)
 {

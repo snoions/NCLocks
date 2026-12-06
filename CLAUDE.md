@@ -153,7 +153,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   release without a local waiter keeps the global lock; a per-node sweeper releases it when
   another node's fresh value appears in the lock's `want` line (written at the start of a
   global acquisition and re-written by the waiter's sweeper every poll) or after the lease
-  (`--keep-poll` 5 us, `--keep-lease` 200 us); backoff per lock and node after runs ended by a
+  (`--keep-poll` 1 us, `--keep-lease` 200 us; 5 us cost raytrace 1.5x); backoff per lock and node after runs ended by a
   request with < 8 hits. `--debug-keep 1|2` must FAIL (ctests `keep_detects_*`). Interposer
   report `keep_*`; `--reuse-stats` (interposer, measurement only) reports how often the
   previous holder was the same node. Not model-checked. `ncl_bench` reports per-node fairness (min/max completions) and
