@@ -871,6 +871,32 @@ add_test(NAME retain_detects_no_sweeper_deadlock
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --retain --retain-probe 0 -b emu -n 4 -t 1 -l 4 -i 20000 --retain-poll off --timeout 15)
 set_tests_properties(retain_detects_sweeper_without_submutex retain_detects_noncontiguous_drop
   retain_detects_no_sweeper_deadlock PROPERTIES WILL_FAIL TRUE)
+# keep (design §3.6, --keep, -M local): stress per base algorithm, with a busy sweeper
+# and zero lease (maximal releasing), one thread per node, many locks, cached-flush; KV
+# and interposition. Must FAIL: the sweeper releasing without the submutex
+# (--debug-keep 1), without the data writeback (--debug-keep 2).
+foreach(alg lamport tournament bakery reactive hybrid)
+  add_test(NAME stress_keep_emu_${alg}
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a ${alg} --keep -b emu -M local -n 6 -t 2 -l 4 -i 20000 -d 2000 --timeout 200)
+endforeach()
+add_test(NAME stress_keep_emu_busy_sweeper
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --keep --keep-poll 0 --keep-lease 0 -b emu -M local -K 4 -n 6 -t 2 -l 2 -i 20000 -d 2000 --timeout 200)
+add_test(NAME stress_keep_emu_t1_l64
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --keep -b emu -M local -n 8 -t 1 -l 64 -i 20000 -d 2000 --timeout 200)
+add_test(NAME stress_keep_cached-flush_n8
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --keep -b cached-flush -M local -n 8 -t 2 -l 2 -i 20000 --timeout 100)
+add_test(NAME kv_emu_keep_local
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a reactive --keep -M local -F 0.9 --share 2:adj ${KV_ARGS})
+add_test(NAME ip_cached-flush_keep_check
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local --keep -n 4 -t 3 -l 512 --nopin --check"
+          $<TARGET_FILE:ncl_ip_test> 12 20000 16 20000)
+set_tests_properties(ip_cached-flush_keep_check PROPERTIES
+  PASS_REGULAR_EXPRESSION "-> PASS(.|\n)*report[^\n]*keep_hit_frac|report[^\n]*keep_hit_frac(.|\n)*-> PASS")
+add_test(NAME keep_detects_sweeper_without_submutex
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a lamport --keep --debug-keep 1 -b emu -M local -n 4 -t 2 -l 4 -i 50000 --timeout 60)
+add_test(NAME keep_detects_no_writeback
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a lamport --keep --debug-keep 2 -b emu -M local -n 4 -t 2 -l 4 -i 50000 --timeout 60)
+set_tests_properties(keep_detects_sweeper_without_submutex keep_detects_no_writeback PROPERTIES WILL_FAIL TRUE)
 # g2 hot-slot subtree (design §4g g2, -a tournament --retain --hot K). Churn: every
 # cold release may claim (--hot-admit always), unused slots are freed at once by the
 # piggybacked lease (--hot-lease 0, several locks), so slots and hot_mode change

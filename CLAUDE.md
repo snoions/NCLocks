@@ -149,7 +149,14 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   `dom_phase_bins` (dominant completions per eighth of a phase: adaptation after a move);
   sweep phase `skew`.
 - Phase 2a local handoff: `NCL_MODE_LOCAL` (`-M local`, cap `-K`), for all variants; see
-  `docs/local_handoff.md`. `ncl_bench` reports per-node fairness (min/max completions) and
+  `docs/local_handoff.md`. `--keep` (design §3.6, 2a only, not with g1/g2 or the servers): a
+  release without a local waiter keeps the global lock; a per-node sweeper releases it when
+  another node's fresh value appears in the lock's `want` line (written at the start of a
+  global acquisition and re-written by the waiter's sweeper every poll) or after the lease
+  (`--keep-poll` 5 us, `--keep-lease` 200 us); backoff per lock and node after runs ended by a
+  request with < 8 hits. `--debug-keep 1|2` must FAIL (ctests `keep_detects_*`). Interposer
+  report `keep_*`; `--reuse-stats` (interposer, measurement only) reports how often the
+  previous holder was the same node. Not model-checked. `ncl_bench` reports per-node fairness (min/max completions) and
   takes `-B` for the base algorithms' spin backoff cap and `-Y next|sibling` for (c)/(e)
   server placement (sibling = SMT sibling of the node's worker; use it when servers must share
   cores, e.g. N=8 on this 10-core host). Always report fairness with

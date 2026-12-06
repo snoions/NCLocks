@@ -172,7 +172,9 @@
 #              at APPS_NT: real pthread mutexes unpinned (plain) and with our thread
 #              placement (--real), then APPS_ALGS (default: Lamport, the tournament, the
 #              flat bakery, reactive (REACT_BEST), tour+g2 and react+g2 with ROB_K slots;
-#              also tour+g1, react+g1: g1's retention alone) in APPS_MODES (default Phase 1 and 2a).
+#              also tour+g1, react+g1: g1's retention alone; react+keep, tour+keep,
+#              bakery+keep: keeping the global lock between local runs, design §3.6, 2a only:
+#              with APPS_MODES including phase1 their phase1 rows are skipped) in APPS_MODES (default Phase 1 and 2a).
 #              Lock cost only: the
 #              programs' data stays in coherent memory on the CPU node; lock state on
 #              MEMNODE. Needs PARSEC (default ../parsec/parsec-3.0 next to the repo) with the
@@ -1278,6 +1280,9 @@ apps() {
     tour+g2) A+=("-a tournament --retain --hot $ROB_K") ;;
     react) A+=("-a reactive --react $REACT_BEST") ;;
     react+g1) A+=("-a reactive --react $REACT_BEST --retain") ;;
+    react+keep) A+=("-a reactive --react $REACT_BEST --keep") ;;
+    tour+keep) A+=("-a tournament --keep") ;;
+    bakery+keep) A+=("-a bakery --keep") ;;
     react+g2) A+=("-a reactive --react $REACT_BEST --retain --hot $ROB_K") ;;
     *) die "APPS_ALGS: unknown variant $v" ;;
   esac; done
@@ -1287,6 +1292,7 @@ apps() {
         app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) plain
         app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) --real -n "$N" -t "$T"
         for m in $APPS_MODES; do for a in "${A[@]}"; do
+          [ "$m" = phase1 ] && [[ "$a" == *--keep* ]] && continue
           app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" ${CFG[$c]} $APPS_OPTS
         done; done
       done

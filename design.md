@@ -139,6 +139,45 @@ For Phase 1 of the evaluation, the base algorithm **is** held across the critica
 - **Announce before entering the gate (Decided by measurement).** Announcing before the gate instead of inside it shortens gate hold time and is safe given the "owner == me means handoff" rule. Measured (Phase 2b, `docs/handoff.md`): both placements are implemented (`-G inside|before`), plus a third, **lazy** (announce inside the gate only after reading a held owner; removed 2026-11-17). **Default: `before`.** Lazy (the earlier default) collapses when the gate is slow relative to the handoff: waiters pile up in the gate unannounced, releasers store FREE, and 2b degrades to Phase 1 (Lamport-2b on cached-flush: 1.03M with `before` vs 0.52M, fairness 0.76, with lazy). A releaser's `pick_waiter` may also probe a single slot when its own acquisition was uncontended, instead of scanning (`-X adaptive`, default; a miss stores FREE and the waiter recovers through the gate). Always probing (`-X probe`, removed 2026-11-17) misses waiters under contention. Neither changes the safety argument above. `before` cuts missed-announcement recoveries ~100x with otherwise similar latency and capacity. The uncontended cost is ≈ +4 round trips, not +1 (announce store, owner load, owner store, announce clear, plus fences), and the release scan of `announce[]` adds up to N−1 loads.
 - **Open:** epoch bits in the owner word, useful for debugging and data-writeback versioning; bit allocation TBD, not implemented. (Phase 2b is deprioritized.)
 
+### 3.6 Keeping the global lock between local runs (keep; Phase 2a; not model-checked)
+
+Local handoff (§3.2) passes global ownership only to a local thread already waiting at
+release. Measured in fluidanimate (interposition, `--reuse-stats`, 2026-12-06): 95% of
+acquisitions find the lock last released by the same node, mostly 1-100 us earlier, and
+none of them is a local handoff (no local waiter at release). With `--keep`, a release
+without a local waiter keeps the global lock: the node stays its owner (`global_held`) with
+the submutex free, and the next local acquisition takes the local-handoff path (no global
+access, no data invalidation: the data never left the node).
+
+- **Request.** Each lock gets a `want` line: one word that any node may write (multi-writer,
+  a line of its own, so a full-line writeback only overwrites another writer's value of the
+  same word). A node starting a global acquisition stores a fresh value (node id + its own
+  sequence number); while that acquisition waits, the node's sweeper stores a fresh value at
+  every poll. Lost or early requests (overwritten by another writer, or written before the
+  keeper started keeping) are therefore repeated until seen.
+- **Release by the sweeper.** Each node's sweeper reads, in one batch, the want lines of its
+  kept locks. A value other than the one it read first after the run started keeping is a
+  request: it try-locks the lock's submutex and, holding it, does the deferred global
+  release (data writeback, base unlock). If the submutex is busy (a local thread holds or
+  waits for it), it sets `revoke` and that thread's release departs instead of keeping or
+  handing off locally. A kept lock not acquired for a lease (200 us) is released the same
+  way.
+- **Safety** rests on the submutex, as for g1's sweeper (§4g): only the submutex holder
+  touches the global lock, and global ownership belongs to the node (§3.2). The sweeper
+  acts on the holder-only state while holding the submutex. Negative tests: the sweeper
+  releasing without the submutex (`--debug-keep 1`) or without the data writeback (`2`)
+  must fail the stress test.
+- **Liveness.** A node waiting for a kept lock gets it after the keeper's next poll (or
+  the lease), whatever the keeper's threads do: the sweeper needs only the free submutex,
+  which no thread holds while waiting for another lock. Without the sweeper
+  (`--keep-poll off`) a kept lock stays with its node until the node detaches.
+- **Policy.** Keeping costs only when another node must wait for the sweeper. A run that
+  ends by a request with fewer than 8 acquisitions served doubles the lock's backoff
+  (releases at this node that do not keep, up to 16384); a run with 8 or more resets it; a
+  lease end leaves it.
+- Phase 2a only (`-M local`, needs the submutex); not with g1/g2 or the lock servers. Cost
+  on every global acquisition: one want store. Not model-checked.
+
 ## 4. Global algorithms
 
 All operate on N node-indexed participants. Every shared variable lives in the uncached metadata region. Insert fences between a store and a later load whose order matters.

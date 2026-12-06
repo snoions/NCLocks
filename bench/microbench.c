@@ -567,6 +567,8 @@ static void usage(const char *argv0)
             "  --retain-probe P  learned keep height: a waiter on level w caps the kept\n"
             "                levels at w-1; probe one level higher after P releases, doubling\n"
             "                per lowering (16; 0 = always keep depth-1 levels)\n"
+            "  --keep [--keep-poll US --keep-lease US]  -M local: keep the global lock at a\n"
+            "                release without a local waiter (design.md §3.6; poll 5, lease 200)\n"
             "  --hot K       -a tournament --retain: hot-slot subtree with K slots (design.md\n"
             "                §4g g2): nodes whose g1 cap shows contenders meeting low claim a\n"
             "                slot and acquire through a K-leaf subtree under a new root R\n"
@@ -649,6 +651,10 @@ int main(int argc, char **argv)
         {"hot-window", required_argument, 0, 1019},
         {"hot-lease", required_argument, 0, 1020},
         {"hot-admit", required_argument, 0, 1021},
+        {"keep", no_argument, 0, 1100},
+        {"keep-poll", required_argument, 0, 1101},
+        {"keep-lease", required_argument, 0, 1102},
+        {"debug-keep", required_argument, 0, 1103},
         {"wait", required_argument, 0, 1004},
         {"ho", required_argument, 0, 1005},
         {"help", no_argument, 0, 'h'},
@@ -741,6 +747,10 @@ int main(int argc, char **argv)
         case 1019: if (ncl_hot_opt(&cfg, "window", optarg) < 0) return 2; break;
         case 1020: if (ncl_hot_opt(&cfg, "lease", optarg) < 0) return 2; break;
         case 1021: if (ncl_hot_opt(&cfg, "admit", optarg) < 0) return 2; break;
+        case 1100: cfg.keep = 1; break;
+        case 1101: if (ncl_keep_opt("poll", optarg) < 0) return 2; break;
+        case 1102: if (ncl_keep_opt("lease", optarg) < 0) return 2; break;
+        case 1103: if (ncl_keep_opt("debug", optarg) < 0) return 2; break;
         case 1023:
             skew = atof(optarg);
             if (!(skew > 0 && skew <= 1)) {

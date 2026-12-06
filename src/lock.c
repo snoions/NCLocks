@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <time.h>
 
 #define NCL_MAGIC 0x4e434c4f434b5331ull /* "NCLOCKS1" */
@@ -59,6 +60,19 @@ struct ncl_local_lock {
     int need_grant;       /* HANDOFF_OPTS CLEAR: handoff seen via owner, grant not yet seen */
     uint64_t srv_grant;   /* SERVER in HANDOFF: grant word (seq + hint) for the release */
     struct ncl_data_ctx dc; /* protected data (data layer, design §2.1) */
+    /* keep (design §3.6). Holder-only unless marked: */
+    ncl_line_t *want;     /* the lock's want line: any node writes word 0 */
+    _Atomic int kept;     /* the node holds the global lock and no local thread holds it
+                             (set by a keeping release, cleared by the next local acquirer;
+                             read by the sweeper) */
+    _Atomic int revoke;   /* set by the sweeper (submutex busy, a request seen): the next
+                             release departs */
+    _Atomic uint64_t kept_since; /* ns of the keeping release (the sweeper's lease) */
+    _Atomic int want_base_set;   /* 0 at each run's first keep; the sweeper then records */
+    uint64_t want_base;          /* ...the want value it reads first (sweeper only) */
+    int kslot;            /* index in the node's kept set while this run keeps, else -1 */
+    int keep_hits;        /* acquisitions served from the kept lock in this run */
+    int keep_skip, keep_bo; /* backoff: releases left not to keep, its exponent */
     struct ncl_node_stats st;
 } NCL_ALIGNED(NCL_CACHELINE);
 
@@ -79,6 +93,12 @@ struct ncl_node_ctx {
     _Atomic int sweeper_stop;
     struct ncl_base_stats sweep_st; /* written by the sweeper only; read after join */
     struct ncl_qnode sweep_q;       /* the sweeper's (or detach's) submutex queue node */
+    /* keep (design §3.6) */
+#define KEEP_SET 256
+#define KEEP_WAIT 64
+    _Atomic int kset[KEEP_SET];   /* locks + 1 whose current run keeps (0 = free) */
+    _Atomic int kwait[KEEP_WAIT]; /* locks + 1 a local thread is acquiring globally */
+    _Atomic uint64_t want_seq;    /* this node's want values */
     /* g2 lease scan */
     _Atomic uint64_t hot_scan_at;
     _Atomic int hot_scanning;
@@ -114,6 +134,8 @@ static size_t handoff_lines(const struct ncl_sys_cfg *c, int P)
      * ~1 run in 10 on emu, which writes a line back word by word). */
     return 1 + (c->handoff_wait == NCL_WAIT_OWN && !c->debug_grant_line ? (size_t)P : 0);
 }
+/* keep: the want line, after the base and handoff lines. */
+static size_t keep_lines(const struct ncl_sys_cfg *c) { return c->keep ? 1 : 0; }
 static size_t handoff_scan_lines(const struct ncl_sys_cfg *c, int P)
 {
     if (c->mode != NCL_MODE_HANDOFF || c->alg == NCL_ALG_SERVER)
@@ -320,6 +342,12 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
         fprintf(stderr, "ncl: %s needs the local submutex (no ablation)\n", ncl_alg_name(c->alg));
         return -1;
     }
+    if (c->keep && (c->mode != NCL_MODE_LOCAL || c->no_submutex || c->retain || server ||
+                    c->alg == NCL_ALG_PTHREAD)) {
+        fprintf(stderr, "ncl: --keep: local mode (-M local) with the submutex, not with --retain, "
+                        "the servers or pthread\n");
+        return -1;
+    }
     int P = c->no_submutex ? c->nnodes * c->threads_per_node : c->nnodes;
     if (P < 1 || P > NCL_MAX_PARTICIPANTS) {
         fprintf(stderr, "ncl: %d participants exceeds NCL_MAX_PARTICIPANTS=%d\n", P,
@@ -338,7 +366,7 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
         fprintf(stderr, "ncl: pad_lines must be in [0, 1024]\n");
         return -1;
     }
-    size_t lines_per_lock = base_lines + handoff_lines(c, P) + (size_t)c->pad_lines;
+    size_t lines_per_lock = base_lines + handoff_lines(c, P) + keep_lines(c) + (size_t)c->pad_lines;
     size_t scan_per_lock = base_scan + handoff_scan_lines(c, P);
     if (!c->raw_layout) {
         /* Stride rule: avoid per-lock strides that are multiples of 512 B (8 lines),
@@ -684,6 +712,196 @@ static void *sweeper_main(void *arg)
     return NULL;
 }
 
+/* ---- keep (design §3.6) ------------------------------------------------------
+ * A release without a local waiter may keep the global lock: the node stays its owner
+ * (global_held) with the submutex free, and a later local acquisition takes the local
+ * handoff path. Another node starting a global acquisition writes a fresh value to the
+ * lock's want line (any node writes it; one word in a line of its own), and its sweeper
+ * writes a fresh one at every poll while that acquisition waits. The keeper's sweeper
+ * reads the want lines of its kept locks; a value other than the one it read first after
+ * the run started keeping is a request. It then try-locks the submutex and does the
+ * deferred global release (data writeback, base unlock); if a local thread holds or waits
+ * for the submutex it sets `revoke` and that thread's release departs. A kept lock not
+ * acquired for ncl_keep_lease_us is released the same way. Safety rests on the submutex:
+ * only its holder touches the global lock. A run that kept but served no acquisition
+ * ended by another node's request with few acquisitions served doubles the lock's backoff
+ * (releases not kept at this node, up to 16384). Not
+ * model-checked. */
+int ncl_keep_poll_us = 5, ncl_keep_lease_us = 200, ncl_debug_keep = 0;
+
+int ncl_keep_opt(const char *opt, const char *arg)
+{
+    if (!strcmp(opt, "poll") && !strcmp(arg, "off")) {
+        ncl_keep_poll_us = -1;
+        return 0;
+    }
+    char *end;
+    long v = strtol(arg, &end, 10);
+    if (*arg == 0 || *end || v < 0 || v > 100000000) {
+        fprintf(stderr, "--keep-%s: a number >= 0%s\n", opt, !strcmp(opt, "poll") ? " or off" : "");
+        return -1;
+    }
+    if (!strcmp(opt, "poll")) ncl_keep_poll_us = (int)v;
+    else if (!strcmp(opt, "lease")) ncl_keep_lease_us = (int)v;
+    else if (!strcmp(opt, "debug")) ncl_debug_keep = (int)v;
+    else return -1;
+    return 0;
+}
+
+const char *ncl_keep_describe(char *buf, size_t n)
+{
+    if (!cfg.keep) {
+        snprintf(buf, n, "-");
+        return buf;
+    }
+    char poll[16];
+    if (ncl_keep_poll_us < 0)
+        snprintf(poll, sizeof poll, "off");
+    else
+        snprintf(poll, sizeof poll, "%d", ncl_keep_poll_us);
+    snprintf(buf, n, "poll%s/lease%d", poll, ncl_keep_lease_us);
+    return buf;
+}
+
+/* A fresh want value of node C (never 0, never repeated by C). */
+static void keep_announce(struct ncl_node_ctx *C, struct ncl_local_lock *L, struct ncl_base_stats *st)
+{
+    uint64_t q = atomic_fetch_add_explicit(&C->want_seq, 1, memory_order_relaxed) + 1;
+    ncl_uc_store(L->want, (q << 8) | (uint64_t)(C->node + 1));
+    NCL_STAT(st->keep_announces++);
+}
+
+/* Holder (under the submutex): put this run in the node's kept set; 0 if it is full. */
+static int keep_insert(struct ncl_node_ctx *C, struct ncl_local_lock *L, int lock)
+{
+    for (int i = 0; i < KEEP_SET; i++) {
+        int z = 0;
+        if (atomic_load_explicit(&C->kset[i], memory_order_relaxed) == 0 &&
+            atomic_compare_exchange_strong(&C->kset[i], &z, lock + 1)) {
+            L->kslot = i;
+            atomic_store_explicit(&L->want_base_set, 0, memory_order_relaxed);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* How a run that kept ended. Backoff (the lock's releases not kept at this node): a run
+ * ended by another node's request with fewer than KEEP_MIN_HITS acquisitions served
+ * doubles it (that node waited for our sweeper: dev box 2026-12-06, streamcluster 4x4
+ * ran 4x slower with ~3 hits per run); a run with that many resets it; a lease end
+ * leaves it (nobody waited). */
+enum { KEEP_END_OTHER, KEEP_END_WANT, KEEP_END_LEASE };
+#define KEEP_MIN_HITS 8
+#define KEEP_MAX_BO 14 /* backoff up to 16384 releases (1024: streamcluster 16x1 still
+                          ~750 waited-for requests per run, one per pair per 1024) */
+
+/* Holder, at the global release that ends a run (under the submutex). */
+static void keep_end(struct ncl_node_ctx *C, struct ncl_local_lock *L, int why,
+                     struct ncl_base_stats *st)
+{
+    /* Always: a sweeper that read the kept set before the run ended may set revoke late. */
+    atomic_store_explicit(&L->kept, 0, memory_order_relaxed);
+    atomic_store_explicit(&L->revoke, 0, memory_order_relaxed);
+    if (L->kslot < 0)
+        return;
+    atomic_store_explicit(&C->kset[L->kslot], 0, memory_order_release);
+    L->kslot = -1;
+    if (L->keep_hits == 0)
+        NCL_STAT(st->keep_idle++);
+    if (L->keep_hits >= KEEP_MIN_HITS) {
+        L->keep_bo = 0;
+    } else if (why == KEEP_END_WANT) {
+        if (L->keep_bo < KEEP_MAX_BO)
+            L->keep_bo++;
+        L->keep_skip = 1 << L->keep_bo;
+    }
+    L->keep_hits = 0;
+}
+
+/* Sweeper: release kept lock l for a request (lease = 0) or on lease expiry. */
+static void keep_revoke(struct ncl_node_ctx *C, int l, int lease)
+{
+    struct ncl_local_lock *L = &C->local[l];
+    const int nolock = NCL_UNLIKELY(ncl_debug_keep & 1); /* UNSAFE: races a local acquirer */
+    if (!nolock && !ncl_sub_trylock(&L->sub, &C->sweep_q)) {
+        if (!lease && !atomic_exchange_explicit(&L->revoke, 1, memory_order_relaxed))
+            NCL_STAT(C->sweep_st.keep_forced++);
+        return;
+    }
+    if (L->global_held && L->kslot >= 0 && (nolock || atomic_load_explicit(&L->kept, memory_order_relaxed))) {
+        static const struct ncl_range none;
+        if (!(ncl_debug_keep & 2)) /* UNSAFE without the writeback */
+            ncl_data_release(&L->dc, &none, 0, 1, 0);
+        L->global_held = 0;
+        L->st.global_releases++;
+        ncl_base_unlock(&L->base, L->holder, L->path, &C->sweep_st);
+        keep_end(C, L, lease ? KEEP_END_LEASE : KEEP_END_WANT, &C->sweep_st);
+        if (lease)
+            NCL_STAT(C->sweep_st.keep_lease_revokes++);
+        else
+            NCL_STAT(C->sweep_st.keep_want_revokes++);
+    }
+    if (!nolock)
+        ncl_sub_unlock(&L->sub);
+}
+
+static void *keep_sweeper_main(void *arg)
+{
+    struct ncl_node_ctx *C = arg;
+    enum { CHUNK = 64 };
+    ncl_line_t *ls[CHUNK];
+    uint64_t v[CHUNK];
+    int lk[CHUNK];
+    const uint64_t lease_ns = (uint64_t)ncl_keep_lease_us * 1000u;
+#ifdef PR_SET_TIMERSLACK
+    prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0); /* nanosleep's default 50 us slack: 1 us */
+#endif
+    while (!atomic_load_explicit(&C->sweeper_stop, memory_order_relaxed)) {
+        /* Our waiting acquisitions: a fresh request each poll (a keeper may have
+         * recorded our first one as its base). */
+        for (int i = 0; i < KEEP_WAIT; i++) {
+            int l = atomic_load_explicit(&C->kwait[i], memory_order_relaxed) - 1;
+            if (l >= 0)
+                keep_announce(C, &C->local[l], &C->sweep_st);
+        }
+        /* Our kept locks: requests and leases. */
+        int n = 0;
+        for (int i = 0; i <= KEEP_SET; i++) {
+            int l = i < KEEP_SET ? atomic_load_explicit(&C->kset[i], memory_order_acquire) - 1 : -1;
+            if (l >= 0) {
+                ls[n] = C->local[l].want;
+                lk[n++] = l;
+            }
+            if (n && (n == CHUNK || i == KEEP_SET)) {
+                NCL_STAT(C->sweep_st.keep_polls++);
+                ncl_uc_load_many(ls, n, v);
+                const uint64_t now = now_ns();
+                for (int x = 0; x < n; x++) {
+                    struct ncl_local_lock *L = &C->local[lk[x]];
+                    if (!atomic_load_explicit(&L->want_base_set, memory_order_relaxed)) {
+                        L->want_base = v[x];
+                        atomic_store_explicit(&L->want_base_set, 1, memory_order_relaxed);
+                    } else if (v[x] != L->want_base) {
+                        keep_revoke(C, lk[x], 0);
+                    } else if (atomic_load_explicit(&L->kept, memory_order_relaxed) &&
+                               now - atomic_load_explicit(&L->kept_since, memory_order_relaxed) >= lease_ns) {
+                        keep_revoke(C, lk[x], 1);
+                    }
+                }
+                n = 0;
+            }
+        }
+        if (ncl_keep_poll_us > 0) {
+            struct timespec ts = {ncl_keep_poll_us / 1000000, (long)(ncl_keep_poll_us % 1000000) * 1000};
+            nanosleep(&ts, NULL);
+        } else {
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
 /* g2 lease eviction (design §4g g2 trigger 1), piggybacked on global releases: at
  * most once per lease/4, one worker walks the locks where this node holds a hot slot
  * and frees those it has not acquired for a lease, after try-locking their submutex
@@ -804,13 +1022,16 @@ static int node_attach_ctx(int node_id)
         }
         ncl_data_ctx_init(&local[l].dc, d[l].data_len ? ncl_data_ptr(d[l].data_off) : NULL,
                           d[l].data_len);
+        local[l].kslot = -1;
+        if (cfg.keep)
+            local[l].want = mb + hdr->base_lines + handoff_lines(&cfg, hdr->participants);
     }
     ctxs[node_id] = C;
     if (!nattached++)
         proc_ctx = C;
-    if (cfg.retain && ncl_retain_poll_us >= 0) {
+    if ((cfg.retain && ncl_retain_poll_us >= 0) || (cfg.keep && ncl_keep_poll_us >= 0)) {
         atomic_store(&C->sweeper_stop, 0);
-        if (pthread_create(&C->sweeper_tid, NULL, sweeper_main, C))
+        if (pthread_create(&C->sweeper_tid, NULL, cfg.keep ? keep_sweeper_main : sweeper_main, C))
             return -1;
         C->sweeper_on = 1;
     }
@@ -836,6 +1057,21 @@ static void node_detach_ctx(struct ncl_node_ctx *C)
                 ncl_tour_hot_free(&local[l].base, NULL);
                 ncl_sub_unlock(&local[l].sub);
             }
+    /* keep: release every kept lock: other nodes may be waiting for them. */
+    if (cfg.keep)
+        for (int l = 0; l < cfg.nlocks; l++) {
+            struct ncl_local_lock *L = &local[l];
+            ncl_sub_lock(&L->sub, &C->sweep_q);
+            if (L->global_held && L->kslot >= 0) {
+                static const struct ncl_range none;
+                ncl_data_release(&L->dc, &none, 0, 1, 0);
+                L->global_held = 0;
+                L->st.global_releases++;
+                ncl_base_unlock(&L->base, L->holder, L->path, &C->sweep_st);
+                keep_end(C, L, KEEP_END_OTHER, &C->sweep_st);
+            }
+            ncl_sub_unlock(&L->sub);
+        }
     /* Drop every kept level: other nodes may be waiting on them. */
     if (cfg.retain)
         for (int l = 0; l < cfg.nlocks; l++)
@@ -1226,12 +1462,26 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
         ncl_fence_acq();
         L->st.acquires++;
         NCL_STAT(L->st.path[NCL_PATH_LOCAL_HANDOFF]++);
+        if (cfg.keep && atomic_load_explicit(&L->kept, memory_order_relaxed)) {
+            /* keep: the node kept the lock since its last release. */
+            atomic_store_explicit(&L->kept, 0, memory_order_relaxed);
+            L->keep_hits++;
+            NCL_STAT(L->st.base.keep_hits++);
+        }
         ncl_data_acquired(&L->dc, 0, r, n);
         return 1;
     }
 
     struct ncl_base_stats tmp = {0};
     int path;
+    /* keep: ask a keeper to let go (our sweeper repeats it while we wait). */
+    int kw = -1;
+    if (cfg.keep) {
+        int z = 0, i = t->local_idx % KEEP_WAIT;
+        if (atomic_compare_exchange_strong(&C->kwait[i], &z, lock + 1))
+            kw = i;
+        keep_announce(C, L, &tmp);
+    }
     if (cfg.alg == NCL_ALG_SERVER) {
         uint64_t g = ncl_srv_acquire(t, lock);
         path = NCL_PATH_SERVER;
@@ -1249,6 +1499,8 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
     } else {
         path = ncl_base_lock(&L->base, part, &tmp);
     }
+    if (kw >= 0)
+        atomic_store_explicit(&C->kwait[kw], 0, memory_order_relaxed);
 
     /* Global lock held: holder-only fields below (they stay with the lock,
      * not the thread, so any local thread can do the global release). */
@@ -1282,6 +1534,25 @@ void ncl_release(int lock, const struct ncl_range *hints, int nhints)
                 NCL_STAT(L->st.cap_releases++);
         }
     }
+    /* keep (design §3.6): no local waiter, so keep the global lock unless another node
+     * asked (revoke) or the lock's backoff says no. A request seen by the sweeper also
+     * ends a run of local handoffs. */
+    int keep = 0, revoked = 0;
+    if (cfg.keep) {
+        if (atomic_load_explicit(&L->revoke, memory_order_relaxed)) {
+            departing = revoked = 1;
+        } else if (departing) {
+            if (L->keep_skip > 0) {
+                L->keep_skip--;
+                NCL_STAT(L->st.base.keep_skips++);
+            } else if (L->kslot >= 0 || keep_insert(C, L, lock)) {
+                keep = 1;
+                departing = 0;
+            } else {
+                NCL_STAT(L->st.base.keep_full++);
+            }
+        }
+    }
 
     /* Data layer (design §2.1): remember the dirty ranges; on departure write
      * them back eagerly (design §2 rule 5). Overlap (ncl_wb_overlap,
@@ -1297,12 +1568,20 @@ void ncl_release(int lock, const struct ncl_range *hints, int nhints)
     if (!departing) {
         /* Cohort pass: keep global ownership in the node. Fence so this
          * thread's uncached stores reach the device first. */
-        L->handoffs++;
+        if (keep) {
+            NCL_STAT(L->st.base.keep_keeps++);
+            atomic_store_explicit(&L->kept_since, now_ns(), memory_order_relaxed);
+            atomic_store_explicit(&L->kept, 1, memory_order_relaxed);
+        } else {
+            L->handoffs++;
+        }
         ncl_fence();
         ncl_sub_unlock(&L->sub);
         return;
     }
 
+    if (cfg.keep)
+        keep_end(C, L, revoked ? KEEP_END_WANT : KEEP_END_OTHER, &L->st.base);
     L->global_held = 0;
     L->st.global_releases++;
     if (cfg.alg == NCL_ALG_SERVER && cfg.mode == NCL_MODE_HANDOFF)

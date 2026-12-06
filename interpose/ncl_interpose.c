@@ -31,9 +31,10 @@
  * Options (NCL_OPTS, whitespace-separated): -a ALG, -b BACKEND, -M phase1|local,
  * -K CAP, -n NODES, -t THREADS_PER_NODE (mapping), -l POOL (max mutexes, default
  * 16384), -B BACKOFF, -L DEV_LAT_NS, -U uniform|split, --react S, --retain,
- * --retain-check|poll|lease|max|probe ARG, --hot K, --hot-window|lease|admit ARG
+ * --retain-check|poll|lease|max|probe ARG, --keep [--keep-poll|lease US], --hot K, --hot-window|lease|admit ARG
  * (as in ncl_bench), --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
- * --nopin, --stats FILE (append the report there instead of stderr), --real
+ * --nopin, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
+ * --stats FILE (append the report there instead of stderr), --real
  * (baseline: every mutex stays a real pthread mutex, threads are mapped and
  * pinned as above; no shared region), --check (debug: abort on a mutual-exclusion
  * violation, checked with a process-wide occupancy count per lock; adds a coherent
@@ -119,6 +120,7 @@ static void fatal(const char *msg)
 
 static struct ncl_sys_cfg cfg;
 static int pool = 16384, map_T = 1, map_rr = 0, pin = 1, real_mode = 0, check = 0;
+static int reuse; /* --reuse-stats */
 static const char *stats_path;
 static _Atomic int ready;
 static double t_start, t_ready; /* constructor entry, end of setup (CLOCK_MONOTONIC s) */
@@ -169,6 +171,8 @@ static int parse_opts(const char *s)
         else if (!strcmp(o, "--react")) { ARG(); if (ncl_react_parse(a) < 0) return -1; }
         else if (!strcmp(o, "--retain")) cfg.retain = 1;
         else if (!strcmp(o, "--hot")) { ARG(); if (ncl_hot_opt(&cfg, "slots", a) < 0) return -1; }
+        else if (!strcmp(o, "--keep")) cfg.keep = 1;
+        else if (!strncmp(o, "--keep-", 7)) { ARG(); if (ncl_keep_opt(o + 7, a) < 0) return -1; }
         else if (!strncmp(o, "--retain-", 9)) { ARG(); if (ncl_retain_opt(o + 9, a) < 0) return -1; }
         else if (!strncmp(o, "--hot-", 6)) { ARG(); if (ncl_hot_opt(&cfg, o + 6, a) < 0) return -1; }
         else if (!strcmp(o, "--mem-node")) { ARG(); cfg.mem_node = atoi(a) + 1; }
@@ -186,6 +190,7 @@ static int parse_opts(const char *s)
         else if (!strcmp(o, "--nopin")) pin = 0;
         else if (!strcmp(o, "--real")) real_mode = 1;
         else if (!strcmp(o, "--check")) check = 1;
+        else if (!strcmp(o, "--reuse-stats")) reuse = 1;
         else if (!strcmp(o, "--check-plain")) check = 2;
         else if (!strcmp(o, "--stats")) { ARG(); stats_path = strdup(a); }
         else {
@@ -317,8 +322,48 @@ static struct tstate *ttab[MAX_THREADS]; /* by creation index k: the SIGUSR1 dum
  * occupancy per lock, and its holder (thread k + 1, 0 = none) for the dump. */
 static _Atomic int *occ, *holder;
 
+/* --reuse-stats (measurement only, not a protocol: plain coherent process memory,
+ * which all nodes share in this process): per lock, the node that released it last and
+ * when. At every acquisition: was the previous holder this node, and how long ago did it
+ * release? Tells how many acquisitions a node could serve from a lock it kept. */
+static _Atomic int *last_node;
+static _Atomic uint64_t *last_rel;
+#define REUSE_BUCKETS 6 /* gap since the same node's release: <1, <10, <100 us, <1, <10 ms, more */
+static _Atomic uint64_t n_reuse_first, n_reuse_other, n_reuse_same[REUSE_BUCKETS];
+static _Atomic uint64_t n_reuse_runs; /* acquisitions that start a run of one node's */
+static uint64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+static void reuse_enter(int x)
+{
+    const int n = atomic_load_explicit(&last_node[x], memory_order_relaxed);
+    if (n < 0) {
+        atomic_fetch_add_explicit(&n_reuse_first, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&n_reuse_runs, 1, memory_order_relaxed);
+    } else if (n != ts.node) {
+        atomic_fetch_add_explicit(&n_reuse_other, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&n_reuse_runs, 1, memory_order_relaxed);
+    } else {
+        uint64_t g = now_ns() - atomic_load_explicit(&last_rel[x], memory_order_relaxed);
+        int b = 0;
+        for (uint64_t lim = 1000; b < REUSE_BUCKETS - 1 && g >= lim; lim *= 10)
+            b++;
+        atomic_fetch_add_explicit(&n_reuse_same[b], 1, memory_order_relaxed);
+    }
+}
+static void reuse_leave(int x)
+{
+    atomic_store_explicit(&last_rel[x], now_ns(), memory_order_relaxed);
+    atomic_store_explicit(&last_node[x], ts.node, memory_order_relaxed);
+}
+
 static void check_enter(int x, int k)
 {
+    if (reuse)
+        reuse_enter(x);
     if (!check)
         return;
     if (check == 2) {
@@ -345,6 +390,8 @@ static void check_enter(int x, int k)
 
 static void check_leave(int x, int k)
 {
+    if (reuse)
+        reuse_leave(x);
     if (!check)
         return;
     if (check == 2) {
@@ -748,6 +795,14 @@ __attribute__((constructor)) static void ncl_ip_init(void)
         if (!occ || !holder)
             fatal("out of memory");
     }
+    if (reuse) {
+        last_node = malloc((size_t)pool * sizeof *last_node);
+        last_rel = calloc((size_t)pool, sizeof *last_rel);
+        if (!last_node || !last_rel)
+            fatal("out of memory");
+        for (int i = 0; i < pool; i++)
+            atomic_init(&last_node[i], -1);
+    }
     signal(SIGUSR1, dump_threads);
     {
         struct sigaction sa;
@@ -807,6 +862,30 @@ __attribute__((destructor)) static void ncl_ip_fini(void)
             fprintf(f, " react_lamport=%.3f react_tour=%.3f react_bakery=%.3f switches=%llu",
                     (double)m[0] / ra, (double)m[1] / ra, (double)m[2] / ra,
                     (unsigned long long)(st.base.react_up + st.base.react_down));
+    }
+    if (cfg.keep) {
+        const struct ncl_base_stats *b = &st.base;
+        double d = st.acquires ? (double)st.acquires : 1.0;
+        fprintf(f, " keep_hit_frac=%.4f keep_keeps=%llu keep_want_revokes=%llu keep_lease_revokes=%llu"
+                   " keep_forced=%llu keep_idle=%llu keep_skips=%llu keep_full=%llu",
+                b->keep_hits / d, (unsigned long long)b->keep_keeps,
+                (unsigned long long)b->keep_want_revokes, (unsigned long long)b->keep_lease_revokes,
+                (unsigned long long)b->keep_forced, (unsigned long long)b->keep_idle,
+                (unsigned long long)b->keep_skips, (unsigned long long)b->keep_full);
+    }
+    if (reuse) {
+        /* Fractions of all acquisitions: previous holder another node / none; the same
+         * node, by the gap since its release; and acquisitions per run of one node. */
+        uint64_t same = 0, tot;
+        for (int b = 0; b < REUSE_BUCKETS; b++)
+            same += n_reuse_same[b];
+        tot = same + n_reuse_first + n_reuse_other;
+        double d = tot ? (double)tot : 1.0;
+        fprintf(f, " reuse_other=%.4f reuse_first=%.4f reuse_same=%.4f reuse_same_gaps=", n_reuse_other / d,
+                n_reuse_first / d, same / d);
+        for (int b = 0; b < REUSE_BUCKETS; b++)
+            fprintf(f, "%s%.4f", b ? ";" : "", n_reuse_same[b] / d);
+        fprintf(f, " reuse_run=%.1f", n_reuse_runs ? (double)tot / (double)n_reuse_runs : 0.0);
     }
     fprintf(f, " setup_s=%.3f run_s=%.3f", t_ready - t_start, t_end - t_ready);
     fprintf(f, " threads_per_node=");

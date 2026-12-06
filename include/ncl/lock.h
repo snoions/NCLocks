@@ -220,6 +220,11 @@ struct ncl_sys_cfg {
                                kept levels (ncl_retain_poll_us, ncl_retain_lease_us) */
     int hot_slots;          /* > 0: TOURNAMENT hot-slot subtree with this many slots
                                (design §4g g2; a power of 2; needs retain) */
+    int keep;               /* 1: keep the global lock at a release without a local waiter
+                               (LOCAL mode, the submutex, not with retain or the servers;
+                               design §3.6): a later local acquisition needs no global work;
+                               a per-node sweeper releases it when another node asks (want
+                               line) or after ncl_keep_lease_us */
     /* EMU split: write back only the stored word of a cached metadata line (the old
      * model). Default 0: write back the node's whole line, as hardware does. */
     int emu_word_wb;
@@ -293,6 +298,18 @@ extern int ncl_retain_poll_us, ncl_retain_lease_us;
  * --retain-probe P (learned keep height, 0 = always keep). opt: "check", "poll",
  * "lease", "max", "probe". 0 or -1 (message printed). */
 int ncl_retain_opt(const char *opt, const char *arg);
+/* cfg.keep (design §3.6; set in every process before ncl_node_attach): sweeper poll
+ * period (us; 0 = sched_yield between polls; < 0 = no sweeper: a negative test, other
+ * nodes wait for a kept lock forever) and lease (us since the last local release; the
+ * sweeper releases a kept lock then). Defaults 5 and 200. ncl_debug_keep, UNSAFE: 1 = the
+ * sweeper releases without the submutex, 2 = without the data writeback; both must FAIL
+ * the stress test. */
+extern int ncl_keep_poll_us, ncl_keep_lease_us, ncl_debug_keep;
+/* --keep-poll US|off, --keep-lease US, --debug-keep BITS. opt: "poll", "lease",
+ * "debug". 0 or -1 (message printed). */
+int ncl_keep_opt(const char *opt, const char *arg);
+/* "poll5/lease200" ("-" if !cfg.keep). */
+const char *ncl_keep_describe(char *buf, size_t n);
 /* "both/poll10/lease1000/max0"-style description for reports ("-" if !cfg.retain). */
 const char *ncl_retain_describe(char *buf, size_t n);
 /* --hot K (sets cfg->hot_slots; the caller passes its cfg), --hot-window US,

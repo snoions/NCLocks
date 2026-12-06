@@ -265,6 +265,16 @@ struct ncl_base_stats {
     uint64_t hot_mode_sets;     /* g2: hot_mode set by a claimer */
     uint64_t hot_mode_clears;   /* g2: hot_mode cleared (every slot free) */
     uint64_t hot_clear_checks;  /* g2: slot-table reads by the clear check */
+    uint64_t keep_keeps;        /* keep: global releases deferred (the node kept the lock) */
+    uint64_t keep_hits;         /* keep: acquisitions served from a kept lock */
+    uint64_t keep_skips;        /* keep: releases not kept, the lock's backoff */
+    uint64_t keep_full;         /* keep: releases not kept, the node's kept set full */
+    uint64_t keep_want_revokes; /* keep: deferred releases done by the sweeper for a request */
+    uint64_t keep_lease_revokes; /* keep: ...on lease expiry */
+    uint64_t keep_forced;       /* keep: the sweeper found the submutex busy; the next release departed */
+    uint64_t keep_idle;         /* keep: runs that kept but served no acquisition */
+    uint64_t keep_polls;        /* keep: sweeper batch reads of want lines */
+    uint64_t keep_announces;    /* keep: want stores (a global acquisition starting, sweeper refresh) */
 };
 
 #define NCL_BASE_STATS_N (sizeof(struct ncl_base_stats) / sizeof(uint64_t))

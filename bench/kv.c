@@ -407,6 +407,8 @@ static void usage(const char *a0)
             "                (-a reactive: they start in tournament mode; --react off pins them)\n"
             "  --retain [--retain-check|-poll|-lease|-max|-probe ...]  tournament locks: prefix\n"
             "                retention (design.md §4g g1; options as ncl_bench)\n"
+            "  --keep [--keep-poll US --keep-lease US]  -M local: keep the global lock at a\n"
+            "                release without a local waiter (design.md §3.6; poll 5, lease 200)\n"
             "  --hot K [--hot-window US --hot-lease US --hot-admit cap|always]  with --retain:\n"
             "                hot-slot subtree on the tournament locks (§4g g2; as ncl_bench)\n"
             "  --bakery-arity K  -a bakery: tree of K-way nodes (0 = flat, default)\n"
@@ -483,6 +485,10 @@ int main(int argc, char **argv)
                                  {"hot-window", required_argument, 0, 1021},
                                  {"hot-lease", required_argument, 0, 1022},
                                  {"hot-admit", required_argument, 0, 1023},
+        {"keep", no_argument, 0, 1100},
+        {"keep-poll", required_argument, 0, 1101},
+        {"keep-lease", required_argument, 0, 1102},
+        {"debug-keep", required_argument, 0, 1103},
                                  HARNESS_LONGOPTS,
                                  {0, 0, 0, 0}};
     int c;
@@ -559,6 +565,10 @@ int main(int argc, char **argv)
         case 1021: if (ncl_hot_opt(&cfg, "window", optarg) < 0) return 2; break;
         case 1022: if (ncl_hot_opt(&cfg, "lease", optarg) < 0) return 2; break;
         case 1023: if (ncl_hot_opt(&cfg, "admit", optarg) < 0) return 2; break;
+        case 1100: cfg.keep = 1; break;
+        case 1101: if (ncl_keep_opt("poll", optarg) < 0) return 2; break;
+        case 1102: if (ncl_keep_opt("lease", optarg) < 0) return 2; break;
+        case 1103: if (ncl_keep_opt("debug", optarg) < 0) return 2; break;
         case 1007:
             if (ncl_react_parse(optarg) < 0) { usage(argv[0]); return 2; }
             break;

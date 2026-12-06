@@ -205,6 +205,13 @@ static int node_main(int node)
                (unsigned long)sb.ret_acq_drops, (unsigned long)sb.ret_rel_drops,
                (unsigned long)sb.ret_sweep_drops, (unsigned long)sb.ret_lease_drops,
                (unsigned long)sb.ret_sweep_busy);
+    if (sb.keep_keeps || sb.keep_announces)
+        printf(" keep_keeps=%lu keep_hits=%lu keep_want_revokes=%lu keep_lease_revokes=%lu"
+               " keep_forced=%lu keep_idle=%lu keep_skips=%lu keep_full=%lu",
+               (unsigned long)sb.keep_keeps, (unsigned long)sb.keep_hits,
+               (unsigned long)sb.keep_want_revokes, (unsigned long)sb.keep_lease_revokes,
+               (unsigned long)sb.keep_forced, (unsigned long)sb.keep_idle,
+               (unsigned long)sb.keep_skips, (unsigned long)sb.keep_full);
     if (sb.hot_acqs || sb.hot_claims || sb.hot_r_acqs)
         printf(" hot_acqs=%lu hot_r_acqs=%lu hot_claims=%lu hot_full=%lu hot_free_fair=%lu"
                " hot_free_lease=%lu hot_mode_sets=%lu hot_mode_clears=%lu",
@@ -313,6 +320,14 @@ static void usage(const char *argv0)
             "  --debug-retain BITS  retain, UNSAFE: 1 = sweeper drops without the submutex,\n"
             "                2 = release drops only the waiter's level (not contiguous)\n"
             "  --retain-delay NS  DEBUG: acquirer spins between reading its kept levels and climbing\n"
+            "  --keep        -M local: keep the global lock at a release without a local waiter\n"
+            "                (design.md §3.6); a per-node sweeper releases it on another node's\n"
+            "                request (want line) or after the lease\n"
+            "  --keep-poll US|off  sweeper poll period (5; 0 = yield; off = no sweeper: UNSAFE,\n"
+            "                other nodes wait for a kept lock forever)\n"
+            "  --keep-lease US  release a kept lock not acquired for this long (200)\n"
+            "  --debug-keep BITS  keep, UNSAFE: 1 = sweeper releases without the submutex,\n"
+            "                2 = without the data writeback\n"
             "  --hot-probe   -a tournament: also read hot_mode (never set) in the root's entry check\n"
             "  --hot K       -a tournament --retain: hot-slot subtree, K slots (design.md §4g g2)\n"
             "  --hot-window US / --hot-lease US / --hot-admit cap|always  as ncl_bench\n"
@@ -389,6 +404,10 @@ int main(int argc, char **argv)
         {"debug-retain", required_argument, 0, 27},
         {"retain-delay", required_argument, 0, 28},
         {"retain-probe", required_argument, 0, 29},
+        {"keep", no_argument, 0, 50},
+        {"keep-poll", required_argument, 0, 51},
+        {"keep-lease", required_argument, 0, 52},
+        {"debug-keep", required_argument, 0, 53},
         {"help", no_argument, 0, 'h'},
         HARNESS_LONGOPTS,
         {0, 0, 0, 0},
@@ -489,6 +508,10 @@ int main(int argc, char **argv)
         case 34: if (ncl_hot_opt(&cfg, "admit", optarg) < 0) return 2; break;
         case 35: if (ncl_hot_opt(&cfg, "debug", optarg) < 0) return 2; break;
         case 36: if (ncl_hot_opt(&cfg, "delay", optarg) < 0) return 2; break;
+        case 50: cfg.keep = 1; break;
+        case 51: if (ncl_keep_opt("poll", optarg) < 0) return 2; break;
+        case 52: if (ncl_keep_opt("lease", optarg) < 0) return 2; break;
+        case 53: if (ncl_keep_opt("debug", optarg) < 0) return 2; break;
 
         case 19:
             if (!strcmp(optarg, "all")) ncl_bakery_poll_all = 1;
