@@ -2390,3 +2390,37 @@ take 0.13-1.6 s (fluidanimate 4-5 s, streamcluster 1.3-9 s), so cells within ~10
 
 Next: `tour+g1` and `tour+g2` (sweep variants added after this run, with the interposer now
 accepting `--retain-*` / `--hot-*`) separate g1's cost from the reactive interaction.
+
+## PARSEC: g1 and g2 separated (`apps`, 2026-12-06 02:12)
+
+`results/cxl_20261206_0212/apps.csv`, commit 1b4ef65: fluidanimate, streamcluster, bodytrack,
+vips, simlarge, 4x4, 8x4, 16x2, Phase 1 and 2a, 2 reps, cf + clwb, CXL node 2, no failures
+(fluidanimate at 32 threads now runs, pool 262144). Variants: tournament, tournament + g1
+(`--retain`), tournament + g2 (`--retain --hot 4`), reactive default, react+g2.
+
+**Time without / time with (> 1 = g1 or g2 faster), 16x2:**
+
+| program | tour:g1 2a | tour:g1 P1 | tour:g2 2a | tour:g2 P1 | react:g2 2a | react:g2 P1 |
+|---|---|---|---|---|---|---|
+| fluidanimate | 1.69 | 1.80 | 1.60 | 1.58 | 0.91 | 0.91 |
+| streamcluster | 0.97 | 0.99 | 0.29 | 0.28 | 0.31 | 0.28 |
+| bodytrack | 0.70 | 0.72 | 0.14 | 0.09 | 0.12 | 0.11 |
+| vips | 0.64 | 0.47 | 0.50 | 0.04 | 0.66 | 0.06 |
+
+- **The 16-node losses come from g2's hot subtree, not from g1 or from reactive.** Tournament
+  + g1 is as fast as the tournament on streamcluster (2.7-2.8 s) and costs 1.4x on bodytrack;
+  adding g2's hot slots makes it 3.4x (streamcluster 9.1-9.7 s) to 10x (bodytrack 1.1-1.4 s),
+  the same as react+g2. Both reps agree in every cell. This rules out the two causes suspected
+  from SPLASH-2x (the sweeper's drop latency, and retained acquisitions pushing reactive to
+  Lamport): tournament + g2 has no reactive rule and loses as much. Not yet known what in g2
+  does it (slot holders idle in barriers / condition waits keeping `hot_mode` set is a guess);
+  the interposer's report has no g2 counters yet.
+- **g1 pays where PARSEC has the pattern it targets:** fluidanimate (3.5M acquisitions/s over
+  ~54-132k cell locks, each shared by neighbouring partitions) is 1.3-1.8x faster on the
+  tournament with g1 at every size (16x2: 4.4-4.9 s vs 7.9). But reactive is already about as fast
+  (3.5-3.9 s, within 5% of tournament + g1 at 4x4 and faster elsewhere; its Lamport and bakery modes suit these lightly shared locks), and
+  react+g2 is 0.91-1.02 of it. g1 costs on vips (0.47-0.64 at 16x2, 0.67-0.93 at 8x4) and bodytrack at 16x2.
+- **At 4x4 and 8x4** g2 on reactive is within noise (0.82-1.13), as before.
+
+So, in applications: g1 helps the plain tournament on fluidanimate but nothing beyond what
+reactive already gets; g2 helps nowhere and breaks at 16 nodes.
