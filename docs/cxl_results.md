@@ -2522,3 +2522,30 @@ tried. Not model-checked.
 The best variant per cell is now a `+keep` one in 17 of 24 cells (bakery+keep in 12).
 reactive+keep against the best: 0.81-1.04 outside raytrace (0.68-0.81). Keep stays an option,
 not the default, until the request wait is fixed. Not model-checked.
+
+## Keep's poll and lease (`apps`, 2026-12-06 09:41 and 09:47)
+
+`results/cxl_20261206_0941` (`--keep-poll 1`) and `results/cxl_20261206_0947` (`--keep-lease 1000`),
+commit 53a26f0, cf + clwb, CXL node 2, 2a, simlarge, 2 reps, raytrace, fluidanimate and radiosity,
+reactive with and without keep, 72 runs each, all exit 0. Run time after setup (`run_s`).
+
+**Keep's gain (reactive's time / reactive+keep's, 4x4 / 8x4 / 16x2):**
+
+| app | poll 5, lease 200 (07:22) | poll 1 | lease 1000 |
+|---|---|---|---|
+| raytrace | 0.65 / 0.61 / 0.68 | **1.10 / 1.11 / 1.04** | 0.67 / 0.66 / 0.70 |
+| fluidanimate | 2.91 / 2.65 / 2.85 | 2.77 / 2.56 / 2.66 | 1.88 / 1.68 / 2.42 |
+| radiosity | 1.10 / 1.12 / 1.05 | 1.24 / 1.18 / 1.21 | 1.17 / 1.20 / 1.18 |
+
+- **A 1 us poll fixes raytrace** and helps radiosity; fluidanimate is within noise. The counters
+  show how: with the faster poll, raytrace's kept hits fall from 55-57% of acquisitions (4-8 nodes) to 4-6%
+  and its request-ended runs from ~27k to 1.5-3.3k per run. A request is now seen before many local
+  acquisitions pile up, so the runs it ends are short (< 8 hits) and the backoff stops keeping
+  that lock. At poll 5 the ~16 hits per run were largely acquisitions made while the requesting
+  node waited for the sweeper: they kept the backoff from engaging and cost the requester.
+  The sweeper's CPU use at a 1 us poll was not measured.
+- **A 1 ms lease hurts fluidanimate** (hits 84% -> 57-64% at 4-8 nodes, global acquisitions
+  2.2M -> 6.0M at 4x4): probably the kept set (256 locks per node) fills, so later runs on other
+  locks cannot keep (`keep_full`, not in the apps CSV). The 200 us lease stays.
+
+Not model-checked.
