@@ -673,11 +673,13 @@ def app_variant(opts):
     alg = {"tournament": "tour", "reactive": "react"}.get(alg, alg)
     if "--hot" in o:
         alg += "+g2"
+    elif "--retain" in o:
+        alg += "+g1"
     return alg
 
 
 def apps(d):
-    """Phase apps: SPLASH-2x through the interposition library. Run time after the
+    """Phase apps: SPLASH-2x / PARSEC through the interposition library. Run time after the
     library's setup (run_s; plain: whole process), median over reps, per nodes x
     threads and app; slowdown against real pthread mutexes with the same thread
     placement (real = 1.00), best lock, reactive / react+g2 against it."""
@@ -702,12 +704,17 @@ def apps(d):
             continue
         tm = t[m]
         r = pd.DataFrame(index=tm.index)
-        locks = [c for c in tm.columns if c not in ("react", "react+g2")]
+        locks = [c for c in tm.columns if "react" not in c and "+g" not in c]
         r["best"] = tm[locks].idxmin(axis=1)
-        for v in ("react", "react+g2"):
+        for v in ("react", "tour+g1", "tour+g2", "react+g2"):
             if v in tm.columns:
                 r[v + "/best"] = (tm[locks].min(axis=1) / tm[v]).round(2)
-        out.append(f"{m}: best fixed lock and the adaptive ones against it (time ratio, 1 = as fast)\n" + r.to_string())
+        # g2 against the same lock without it (time ratio, > 1 = g2 faster)
+        for v, g in (("tour", "g1"), ("tour", "g2"), ("react", "g2")):
+            if v in tm.columns and v + "+" + g in tm.columns:
+                r[v + ":" + g] = (tm[v] / tm[v + "+" + g]).round(2)
+        out.append(f"{m}: best fixed lock, the adaptive and g2 variants against it (time ratio, 1 = as fast;"
+                   " X:g = X's time / X+g's, > 1 = g faster)\n" + r.to_string())
     a = d[~d.variant.isin(["plain", "real"])]
     rate = a.assign(rate=a.acquires / a.t).pivot_table(index=["NT", "app"], columns="mode", values="rate", aggfunc="median")
     out.append("lock acquisitions per second of run time (median over variants)\n" + (rate / 1e3).round(0).to_string())

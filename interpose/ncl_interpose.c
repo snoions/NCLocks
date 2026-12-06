@@ -31,7 +31,8 @@
  * Options (NCL_OPTS, whitespace-separated): -a ALG, -b BACKEND, -M phase1|local,
  * -K CAP, -n NODES, -t THREADS_PER_NODE (mapping), -l POOL (max mutexes, default
  * 16384), -B BACKOFF, -L DEV_LAT_NS, -U uniform|split, --react S, --retain,
- * --hot K, --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
+ * --retain-check|poll|lease|max|probe ARG, --hot K, --hot-window|lease|admit ARG
+ * (as in ncl_bench), --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
  * --nopin, --stats FILE (append the report there instead of stderr), --real
  * (baseline: every mutex stays a real pthread mutex, threads are mapped and
  * pinned as above; no shared region), --check (debug: abort on a mutual-exclusion
@@ -168,6 +169,8 @@ static int parse_opts(const char *s)
         else if (!strcmp(o, "--react")) { ARG(); if (ncl_react_parse(a) < 0) return -1; }
         else if (!strcmp(o, "--retain")) cfg.retain = 1;
         else if (!strcmp(o, "--hot")) { ARG(); if (ncl_hot_opt(&cfg, "slots", a) < 0) return -1; }
+        else if (!strncmp(o, "--retain-", 9)) { ARG(); if (ncl_retain_opt(o + 9, a) < 0) return -1; }
+        else if (!strncmp(o, "--hot-", 6)) { ARG(); if (ncl_hot_opt(&cfg, o + 6, a) < 0) return -1; }
         else if (!strcmp(o, "--mem-node")) { ARG(); cfg.mem_node = atoi(a) + 1; }
         else if (!strcmp(o, "--cpus")) { ARG(); if (ncl_cpus_set(a) < 0) return -1; }
         else if (!strcmp(o, "--wb")) {

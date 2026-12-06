@@ -219,7 +219,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   on emu (ctests `kv_*`). Sweep phase `kv`.
 - `interpose/ncl_interpose.c` -> `build/libncl_interpose.so` (design §6.1): LD_PRELOAD
   pthread interposition, LiTL-style, for unmodified programs (SPLASH-2x / PARSEC).
-  `NCL_OPTS="-a ALG -b cached-flush|uc -M phase1|local -n N -t T ..."`; all N nodes live
+  `NCL_OPTS="-a ALG -b cached-flush|uc -M phase1|local -n N -t T ..."` (g1/g2 tuning `--retain-*`, `--hot-*` as in `ncl_bench`); all N nodes live
   in the one process (`ncl_node_attach` once per node, `ncl_thread_init_node`; not emu, not
   the servers), threads mapped to nodes in creation order, block (`-t T` per node) or
   `--map rr`, pinned unless `--nopin`. Normal/adaptive mutexes map by address to locks
@@ -235,7 +235,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   initialises over a million and locks ~54k). `scripts/ncl_app.sh APP SIZE THREADS WORKDIR
   OPTS|plain` runs one SPLASH-2x program or PARSEC package (arguments from its
   `parsec/SIZE.runconf`) and prints a CSV row; sweep phase `apps` (`APPS`, `APPS_SIZE`,
-  `APPS_NT`, `APPS_POOL`). PARSEC 3.0 (with SPLASH-2x, sim and native inputs) is in
+  `APPS_NT`, `APPS_POOL`, `APPS_ALGS` with `tour+g1` / `tour+g2` for g1 / g2 alone, `APPS_MODES`). PARSEC 3.0 (with SPLASH-2x, sim and native inputs) is in
   /scratch/simon/CXL/parsec (env `PARSEC`, default `../parsec/parsec-3.0` next to the repo);
   apply `scripts/parsec_patches/*.patch` (`patch -p1` in parsec-3.0; for GCC 9 / current
   glibc: fmm `gets`, fmm's tree-merge race (`fmm-remove-race`: `RemoveBoxFromGrid` removed a

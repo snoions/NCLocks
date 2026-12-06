@@ -165,8 +165,10 @@
 #   apps       SPLASH-2x programs (APPS, input APPS_SIZE) through the pthread interposition
 #              library (scripts/ncl_app.sh; all nodes in one process, block thread map),
 #              at APPS_NT: real pthread mutexes unpinned (plain) and with our thread
-#              placement (--real), then Lamport, the tournament, the flat bakery, reactive
-#              (REACT_BEST) and react+g2 (ROB_K slots), Phase 1 and 2a. Lock cost only: the
+#              placement (--real), then APPS_ALGS (default: Lamport, the tournament, the
+#              flat bakery, reactive (REACT_BEST), tour+g2 and react+g2 with ROB_K slots;
+#              also tour+g1: g1's retention alone) in APPS_MODES (default Phase 1 and 2a).
+#              Lock cost only: the
 #              programs' data stays in coherent memory on the CPU node; lock state on
 #              MEMNODE. Needs PARSEC (default ../parsec/parsec-3.0 next to the repo) with the
 #              programs built (gcc-pthreads, scripts/parsec_patches applied) and their
@@ -293,10 +295,13 @@ APPS=${APPS//splash/$APPS_SPLASH}
 APPS=${APPS//parsec/$APPS_PARSEC}
 APPS_SIZE=${APPS_SIZE:-simlarge}                 # phase apps: PARSEC input size
 APPS_NT=${APPS_NT:-"4x4 8x4 16x2"}               # phase apps: nodes x threads per node
+APPS_ALGS=${APPS_ALGS:-"lamport tour bakery react tour+g2 react+g2"} # phase apps: lock variants
+APPS_MODES=${APPS_MODES:-"phase1 local"}         # phase apps: -M modes for our locks
 APPS_OPTS=${APPS_OPTS:-}                         # phase apps: extra library options for our locks
                                                  # (e.g. --check: abort on a mutual-exclusion violation)
-APPS_POOL=${APPS_POOL:-131072}                   # phase apps: max mutexes (library -l;
-                                                 # simlarge: dedup locks ~83k, fluidanimate ~54k)
+APPS_POOL=${APPS_POOL:-262144}                   # phase apps: max mutexes (library -l;
+                                                 # simlarge: dedup locks ~83k, fluidanimate
+                                                 # ~54k at 16 threads, 132086 at 32)
 SKEW_NT=${SKEW_NT:-"16x3 32x2"}                  # phase skew, parts dom / phase
 SKEW_BG=${SKEW_BG:-"0 100k 400k"}                # phase skew, part dom: background req/s in total
 SKEW_PHASES=${SKEW_PHASES:-"100 1000 10000 100000"} # phase skew, part phase: phase length, us
@@ -1241,15 +1246,22 @@ apps() {
   local csv=$OUT/apps.csv
   [ -s "$csv" ] || echo "rep,config,$("$ROOT/scripts/ncl_app.sh" -H)" >"$csv"
   mkdir -p "$OUT/apps_work"
-  local A=("-a lamport" "-a tournament" "-a bakery" "-a reactive --react $REACT_BEST"
-           "-a reactive --react $REACT_BEST --retain --hot $ROB_K")
-  local app m a
+  local A=() v app m a
+  for v in $APPS_ALGS; do case $v in
+    lamport|bakery) A+=("-a $v") ;;
+    tour) A+=("-a tournament") ;;
+    tour+g1) A+=("-a tournament --retain") ;;
+    tour+g2) A+=("-a tournament --retain --hot $ROB_K") ;;
+    react) A+=("-a reactive --react $REACT_BEST") ;;
+    react+g2) A+=("-a reactive --react $REACT_BEST --retain --hot $ROB_K") ;;
+    *) die "APPS_ALGS: unknown variant $v" ;;
+  esac; done
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
     for nt in $APPS_NT; do nt_split "$nt"
       for app in $APPS; do
         app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) plain
         app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) --real -n "$N" -t "$T"
-        for m in phase1 local; do for a in "${A[@]}"; do
+        for m in $APPS_MODES; do for a in "${A[@]}"; do
           app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" ${CFG[$c]} $APPS_OPTS
         done; done
       done

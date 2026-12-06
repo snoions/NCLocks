@@ -2298,3 +2298,95 @@ must also keep the mode through the next full window to count as won; a won prob
 gap instead of resetting it to G. Dev box (8x1 P1, not CXL): all 11 / 36 probes lost, bakery
 share 0.06% / 0.16%. Next: `domp1` and `kvrobust` (its open-loop part) again; `+e8` becomes the
 default if the 200k tail and the KV open-loop p99 come back to the default's. Not model-checked.
+
+## The confirming window (`domp1`, `kvrobust`, 2026-12-05 22:22 and 22:25)
+
+`results/cxl_20261205_2222/domp1.csv` and `results/cxl_20261205_2225/kvrobust.csv`, commit
+b3ea911 (a probe also has to keep the mode through the full window after its short one; a won
+probe halves the gap). cf + clwb, CXL node 2, 2 reps, no errors, KV checks clean.
+`REACT_BEST=12:4:64+t128:75+b16+k16+l110+e8+f8` for `kvrobust`. The fixed locks reproduce
+(best fixed lock per KV cell at a median of 1.00 of 20:28).
+
+**domp1: the 200k tail is close to the default now.** Dominant node k acquisitions/s, with the
+background lock p99 (us) at 200k:
+
+| NT | bg | bakery | tournament | default | +e8 | +k32+e8 |
+|---|---|---|---|---|---|---|
+| 16x3 | 30k | 275 | 125 | 259 | 254 | 254 |
+| 16x3 | 100k | 194 | 110 | 130 | 184 | 185 |
+| 16x3 | 200k | 76 | 90 | 92 | 89 | 90 |
+| 32x2 | 30k | 205 | 105 | 103 | 104 | 195 |
+| 32x2 | 100k | 164 | 96 | 95 | 94 | 156 |
+| 32x2 | 200k | 85 | 77 | 74 | 73 | 75 |
+| 16x3 | 200k, bg p99 | 2048 | 37 | 38 | 45 | 51 |
+| 32x2 | 200k, bg p99 | 100 | 38 | 41 | 41 | 48 |
+
+- 16x3 200k: 25 probes per run (12-15 lost) against 87-150 (37-54) at 20:24; bakery share
+  4-5% against 15-20%; switches 84-112 against 305-450. Background p99 45 us (20:24: 92;
+  default 38), dominant p99 67 us (82; default 62).
+- 16x3 100k keeps the gap closed (184k, 0.95 of the bakery; the default at 130k: one rep
+  stayed in tournament mode, the other spent 53% of its acquisitions in the bakery). 4-6 probes per run, 3-5 lost: the bakery is the right mode and
+  the probes are of the tournament.
+- `+k32+e8` at 16x3 200k varies between reps (15 and 51 probes, bakery share 2% and 15%,
+  background p99 39 and 63 us).
+
+**KV closed loop: unchanged.** Plain reactive against the best fixed map: 16x3 0.94 / 1.00,
+32x2 0.88 / 0.99 (one cell below 0.9, 32x2 A Zipf L=64, as in the default); against 20:28 per
+cell 0.96-1.05, median 1.00.
+
+**KV open loop: the tail is not fixed.** Reactive lock p99 (us), Zipf 0.99, 1024 locks, 16x3:
+
+| ops/s | default (09:04) | 20:28 | 22:25 | 16-hottest map |
+|---|---|---|---|---|
+| 1M | 9 | 9 | 9 | 12 |
+| 2M | 15 | 29 | 17 | 16 |
+| 4M | 35 | 117 | 102 | 36 |
+| 6M | 121 | 836 | 737 | 143 |
+
+Mode switches per run at 4M: 87-94 (default 31-35); bakery share 10% against 6-9%, tournament
+share 10% against 11-14%, the same as at 20:28 (87-98 switches). The shares suggest that,
+unlike in `domp1`, the probes into the bakery pass the geometric-mean test on the hot stripes
+and keep the mode for a while before `+l` switches back. The extra bakery time costs tail
+latency, not throughput: `+l` compares geometric-mean acquisition times, not queueing tails.
+This is inferred, not counted: `ncl_kv` does not report probes yet (`react_l_reprobes`,
+`react_l_lost`). `+e8` stays out of the default.
+
+## PARSEC through the interposition library: does g2 help? (`apps`, 2026-12-06 01:13)
+
+`results/cxl_20261206_0113/apps.csv`: fluidanimate, streamcluster, dedup, bodytrack, vips and
+ferret, simlarge, 4x4, 8x4, 16x2, Phase 1 and 2a, 2 reps, cf + clwb, lock state on CXL node 2,
+committed sweep (b3ea911: Lamport, tournament, bakery, reactive default, react+g2 k4). Lock
+cost only, as for SPLASH-2x. fluidanimate at 32 threads failed every run (40): it locks 132086
+mutexes there, over the pool of 131072; `APPS_POOL` is now 262144. Lock acquisitions/s: 3.5M
+fluidanimate, 0.3-0.5M streamcluster, 0.1-0.2M bodytrack, dedup, vips, 11k ferret. Most runs
+take 0.13-1.6 s (fluidanimate 4-5 s, streamcluster 1.3-9 s), so cells within ~10% are noise.
+
+**react+g2 against plain reactive (reactive's time / react+g2's; < 1 = g2 slower):**
+
+| program | 4x4 2a | 4x4 P1 | 8x4 2a | 8x4 P1 | 16x2 2a | 16x2 P1 |
+|---|---|---|---|---|---|---|
+| fluidanimate | 1.01 | 0.99 | - | - | - | - |
+| streamcluster | 0.90 | 0.99 | 0.99 | 1.06 | 0.57 | 0.57 |
+| bodytrack | 0.98 | 1.00 | 0.90 | 0.98 | 0.30 | 0.24 |
+| vips | 0.75 | 0.98 | 0.96 | 0.91 | 0.80 | 0.11 |
+| dedup | 0.96 | 1.03 | 0.98 | 0.92 | 0.91 | 0.92 |
+| ferret | 1.00 | 0.94 | 1.00 | 1.06 | 0.92 | 0.91 |
+
+- **g2 does not pay in any program**, as in SPLASH-2x: at 4x4 and 8x4 it is within run-to-run
+  noise of plain reactive (0.90-1.06, one 0.75), never clearly faster.
+- **At 16x2 it loses badly**, consistently in both reps: bodytrack 3.3-4.2x (0.51-0.71 s vs
+  0.14-0.18), streamcluster 1.75x (4.7-5.1 s vs 2.8), vips Phase 1 8-13x (1.7-2.4 s vs
+  0.19-0.25). With g2, reactive at 16x2 spends 63% of its acquisitions in Lamport mode
+  against 51% without (median over programs), which fits the suspicion from SPLASH-2x that
+  retained acquisitions look uncontended to the reactive rule. But on the dev box (4x2,
+  cached-flush, not CXL) g1 alone already slows the plain tournament (fluidanimate 0.53 vs 0.33
+  s, streamcluster 0.15 vs 0.12, independent of `--retain-lease` 0 / 50 us / 1 ms), so g1's
+  retention costs on its own too.
+- **Plain reactive** is 0.81-1.20 of the best fixed lock (median about 0.96); the best fixed lock is
+  the tournament (bodytrack, streamcluster), the bakery (dedup, fluidanimate at 4x4) or either
+  (vips, ferret). Lamport collapses on streamcluster (7-33x of `--real`).
+- **Locking cost:** fluidanimate 6x and streamcluster 2-3x of `--real` with the best lock; the
+  others 0.8-1.5x.
+
+Next: `tour+g1` and `tour+g2` (sweep variants added after this run, with the interposer now
+accepting `--retain-*` / `--hot-*`) separate g1's cost from the reactive interaction.
