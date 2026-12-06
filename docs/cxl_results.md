@@ -2485,3 +2485,40 @@ near saturation in the KV store, and the margin does not change that. A probe wo
 sooner in global terms (e.g. every node judging the probed mode on its first 16 acquisitions,
 with a probe flag in the lock's `mode` line), or not start on heavily loaded locks; neither is
 tried. Not model-checked.
+
+## PARSEC and SPLASH-2x with keep (`apps`, 2026-12-06 07:22)
+
+`results/cxl_20261206_0722` (`apps`), commit 2639459, cf + clwb, CXL node 2, 2a, simlarge, 2 reps,
+384 runs, all exit 0. Reactive, the tournament and the flat bakery, each with and without `--keep`
+(design §3.6: poll 5 us, lease 200 us).
+
+**Keep's gain (time without / time with, > 1 = keep faster):**
+
+| app | react 4x4 / 8x4 / 16x2 | tour | bakery |
+|---|---|---|---|
+| fluidanimate | 2.91 / 2.65 / 2.85 | 3.49-3.52 | 2.69-3.03 |
+| barnes | 1.21 / 1.16 / 1.21 | 1.27-1.38 | 1.14-1.23 |
+| radiosity | 1.10 / 1.12 / 1.05 | 0.93-1.11 | 1.44-2.34 |
+| volrend | 1.07 / 0.98 / 0.97 | 1.10-1.12 | 0.99-1.07 |
+| vips | 1.02 / 1.13 / 0.88 | 1.08-1.10 | 0.98-1.04 |
+| bodytrack | 1.04 / 0.96 / 0.94 | 0.77-1.01 | 0.89-1.08 |
+| streamcluster | 0.98 / 0.94 / 0.99 | 0.96-1.03 | 0.93-0.99 |
+| raytrace | **0.65 / 0.61 / 0.68** | 0.67-0.87 | 1.11-1.18 |
+
+- fluidanimate: global acquisitions 14-23M -> 2.2-3.6M per run (84-85% of acquisitions are
+  kept hits). Reactive+keep is 1.9-2.3x real mutexes, against 5.0-6.6x before. 99% of the runs
+  end by the lease (1.3% by a request), so a longer lease may save more.
+- barnes: 1.07-1.10M -> 0.44-0.50M global acquisitions, 52% hits.
+- streamcluster and bodytrack: no reuse to keep (hit fraction 0-0.3%); the backoff holds the
+  loss to 0.94-0.99.
+- **raytrace loses 1.5x**, although its global acquisitions fall from 174k to 49k (4x4). Its
+  locks already hand off locally 82% of the time, and a hot shared lock serializes the nodes:
+  ~27k request-revoked runs per run plus ~9k forced ones (the lock busy when the sweeper came)
+  each make the requesting node wait for the keeper's sweeper (poll 5 us), and with the lock
+  serial the wait adds directly to run time (~9 us per request-ended run, net). The runs average
+  ~16 hits, so the backoff (< 8 hits) never engages. Not yet confirmed by a measurement of the
+  wait itself.
+
+The best variant per cell is now a `+keep` one in 17 of 24 cells (bakery+keep in 12).
+reactive+keep against the best: 0.81-1.04 outside raytrace (0.68-0.81). Keep stays an option,
+not the default, until the request wait is fixed. Not model-checked.
