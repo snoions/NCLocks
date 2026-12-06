@@ -2451,3 +2451,37 @@ reactive in any program; g2 breaks at 16 nodes, g1 makes bodytrack and vips up t
 summaries (`robust`, `kvrobust`, `skew`) now rate plain reactive against the best other variant
 and against react+g2, which stays as a reference. g1 and g2 remain options for the
 microbenchmark's few-contender pattern.
+
+## The re-probe's margin (`kvprobe`, `domp1`, 2026-12-06 05:58 and 06:12)
+
+`results/cxl_20261206_0558` and `results/cxl_20261206_0612` (`kvprobe`, `domp1`), commit a105c2a,
+cf + clwb, CXL node 2, 2 reps each, no errors. Reactive default against `+e8`, `+e8:90` and (06:12)
+`+e8:80`: with `:M` a probe is lost unless the probed mode's geometric-mean time is below M% of
+the old mode's. `ncl_kv` now reports the probe counters.
+
+**KV open loop (16x3, Zipf 0.99, 1024 locks): the probes lose, and the margin does not help.**
+
+| ops/s | default | +e8 | +e8:90 | +e8:80 |
+|---|---|---|---|---|
+| lock p99 at 4M, us | 36-37 | 111-127 | 96-125 | 98 |
+| lock p99 at 6M, us | 139-143 | 737-918 | 786-819 | 754 |
+| probes / lost per run at 4M | 0 / 0 | 23-26 / 20 | 22-24 / 20-22 | 20 / 19 |
+| mode switches per run at 4M | 32-36 | 80-88 | 84-90 | 77 |
+
+The guess from 22:25 was wrong: the probes into the bakery do not win on the hot stripes;
+19-22 of 20-27 per run are lost. Each one still costs: the hottest stripe carries 7.9% of the
+operations (about 316k/s at 4M), a probe holds it in the bakery until the prober has made 16
+acquisitions of its own (with 16 nodes, roughly 16 x 16 global ones, each with local handoffs),
+and the `+l` switches that follow go up from 0-3 to 13-19 each way. In open loop the backlog
+built up in that time shows in the p99. A margin only changes how a probe is judged, not how
+long the lock spends in the probed mode.
+
+**domp1: the margin does help there.** 16x3 at 200k background: 8-15 probes per run with
+`:90` / `:80` against 32-60 with `+e8`, background p99 41-44 us against 55-61 (default 37-39).
+16x3 at 100k keeps the gap closed (180-190k against the default's 110-115k, bakery 201k).
+
+So `+e` stays out of the default: it fixes one lock with light background but costs 3-6x p99
+near saturation in the KV store, and the margin does not change that. A probe would have to end
+sooner in global terms (e.g. every node judging the probed mode on its first 16 acquisitions,
+with a probe flag in the lock's `mode` line), or not start on heavily loaded locks; neither is
+tried. Not model-checked.
