@@ -301,14 +301,23 @@ int ncl_retain_opt(const char *opt, const char *arg);
 /* cfg.keep (design §3.6; set in every process before ncl_node_attach): sweeper poll
  * period (us; 0 = sched_yield between polls; < 0 = no sweeper: a negative test, other
  * nodes wait for a kept lock forever) and lease (us since the last local release; the
- * sweeper releases a kept lock then). Defaults 5 and 200. ncl_debug_keep, UNSAFE: 1 = the
+ * sweeper releases a kept lock then). Defaults 1 and 200. ncl_debug_keep, UNSAFE: 1 = the
  * sweeper releases without the submutex, 2 = without the data writeback; both must FAIL
  * the stress test. */
 extern int ncl_keep_poll_us, ncl_keep_lease_us, ncl_debug_keep;
-/* --keep-poll US|off, --keep-lease US, --debug-keep BITS. opt: "poll", "lease",
- * "debug". 0 or -1 (message printed). */
+/* ncl_keep_holder (default 0): a release about to keep reads the lock's want line and
+ * departs if another node asked, so a run ends at the first release after a request,
+ * not when the sweeper sees it. ncl_keep_pin (default 1 = sibling): each node's sweeper
+ * runs on the SMT sibling of one of the node's worker CPUs that is not itself a worker
+ * CPU (else on a CPU no worker uses; else unpinned, with a message); 0 = unpinned. Worker
+ * slots are node*T + i (cpus.h), T = ncl_keep_pin_tpn if > 0, else cfg.threads_per_node.
+ * Callers that do not pin their threads set ncl_keep_pin = 0. */
+extern int ncl_keep_holder, ncl_keep_pin, ncl_keep_pin_tpn;
+/* --keep-poll US|off, --keep-lease US, --keep-holder on|off, --keep-pin sibling|none,
+ * --debug-keep BITS. opt: "poll", "lease", "holder", "pin", "debug". 0 or -1 (message
+ * printed). */
 int ncl_keep_opt(const char *opt, const char *arg);
-/* "poll5/lease200" ("-" if !cfg.keep). */
+/* "poll1/lease200/holder/sibling" ("-" if !cfg.keep). */
 const char *ncl_keep_describe(char *buf, size_t n);
 /* "both/poll10/lease1000/max0"-style description for reports ("-" if !cfg.retain). */
 const char *ncl_retain_describe(char *buf, size_t n);

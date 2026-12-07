@@ -730,11 +730,27 @@ static void *sweeper_main(void *arg)
 /* Poll 1 us (CXL apps 2026-12-06 09:41: at 5 us raytrace ran 1.5x slower with keep; local
  * acquisitions piled up while a requester waited, so the backoff never engaged). */
 int ncl_keep_poll_us = 1, ncl_keep_lease_us = 200, ncl_debug_keep = 0;
+/* Sweeper pinning (CXL 2026-12-07 09:57: with unpinned sweepers a run ended when its
+ * node's sweeper happened to run; node fairness 0.21 at 32x2, one lock; dev box 8x1, one
+ * lock, sweeper never sleeping: 0.45 unpinned, 0.98 pinned). The holder check is off by
+ * default: with every node on one lock it ends every run at once, so keep no longer
+ * batches (dev box 8x1: 7.4M acq/s, fairness 0.98 without it; 1.7M, as without keep,
+ * with it). */
+int ncl_keep_holder = 0, ncl_keep_pin = 1, ncl_keep_pin_tpn = 0;
 
 int ncl_keep_opt(const char *opt, const char *arg)
 {
     if (!strcmp(opt, "poll") && !strcmp(arg, "off")) {
         ncl_keep_poll_us = -1;
+        return 0;
+    }
+    if (!strcmp(opt, "holder") || !strcmp(opt, "pin")) {
+        const char *on = !strcmp(opt, "holder") ? "on" : "sibling";
+        if (strcmp(arg, on) && strcmp(arg, !strcmp(opt, "holder") ? "off" : "none")) {
+            fprintf(stderr, "--keep-%s: %s\n", opt, !strcmp(opt, "holder") ? "on or off" : "sibling or none");
+            return -1;
+        }
+        *(!strcmp(opt, "holder") ? &ncl_keep_holder : &ncl_keep_pin) = !strcmp(arg, on);
         return 0;
     }
     char *end;
@@ -761,7 +777,8 @@ const char *ncl_keep_describe(char *buf, size_t n)
         snprintf(poll, sizeof poll, "off");
     else
         snprintf(poll, sizeof poll, "%d", ncl_keep_poll_us);
-    snprintf(buf, n, "poll%s/lease%d", poll, ncl_keep_lease_us);
+    snprintf(buf, n, "poll%s/lease%d/%s/%s", poll, ncl_keep_lease_us,
+             ncl_keep_holder ? "holder" : "noholder", ncl_keep_pin ? "sibling" : "nopin");
     return buf;
 }
 
@@ -771,6 +788,56 @@ static void keep_announce(struct ncl_node_ctx *C, struct ncl_local_lock *L, stru
     uint64_t q = atomic_fetch_add_explicit(&C->want_seq, 1, memory_order_relaxed) + 1;
     ncl_uc_store(L->want, (q << 8) | (uint64_t)(C->node + 1));
     NCL_STAT(st->keep_announces++);
+}
+
+/* Holder (under the submutex, about to keep): has another node asked for the lock since
+ * this node's last want store? The want word holds the last requester (node + 1 in its low
+ * byte); this node wrote it at the start of its global acquisition, and a waiting node's
+ * sweeper re-writes its own value every poll. */
+static int keep_requested(struct ncl_node_ctx *C, struct ncl_local_lock *L)
+{
+    uint64_t v = ncl_uc_load(L->want);
+    return v != 0 && (v & 0xff) != (uint64_t)(C->node + 1);
+}
+
+/* CPU for node `node`'s sweeper (ncl_keep_pin): the SMT sibling of one of its worker CPUs
+ * that no worker uses, else a CPU used by no worker and no other sweeper, else -1. */
+static int keep_is_worker_cpu(int c, int nworkers)
+{
+    for (int k = 0; k < nworkers; k++)
+        if (ncl_cpu_slot(k) == c)
+            return 1;
+    return 0;
+}
+
+static int keep_sweeper_cpu(int node)
+{
+    const int T = ncl_keep_pin_tpn > 0 ? ncl_keep_pin_tpn : (cfg.threads_per_node > 0 ? cfg.threads_per_node : 1);
+    const int N = cfg.nnodes, nworkers = N * T, ncpu = ncl_cpus_count();
+    int cpu[NCL_MAX_NODES];
+    /* Pass 1: every node's first worker CPU whose sibling no worker uses. Siblings of
+     * different nodes' workers differ, so these never collide. */
+    for (int n = 0; n < N; n++) {
+        cpu[n] = -1;
+        for (int i = 0; i < T && cpu[n] < 0; i++) {
+            int s = ncl_smt_sibling(ncl_cpu_slot(n * T + i));
+            if (s >= 0 && !keep_is_worker_cpu(s, nworkers))
+                cpu[n] = s;
+        }
+    }
+    /* Pass 2: the rest get CPUs no worker and no pass-1 sweeper uses, in list order. */
+    for (int n = 0, j = 0; n < N; n++) {
+        if (cpu[n] >= 0)
+            continue;
+        for (; j < ncpu && cpu[n] < 0; j++) {
+            int c = ncl_cpu_slot(j), used = keep_is_worker_cpu(c, nworkers);
+            for (int m = 0; m < N && !used; m++)
+                used = cpu[m] == c;
+            if (!used)
+                cpu[n] = c;
+        }
+    }
+    return cpu[node];
 }
 
 /* Holder (under the submutex): put this run in the node's kept set; 0 if it is full. */
@@ -859,6 +926,14 @@ static void *keep_sweeper_main(void *arg)
 #ifdef PR_SET_TIMERSLACK
     prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0); /* nanosleep's default 50 us slack: 1 us */
 #endif
+    if (ncl_keep_pin) {
+        int cpu = keep_sweeper_cpu(C->node);
+        if (cpu >= 0) {
+            ncl_pin_self(cpu);
+        } else {
+            fprintf(stderr, "ncl: keep sweeper of node %d: no CPU free of workers; unpinned\n", C->node);
+        }
+    }
     while (!atomic_load_explicit(&C->sweeper_stop, memory_order_relaxed)) {
         /* Our waiting acquisitions: a fresh request each poll (a keeper may have
          * recorded our first one as its base). */
@@ -1552,6 +1627,9 @@ void ncl_release(int lock, const struct ncl_range *hints, int nhints)
             if (L->keep_skip > 0) {
                 L->keep_skip--;
                 NCL_STAT(L->st.base.keep_skips++);
+            } else if (ncl_keep_holder && keep_requested(C, L)) {
+                revoked = 1; /* ended by a request, as if the sweeper had revoked it */
+                NCL_STAT(L->st.base.keep_holder_ends++);
             } else if (L->kslot >= 0 || keep_insert(C, L, lock)) {
                 keep = 1;
                 departing = 0;

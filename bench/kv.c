@@ -97,7 +97,7 @@ struct result {
     uint64_t slow_mode_reads, lamport_slow;
     uint64_t ret_hits, ret_skipped, hot_acqs, hot_r_acqs, hot_claims, hot_frees; /* g1, g2 */
     uint64_t l_evals, l_to_bak, l_to_tour, l_reprobes, l_lost; /* REACTIVE +l / +e */
-    uint64_t keep_hits, keep_want, keep_lease;                 /* --keep */
+    uint64_t keep_hits, keep_want, keep_lease, keep_holder;    /* --keep */
     struct hist h[H__N];
 };
 
@@ -353,6 +353,7 @@ static int node_main(int node)
     tot->keep_hits = st.base.keep_hits;
     tot->keep_want = st.base.keep_want_revokes;
     tot->keep_lease = st.base.keep_lease_revokes;
+    tot->keep_holder = st.base.keep_holder_ends;
     harness_put_result(tot);
     free(tot);
     free(ws);
@@ -413,6 +414,8 @@ static void usage(const char *a0)
             "                retention (design.md §4g g1; options as ncl_bench)\n"
             "  --keep [--keep-poll US --keep-lease US]  -M local: keep the global lock at a\n"
             "                release without a local waiter (design.md §3.6; poll 1, lease 200)\n"
+            "  --keep-holder on|off  the holder ends a run on another node's request (off)\n"
+            "  --keep-pin sibling|none  sweeper on an SMT sibling of a worker CPU (sibling)\n"
             "  --hot K [--hot-window US --hot-lease US --hot-admit cap|always]  with --retain:\n"
             "                hot-slot subtree on the tournament locks (§4g g2; as ncl_bench)\n"
             "  --bakery-arity K  -a bakery: tree of K-way nodes (0 = flat, default)\n"
@@ -458,7 +461,7 @@ static void usage(const char *a0)
     "ret_hits_per_tacq,ret_skipped_per_tacq,hot_path_frac,hot_r_frac,hot_claims_per_tacq,"   \
     "hot_frees_per_tacq,bakery_acq_frac,react_l_evals,react_l_to_bak,react_l_to_tour,"       \
     "react_l_reprobes,react_l_lost,keep,keep_hit_frac,keep_want_revokes_per_acq,"            \
-    "keep_lease_revokes_per_acq"
+    "keep_lease_revokes_per_acq,keep_holder_ends_per_acq"
 
 int main(int argc, char **argv)
 {
@@ -494,6 +497,8 @@ int main(int argc, char **argv)
         {"keep-poll", required_argument, 0, 1101},
         {"keep-lease", required_argument, 0, 1102},
         {"debug-keep", required_argument, 0, 1103},
+        {"keep-holder", required_argument, 0, 1104},
+        {"keep-pin", required_argument, 0, 1105},
                                  HARNESS_LONGOPTS,
                                  {0, 0, 0, 0}};
     int c;
@@ -574,6 +579,8 @@ int main(int argc, char **argv)
         case 1101: if (ncl_keep_opt("poll", optarg) < 0) return 2; break;
         case 1102: if (ncl_keep_opt("lease", optarg) < 0) return 2; break;
         case 1103: if (ncl_keep_opt("debug", optarg) < 0) return 2; break;
+        case 1104: if (ncl_keep_opt("holder", optarg) < 0) return 2; break;
+        case 1105: if (ncl_keep_opt("pin", optarg) < 0) return 2; break;
         case 1007:
             if (ncl_react_parse(optarg) < 0) { usage(argv[0]); return 2; }
             break;
@@ -682,6 +689,8 @@ int main(int argc, char **argv)
     cfg.data_size = off;
     cfg.precise_data = !full;
     cfg.server_pin = pin ? NCL_SRV_PIN_NEXT : NCL_SRV_PIN_NONE;
+    if (!pin)
+        ncl_keep_pin = 0;
     if (cfg.backend == NCL_BACKEND_UC && access(getenv("NCL_UC_DEV") ? getenv("NCL_UC_DEV")
                                                                       : "/dev/ncl_uc", F_OK)) {
         fprintf(stderr, "kv: uc backend requested but driver not loaded; skipping\n");
@@ -764,6 +773,7 @@ int main(int argc, char **argv)
         tot->keep_hits += nr->keep_hits;
         tot->keep_want += nr->keep_want;
         tot->keep_lease += nr->keep_lease;
+        tot->keep_holder += nr->keep_holder;
         for (int h = 0; h < H__N; h++)
             hist_merge(&tot->h[h], &nr->h[h]);
     }
@@ -811,7 +821,7 @@ int main(int argc, char **argv)
     if (csv) {
         printf("%c,%s,%.2f,%.2f,%ld,%zu,%d,%s,%d,%d,%s,%s,%d,%s,%s,%d,%d,%.0f,%.0f,%.5f,%lu,%lu,"
                "%lu,%lu,%lu,%lu,%.3f,%.4f,%.4f,%lu,%.4f,%lu,%s,%d,%s,%d,%.4f,%.4f,%zu,%d,%s,%s,"
-               "%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.5f,%.5f,%.4f,%llu,%llu,%llu,%llu,%llu,%s,%.4f,%.5f,%.5f\n",
+               "%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.5f,%.5f,%.4f,%llu,%llu,%llu,%llu,%llu,%s,%.4f,%.5f,%.5f,%.5f\n",
                workload, zipf ? "zipf" : "uniform", zipf ? theta : 0.0, affinity, nkeys, vbytes,
                nlocks, algmap_top >= 0 && !react_map ? "map" : ncl_alg_name(cfg.alg), algmap_top, ntour,
                ncl_backend_name(cfg.backend), modebuf,
@@ -834,7 +844,8 @@ int main(int argc, char **argv)
                (unsigned long long)tot->l_evals, (unsigned long long)tot->l_to_bak,
                (unsigned long long)tot->l_to_tour, (unsigned long long)tot->l_reprobes,
                (unsigned long long)tot->l_lost, ncl_keep_describe(keep_buf, sizeof keep_buf),
-               KPER(tot->keep_hits), KPER(tot->keep_want), KPER(tot->keep_lease));
+               KPER(tot->keep_hits), KPER(tot->keep_want), KPER(tot->keep_lease),
+               KPER(tot->keep_holder));
     } else {
         printf("kv: workload %c, %s, affinity %.2f, %ld keys x %zu B, %d locks, alg %s "
                "(%d tournament), %s, mode %s, data %s, %dx%d\n",

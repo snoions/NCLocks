@@ -562,7 +562,7 @@ endforeach()
 add_test(NAME bench_cached-flush_reactive_bakle
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive --react 12:4:64+t128:75+b16+k+l1000+e1+f8 -b cached-flush -n 4 -t 2 -l 1 -s 0.3 -W 0.1 -C)
 set_tests_properties(bench_cached-flush_reactive_bakle PROPERTIES
-  PASS_REGULAR_EXPRESSION "reactive,cached-flush.*,[1-9][0-9]*,-,[0-9.]+,[0-9.]+,[0-9.]+\n") # react_l_lost > 0, then the keep columns
+  PASS_REGULAR_EXPRESSION "reactive,cached-flush.*,[1-9][0-9]*,-,[0-9.]+,[0-9.]+,[0-9.]+,[0-9.]+\n") # react_l_lost > 0, then the keep columns
 add_test(NAME bench_rejects_react_e_without_l
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+k+e)
 set_tests_properties(bench_rejects_react_e_without_l PROPERTIES WILL_FAIL TRUE)
@@ -885,6 +885,14 @@ add_test(NAME stress_keep_emu_t1_l64
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a bakery --keep -b emu -M local -n 8 -t 1 -l 64 -i 20000 -d 2000 --timeout 200)
 add_test(NAME stress_keep_cached-flush_n8
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --keep -b cached-flush -M local -n 8 -t 2 -l 2 -i 20000 --timeout 100)
+add_test(NAME stress_keep_emu_holder
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --keep --keep-holder on -b emu -M local -K 4 -n 6 -t 2 -l 2 -i 20000 -d 2000 --timeout 100)
+add_test(NAME stress_keep_emu_holder_tournament
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --keep --keep-holder on -b emu -M local -n 6 -t 1 -l 3 -i 20000 -d 2000 --timeout 100)
+add_test(NAME stress_keep_cached-flush_pinned
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --keep -p -b cached-flush -M local -n 4 -t 2 -l 2 -i 20000 --timeout 100)
+add_test(NAME kv_emu_keep_holder
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a reactive --keep --keep-holder on -M local -F 0.9 --share 2:adj ${KV_ARGS})
 add_test(NAME kv_emu_keep_local
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a reactive --keep -M local -F 0.9 --share 2:adj ${KV_ARGS})
 add_test(NAME ip_cached-flush_keep_check

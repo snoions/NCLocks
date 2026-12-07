@@ -897,11 +897,37 @@ def kvrobust(d):
     return "\n\n".join(out)
 
 
+KEEP_DEFAULT = "poll1/lease200/noholder/sibling"
+
+
+def keep_label(desc):
+    """+keep, or +keep[...] naming the options that differ from KEEP_DEFAULT."""
+    desc = str(desc)
+    if desc in ("-", "nan"):
+        return ""
+    diffs = [p for p, q in zip(desc.split("/"), KEEP_DEFAULT.split("/")) if p != q]
+    return "+keep" + ("[" + ",".join(diffs) + "]" if diffs else "")
+
+
+def keep_variants(t, fair, key_parts):
+    """Every react+keep variant against plain reactive: throughput ratio and fairness,
+    median per part."""
+    ks = [c for c in t.columns if c.startswith("react+keep")]
+    if len(ks) < 2:
+        return None
+    r = pd.DataFrame({k: t[k] / t["react"] for k in ks})
+    f = fair[[c for c in ["react"] + ks if c in fair.columns]]
+    return ("react+keep variants / react (median by part)\n"
+            + r.groupby(level=key_parts).median().round(2).to_string()
+            + "\n\nnode fairness (min/max): median and min by part\n"
+            + f.groupby(level=key_parts).agg(["median", "min"]).round(2).to_string())
+
+
 def keep_ratios(t, key_parts, cand="react+keep"):
     """cand vs plain reactive (> 1 = keep faster) and vs the best variant without keep."""
     rel = pd.DataFrame(index=t.index)
     rel["/react"] = t[cand] / t["react"]
-    nokeep = [c for c in t.columns if not c.endswith("+keep")]
+    nokeep = [c for c in t.columns if "+keep" not in c]
     rel["/best_nokeep"] = t[cand] / t[nokeep].max(axis=1)
     rel["/best"] = t[cand] / t.drop(columns=cand).max(axis=1)
     rel["best"] = t.drop(columns=cand).idxmax(axis=1)
@@ -915,12 +941,12 @@ def keep(d):
     open loop: lock p99 and unserved fraction."""
     d = d.copy()
     d["variant"] = d.alg.map({"tournament": "tour", "reactive": "react"}).fillna(d.alg)
-    d.loc[d["keep"].astype(str) != "-", "variant"] += "+keep"
+    d["variant"] += d["keep"].map(keep_label)
     d["part"] = d.config.str.split(":").str[-1]
     d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
     d["think"] = (d.think_ns / 1000).map("{:g}us".format)
     order = [c for c in ("lamport", "tour", "bakery", "react", "tour+keep", "bakery+keep", "react+keep")
-             if c in set(d.variant)]
+             if c in set(d.variant)] + sorted(v for v in set(d.variant) if v.startswith("react+keep["))
     out = []
     c = d[d.part != "open"]
     c = c.assign(sub=c.part.where(c.part == "locks", "sub"))
@@ -935,6 +961,9 @@ def keep(d):
     out.append("react+keep counters (per acquisition)\n" + h.round(4).to_string())
     f = c.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")
     f = f[[o for o in order if o in f.columns]]
+    kv = keep_variants(t, f, ["sub", "part"])
+    if kv:
+        out.append(kv)
     out.append("node fairness (min/max, median), cells where any variant < 0.85\n"
                + f[(f < 0.85).any(axis=1)].round(2).to_string())
     o = d[d.part == "open"]
@@ -953,14 +982,15 @@ def kvkeep(d):
     d = d.copy()
     d["variant"] = d.apply(kvg2_variant, axis=1).replace({"reactive": "react"})
     d.loc[d.alg == "bakery", "variant"] = "bakery"
-    d.loc[d["keep"].astype(str) != "-", "variant"] += "+keep"
+    d["variant"] += d["keep"].map(keep_label)
     d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
     d["keys"] = d.apply(lambda r: ("uniform" if r.dist == "uniform" else "zipf")
                         + ("+aff%.1f" % r.affinity if r.affinity > 0 else "")
                         + ("+share" + str(r.share) if str(r.share) not in ("1:adj", "nan") else ""),
                         axis=1)
     d["part"] = d.config.str.split(":").str[-1]
-    order = [c for c in ("lamport", "top16", "bakery", "react", "bakery+keep", "react+keep") if c in set(d.variant)]
+    order = [c for c in ("lamport", "top16", "bakery", "react", "bakery+keep", "react+keep") if c in set(d.variant)] \
+        + sorted(v for v in set(d.variant) if v.startswith("react+keep["))
     out = []
     c = d[d.part != "open"]
     key = ["NT", "workload", "keys", "locks"]
@@ -972,6 +1002,9 @@ def kvkeep(d):
     h = c[c.variant == "react+keep"].pivot_table(index=key, values=["keep_hit_frac", "keep_want_revokes_per_acq", "local_handoff_frac"], aggfunc="median")
     out.append("react+keep counters\n" + h.round(4).to_string())
     f = c.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")[order]
+    kv = keep_variants(t, f, ["NT"])
+    if kv:
+        out.append(kv)
     out.append("node fairness (min/max, median)\n" + f.round(2).to_string())
     o = d[d.part == "open"]
     if len(o):

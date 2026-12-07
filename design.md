@@ -176,7 +176,16 @@ access, no data invalidation: the data never left the node).
   (releases at this node that do not keep, up to 16384); a run with 8 or more resets it; a
   lease end leaves it. A release keeps only with no local waiter and below the local-handoff
   cap, and a kept hit counts as a local handoff, so a node's run stays within `-K` local
-  acquisitions (without this, CXL 2026-12-07: node fairness 0.14 at 32x2, one lock). The sweeper polls every 1 us (`--keep-poll`): at 5 us local
+  acquisitions (without this, CXL 2026-12-07: node fairness 0.14 at 32x2, one lock). A run
+  ends when the node's sweeper sees a request, so its length depends on when that sweeper
+  runs: each node's sweeper is pinned to a free SMT sibling of one of its worker CPUs (else
+  a CPU no worker or other sweeper uses; `--keep-pin`). Unpinned, sweepers sharing cores
+  unevenly gave nodes runs of different lengths (CXL 2026-12-07 09:57: node fairness 0.21 at
+  32x2, one lock; dev box 8x1, sweeper never sleeping: 0.45, pinned 0.98). Option
+  `--keep-holder on`: the releasing holder reads the want line before keeping and departs on
+  another node's request; off by default, since under contention it ends every run at once
+  and so removes keep's batching (dev box 8x1, one lock: 7.4M acq/s with fairness 0.98
+  without it, 1.7M, the rate without keep, with it). The sweeper polls every 1 us (`--keep-poll`): at 5 us local
   acquisitions piled up while a requester waited, so runs looked long, the backoff never
   engaged, and raytrace ran 1.5x slower with keep on CXL (`docs/cxl_results.md`, 2026-12-06
   09:41).

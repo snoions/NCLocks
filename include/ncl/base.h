@@ -275,6 +275,7 @@ struct ncl_base_stats {
     uint64_t keep_idle;         /* keep: runs that kept but served no acquisition */
     uint64_t keep_polls;        /* keep: sweeper batch reads of want lines */
     uint64_t keep_announces;    /* keep: want stores (a global acquisition starting, sweeper refresh) */
+    uint64_t keep_holder_ends;  /* keep: releases that departed because the holder saw another node's want */
 };
 
 #define NCL_BASE_STATS_N (sizeof(struct ncl_base_stats) / sizeof(uint64_t))

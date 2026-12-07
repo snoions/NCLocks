@@ -569,6 +569,8 @@ static void usage(const char *argv0)
             "                per lowering (16; 0 = always keep depth-1 levels)\n"
             "  --keep [--keep-poll US --keep-lease US]  -M local: keep the global lock at a\n"
             "                release without a local waiter (design.md §3.6; poll 1, lease 200)\n"
+            "  --keep-holder on|off  the holder ends a run on another node's request (off)\n"
+            "  --keep-pin sibling|none  sweeper on an SMT sibling of a worker CPU (sibling)\n"
             "  --hot K       -a tournament --retain: hot-slot subtree with K slots (design.md\n"
             "                §4g g2): nodes whose g1 cap shows contenders meeting low claim a\n"
             "                slot and acquire through a K-leaf subtree under a new root R\n"
@@ -618,7 +620,7 @@ static void usage(const char *argv0)
     "fast_frac,meta_memtype,meta_load_ns,node_min_max_ratio,server_place,scan_loads_per_acq,lamport_retries_per_acq,fast_release,announce,pick,global_handoff_frac,local_handoff_frac,missed_announce_per_acq,owner_polls_per_acq,gate_entries_per_acq,announce_loads_per_acq,chain_window,meta_batch,wb_overlap,meta_layout,mem_node,uc_pool_node,wb,cpus,wait,grant_polls_per_acq,ho_opts,gate_skips_per_acq,bakery_arity,bakery_poll,bakery_wait,active,retain,ret_hits_per_acq,ret_skipped_per_acq,ret_drops_per_acq,ret_sweep_drops_per_acq,ret_policy_skips_per_acq,ret_cap_lowers_per_acq,ret_cap_raises_per_acq,hot_probe,hot,hot_path_frac,hot_r_frac,hot_claims_per_acq,hot_frees_per_acq,groups,react,react_switches,react_lam_slow_ns,react_tour_ns,react_tour_frac,react_bak_frac,"                                     \
     "skew,bg_rate,phase,dom_frac,dom_lock_p50,dom_lock_p99,bg_lock_p50,bg_lock_p99,dom_phase_bins," \
     "react_t_ns,react_bak_ns,react_l_evals,react_l_to_bak,react_l_to_tour,react_probe_up,react_l_reprobes,react_l_lost,"   \
-    "keep,keep_hit_frac,keep_want_revokes_per_acq,keep_lease_revokes_per_acq"
+    "keep,keep_hit_frac,keep_want_revokes_per_acq,keep_lease_revokes_per_acq,keep_holder_ends_per_acq"
 
 int main(int argc, char **argv)
 {
@@ -656,6 +658,8 @@ int main(int argc, char **argv)
         {"keep-poll", required_argument, 0, 1101},
         {"keep-lease", required_argument, 0, 1102},
         {"debug-keep", required_argument, 0, 1103},
+        {"keep-holder", required_argument, 0, 1104},
+        {"keep-pin", required_argument, 0, 1105},
         {"wait", required_argument, 0, 1004},
         {"ho", required_argument, 0, 1005},
         {"help", no_argument, 0, 'h'},
@@ -752,6 +756,8 @@ int main(int argc, char **argv)
         case 1101: if (ncl_keep_opt("poll", optarg) < 0) return 2; break;
         case 1102: if (ncl_keep_opt("lease", optarg) < 0) return 2; break;
         case 1103: if (ncl_keep_opt("debug", optarg) < 0) return 2; break;
+        case 1104: if (ncl_keep_opt("holder", optarg) < 0) return 2; break;
+        case 1105: if (ncl_keep_opt("pin", optarg) < 0) return 2; break;
         case 1023:
             skew = atof(optarg);
             if (!(skew > 0 && skew <= 1)) {
@@ -961,6 +967,8 @@ int main(int argc, char **argv)
     cfg.nlocks = nlocks;
     cfg.data_size = stride * (size_t)nlocks;
     cfg.server_pin = pin ? srv_place : NCL_SRV_PIN_NONE;
+    if (!pin)
+        ncl_keep_pin = 0; /* unpinned workers: nothing to place the sweepers next to */
     if (harness.role == HR_QUERY)
         return harness_query(nnodes, cfg.backend, 0);
     if (harness_open(&cfg, sizeof(struct result)) < 0)
@@ -1088,7 +1096,7 @@ int main(int argc, char **argv)
     if (csv) {
         printf("%s,%s,%d,%d,%d,%u,%u,%zu,%u,%d,%s,%d,%u,%u,%s,%.0f,%.0f,%.0f,%.5f,"
                "%.0f,%lu,%lu,%lu,%lu,%lu,%.0f,%lu,%lu,%lu,%lu,%lu,%lu,%.4f,%s,%.1f,%.3f,%s,%.3f,%.3f,%s,%s,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%s,%s,%s,%d,%d,%s,%s,%s,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s,%.4f,%.4f,%.5f,%.5f,%s,%s,%llu,%.0f,%.0f,%.4f,%.4f,"
-               "%s,%s,%s,%.4f,%lu,%lu,%lu,%lu,%s,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,%llu,%s,%.4f,%.5f,%.5f\n",
+               "%s,%s,%s,%.4f,%lu,%lu,%lu,%lu,%s,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,%llu,%s,%.4f,%.5f,%.5f,%.5f\n",
                ncl_alg_name(cfg.alg), ncl_backend_name(cfg.backend), nnodes, nthreads, nlocks,
                cs_ns, think_ns, footprint, cfg.dev_lat_ns, cfg.no_submutex, ncl_mode_name(cfg.mode),
                cfg.mode != NCL_MODE_PHASE1 ? (cfg.local_cap > 0 ? cfg.local_cap : 64) : 0, ncl_backoff_cap,
@@ -1144,7 +1152,8 @@ int main(int argc, char **argv)
                (unsigned long long)tot->base.react_l_to_tour, (unsigned long long)tot->base.react_probe_up,
                (unsigned long long)tot->base.react_l_reprobes, (unsigned long long)tot->base.react_l_lost,
                ncl_keep_describe(keep_buf, sizeof keep_buf), PER(tot->base.keep_hits),
-               PER(tot->base.keep_want_revokes), PER(tot->base.keep_lease_revokes));
+               PER(tot->base.keep_want_revokes), PER(tot->base.keep_lease_revokes),
+               PER(tot->base.keep_holder_ends));
     } else {
         printf("alg=%s backend=%s mode=%s%s nodes=%d threads/node=%d locks=%d cs=%uns "
                "footprint=%zuB lat=%uns secs=%.2f warmup=%.2f\n",

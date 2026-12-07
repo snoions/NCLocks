@@ -2654,3 +2654,49 @@ cf + clwb, CXL node 2, 2a, simlarge, 2 reps, all nine SPLASH-2x programs, 432 ru
 With 07:22 and 10:28 this covers all nine SPLASH-2x programs and four PARSEC ones: keep gains up
 to 1.1-2.9x in five (fluidanimate, radiosity, barnes, fmm, volrend), is neutral on raytrace at
 the 1 us poll, and costs up to 9% in the rest (water_spatial aside). Not model-checked.
+
+## Keep after the cap fix (`keep`, `kvkeep`, 2026-12-07 09:57)
+
+`results/cxl_20261207_0957`, commit 9d26ddd (keep under the local-handoff cap), otherwise as
+07:58; 684 + 414 runs, no errors. Throughput is as at 07:58 (microbenchmark reactive+keep /
+reactive: every node busy 0.89-0.99, one node at think 2 us 1.82-1.98x; KV 0.90-1.34).
+
+**The fairness loss remains.** Node min/max with keep: 0.21 at 32x2 L=1 (all three `+keep`
+variants; 0.97 without), 0.42-0.81 in the think-2-us subsets (1.00 without), 0.40-0.49 in the
+KV store with affinity at L=64 (0.69-0.90 without). So the cap bypass was not the main cause.
+
+Dev box (cf on DRAM, clflushopt), tournament, one lock, 3 reps, node min/max:
+
+| | no keep | poll 1 us | poll 20 us | poll 0 (yield) |
+|---|---|---|---|---|
+| 8x1 | 0.94-0.96 | 0.96-0.98 | 0.99 | **0.48-0.53** |
+| 4x2 | 0.13-0.40 | 0.27-0.59 | 0.95-0.98 | 0.17-0.41 |
+
+(4x2 is unfair on this box even without keep.) With keep, a run ends when the keeper's
+*sweeper* sees another node's request (or at the cap), so its length depends on how quickly
+that node's sweeper runs. Sweepers are not pinned; where one competes with workers for a core
+(always spinning at poll 0; 32 sweepers next to 64 pinned workers at 32x2 on CXL), nodes get
+runs of different lengths, and node shares follow. Not yet confirmed on CXL.
+
+Possible fix (not implemented): the holder reads the lock's `want` line when it is about to
+keep and departs if another node asked since the run began, so a run ends at the first release
+after a request regardless of sweeper timing; the sweeper is then needed only for kept locks
+with no local activity (requests and the lease), and can poll more slowly. Cost: one line load
+per kept release. Not model-checked.
+
+**Follow-up (dev box, after 09:57): sweepers pinned by default.** Each node's sweeper now runs on
+a free SMT sibling of one of its worker CPUs (`--keep-pin sibling`, default; else a CPU used by
+no worker and no other sweeper). Dev box, tournament, one lock, 3 reps, node min/max (throughput):
+
+| 8x1 | poll 1 us | poll 0 (never sleeps) |
+|---|---|---|
+| no keep | 0.95-0.96 (1.8M) | |
+| keep, unpinned | 0.95-0.97 (7.3M) | 0.44-0.47 (6.0M) |
+| keep, pinned | 0.98 (7.4M) | 0.98-0.99 (7.0M) |
+| keep, pinned, holder check | 0.96-0.98 (1.7M) | 0.95-0.99 (1.6M) |
+
+The holder check (`--keep-holder on`: the releasing holder reads `want` and departs on another
+node's request) works as intended but removes keep's batching under contention: with every
+node on the lock, every run ends at its first release (hits 0%), so throughput falls to the
+no-keep rate. It is an option, off by default. Each pinned sweeper uses ~41% of its CPU at the
+1 us poll (dev box). Needs a CXL rerun (`KEEP_EXT="--keep-pin@none --keep-holder@on"`).

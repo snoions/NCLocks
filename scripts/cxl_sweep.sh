@@ -190,7 +190,10 @@
 #              robust's parts locks, subsets (one ... far4) and open, 2a only. CSV columns keep,
 #              keep_hit_frac, keep_want_revokes_per_acq, keep_lease_revokes_per_acq
 #   kvkeep     keep in the KV store: kvrobust's cells for the Lamport map, the 16-hottest map,
-#              the bakery and reactive, the last two also with keep; open loop at KV_NT
+#              the bakery and reactive, the last two also with keep; open loop at KV_NT.
+#              keep and kvkeep also run reactive + keep with each option set in KEEP_EXT
+#              (@ = space), e.g. "--keep-pin@none --keep-holder@on" (summary label
+#              react+keep[nopin], react+keep[holder])
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive (the default), the bakery,
 #              the 16-hottest map on g1+g2 and react+g2; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
@@ -292,6 +295,7 @@ ROB_LOCKS=${ROB_LOCKS:-"1 4 16 64 256"}          # phase robust, part locks
 ROB_T1_NT=${ROB_T1_NT:-"16x1 32x1"}              # phase robust, part t1 (Phase 1)
 ROB_THINK=${ROB_THINK:-"0 2000"}                 # phase robust, part sub
 ROB_KV_NT=${ROB_KV_NT:-"16x3 32x2"}              # phase kvrobust
+KEEP_EXT=${KEEP_EXT:-}                           # phases keep, kvkeep: extra react+keep option sets
 DOMP1_NT=${DOMP1_NT:-"16x3 32x2"}                # phase domp1
 DOMP1_BG=${DOMP1_BG:-"0 30k 100k 200k"}          # phase domp1: background req/s in total
 DOMP1_SECS=${DOMP1_SECS:-2}                      # phase domp1: seconds per run
@@ -1341,6 +1345,12 @@ keep() {
             "-a reactive --react $REACT_BEST --keep")
   local VO=("-a tournament" "-a bakery" "-a reactive --react $REACT_BEST"
             "-a reactive --react $REACT_BEST --keep")
+  local x
+  for x in $KEEP_EXT; do
+    V+=("-a reactive --react $REACT_BEST --keep ${x//@/ }")
+    VS+=("-a reactive --react $REACT_BEST --keep ${x//@/ }")
+    VO+=("-a reactive --react $REACT_BEST --keep ${x//@/ }")
+  done
   local v l r th set h q MN MT
   MN=${MT_MAIN%x*}; MT=${MT_MAIN#*x}
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
@@ -1376,6 +1386,8 @@ kvkeep() {
   local RUNBIN=$KV N T c nt v m w l r
   local VM=("--algmap@top:0" "--algmap@top:16" "-a@bakery" "-a@reactive@--react@$REACT_BEST"
             "-a@bakery@--keep" "-a@reactive@--react@$REACT_BEST@--keep")
+  local x
+  for x in $KEEP_EXT; do VM+=("-a@reactive@--react@$REACT_BEST@--keep@$x"); done
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
     for nt in $ROB_KV_NT; do N=${nt%x*}; T=${nt#*x}
       local KC=(-n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local)

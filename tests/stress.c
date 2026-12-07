@@ -207,11 +207,12 @@ static int node_main(int node)
                (unsigned long)sb.ret_sweep_busy);
     if (sb.keep_keeps || sb.keep_announces)
         printf(" keep_keeps=%lu keep_hits=%lu keep_want_revokes=%lu keep_lease_revokes=%lu"
-               " keep_forced=%lu keep_idle=%lu keep_skips=%lu keep_full=%lu",
+               " keep_forced=%lu keep_idle=%lu keep_skips=%lu keep_full=%lu keep_holder_ends=%lu",
                (unsigned long)sb.keep_keeps, (unsigned long)sb.keep_hits,
                (unsigned long)sb.keep_want_revokes, (unsigned long)sb.keep_lease_revokes,
                (unsigned long)sb.keep_forced, (unsigned long)sb.keep_idle,
-               (unsigned long)sb.keep_skips, (unsigned long)sb.keep_full);
+               (unsigned long)sb.keep_skips, (unsigned long)sb.keep_full,
+               (unsigned long)sb.keep_holder_ends);
     if (sb.hot_acqs || sb.hot_claims || sb.hot_r_acqs)
         printf(" hot_acqs=%lu hot_r_acqs=%lu hot_claims=%lu hot_full=%lu hot_free_fair=%lu"
                " hot_free_lease=%lu hot_mode_sets=%lu hot_mode_clears=%lu",
@@ -326,6 +327,8 @@ static void usage(const char *argv0)
             "  --keep-poll US|off  sweeper poll period (1; 0 = yield; off = no sweeper: UNSAFE,\n"
             "                other nodes wait for a kept lock forever)\n"
             "  --keep-lease US  release a kept lock not acquired for this long (200)\n"
+            "  --keep-holder on|off  the holder ends a run on another node's request (off)\n"
+            "  --keep-pin sibling|none  sweeper next to a worker CPU (sibling; only with -p)\n"
             "  --debug-keep BITS  keep, UNSAFE: 1 = sweeper releases without the submutex,\n"
             "                2 = without the data writeback\n"
             "  --hot-probe   -a tournament: also read hot_mode (never set) in the root's entry check\n"
@@ -408,6 +411,8 @@ int main(int argc, char **argv)
         {"keep-poll", required_argument, 0, 51},
         {"keep-lease", required_argument, 0, 52},
         {"debug-keep", required_argument, 0, 53},
+        {"keep-holder", required_argument, 0, 54},
+        {"keep-pin", required_argument, 0, 55},
         {"help", no_argument, 0, 'h'},
         HARNESS_LONGOPTS,
         {0, 0, 0, 0},
@@ -512,6 +517,8 @@ int main(int argc, char **argv)
         case 51: if (ncl_keep_opt("poll", optarg) < 0) return 2; break;
         case 52: if (ncl_keep_opt("lease", optarg) < 0) return 2; break;
         case 53: if (ncl_keep_opt("debug", optarg) < 0) return 2; break;
+        case 54: if (ncl_keep_opt("holder", optarg) < 0) return 2; break;
+        case 55: if (ncl_keep_opt("pin", optarg) < 0) return 2; break;
 
         case 19:
             if (!strcmp(optarg, "all")) ncl_bakery_poll_all = 1;
@@ -575,6 +582,8 @@ int main(int argc, char **argv)
              ~(size_t)(NCL_CACHELINE - 1);
     cfg.nnodes = nnodes;
     cfg.threads_per_node = nthreads;
+    if (!pin)
+        ncl_keep_pin = 0;
     cfg.nlocks = nlocks;
     cfg.data_size = stride * (size_t)nlocks;
     cfg.user_meta_lines = (size_t)nlocks;
