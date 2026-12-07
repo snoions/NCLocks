@@ -2584,3 +2584,73 @@ node 2, 2a, simlarge, 2 reps, 384 runs, all exit 0. Same cells as 07:22.
 Candidate: reactive+keep as the Phase 2a default. Keep was measured only in the applications so
 far; the microbenchmark and the KV store (`robust`, `kvrobust`) have not run with it. Not
 model-checked.
+
+## Keep in the microbenchmark and the KV store (`keep`, `kvkeep`, 2026-12-07 07:58)
+
+`results/cxl_20261207_0758` (`keep`, `kvkeep`), commit c798754 (keep poll 1 us), cf + clwb, CXL
+node 2, 2a (`-K 64`), 2 reps, 684 + 414 runs, no errors.
+
+**Microbenchmark, reactive+keep / reactive (closed loop):**
+
+| part | min | median | max |
+|---|---|---|---|
+| locks (every node busy, L = 1-256, 4x3-32x2) | 0.93 | 0.96 | 0.99 |
+| subsets (one ... far4), think 0 | 0.93 | 0.98 | 1.02 |
+| subsets, think 2 us | 0.99 | 1.31 | 2.06 |
+
+- Where nothing is kept (every node busy, L >= 4: hits <= 0.1%), keep costs 1-7%: the want
+  store on every global acquisition and the 1 us sweepers.
+- It pays where a node's local queue drains between acquisitions: one node at think 2 us
+  1.90-2.06x, near2/near4 1.21-1.43x, far2 1.18-1.42x, far4 0.99-1.12x.
+- 32x2 near2/near4 at think 2 us: reactive+keep is 0.47-0.60 of the flat bakery, but plain
+  reactive is worse there (219-257k against 564-671k); keep gives it 1.31-1.43x.
+- Open loop (16x3): lock p99 6-17% higher at L=1, 11-61% higher at L=256 (5.9 -> 9.5 us at
+  500k, 28.7 -> 34.8 us at 6M).
+
+**KV store, reactive+keep / reactive:** 0.91-1.01 where nothing is kept (uniform, Zipf, shared
+stripes: hits <= 0.2%), 1.14-1.33 with key affinity 0.9 (hits 38-53%), the best variant in 6
+of those 8 cells. Open loop (16x3, Zipf 0.99): op p99 +9-21% at 1-4M ops/s, +51% at 6M.
+
+**Fairness: a bug.** Node min/max fell with keep: 0.14-0.16 at 32x2 L=1 (all three `+keep`
+variants, 0.96 without), 0.39-0.79 in the think-2-us subsets, 0.41-0.81 in the KV store with
+affinity (0.71-0.99 without). Cause: a release that departs because the local-handoff cap `-K`
+is reached (a local waiter present) fell into the keep branch and kept the lock, and kept hits
+did not count toward the cap, so a run ended only when the node's sweeper saw a request. Dev
+box, tournament 16x1, one lock: node min/max 0.001, 99.9% kept hits. **Fixed** (after this
+run): a release keeps only with no local waiter and under the cap, and a kept hit counts as a
+local handoff, so a node's run is at most `-K` local acquisitions as without keep. Dev box
+fairness is too noisy to confirm it (the plain tournament gives 0.52 at 4x2); fluidanimate 4x4
+keeps its gain (1.46 -> 0.86 s). Throughput and fairness above need a rerun.
+
+Keep stays an option: it costs 1-9% where nothing is kept, in the microbenchmark and the KV
+store, and gains 1.1-2.9x where a node reuses a lock after its queue drained. Not model-checked.
+
+## SPLASH-2x with keep (`apps`, 2026-12-07 08:18)
+
+`results/cxl_20261207_0818` (`apps`, `APPS=splash`), commit c798754 (before the cap fix above),
+cf + clwb, CXL node 2, 2a, simlarge, 2 reps, all nine SPLASH-2x programs, 432 runs, all exit 0.
+
+**Keep's gain on reactive (time without / with, 16x2 / 4x4 / 8x4):**
+
+| app | gain | kept hits |
+|---|---|---|
+| radiosity | 1.20 / 1.14 / 1.33 | 62-71% |
+| barnes | 1.20 / 1.27 / 1.01 | 49-52% |
+| fmm | 1.28 / 1.11 / 1.00 | 24-35% |
+| volrend | 1.10 / 1.11 / 0.91 | 61-74% |
+| raytrace | 0.99 / 0.93 / 0.97 | 4-12% |
+| water_nsquared | 1.08 / 0.98 / 0.96 | 0.2-0.4% |
+| ocean_cp, ocean_ncp | 0.95-1.00 | 0.1-0.3% |
+| water_spatial | 0.73 / 0.86 / 0.97 | 2-5% |
+
+- fmm, new in this sweep, gains like barnes (up to 1.28x).
+- water_spatial makes only ~1-2k lock acquisitions per run (0.12-0.33 s), and its reps differ
+  by up to 2x in every variant (4x4: 0.17 / 0.32 s for real mutexes too); its 0.73 at 16x2
+  (0.12-0.13 s against 0.16-0.18 s) is ~40 ms, not lock cost: possibly the 16 sweepers
+  sharing CPUs with a compute-bound program, not measured.
+- reactive+keep against the best variant: 0.80-1.13 (lowest water_nsquared 16x2, where plain
+  reactive is 0.74 and the plain bakery wins); plain reactive 0.74-1.48.
+
+With 07:22 and 10:28 this covers all nine SPLASH-2x programs and four PARSEC ones: keep gains up
+to 1.1-2.9x in five (fluidanimate, radiosity, barnes, fmm, volrend), is neutral on raytrace at
+the 1 us poll, and costs up to 9% in the rest (water_spatial aside). Not model-checked.

@@ -1467,6 +1467,7 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
         if (cfg.keep && atomic_load_explicit(&L->kept, memory_order_relaxed)) {
             /* keep: the node kept the lock since its last release. */
             atomic_store_explicit(&L->kept, 0, memory_order_relaxed);
+            L->handoffs++; /* counts toward the cap like a local handoff */
             L->keep_hits++;
             NCL_STAT(L->st.base.keep_hits++);
         }
@@ -1526,11 +1527,12 @@ void ncl_release(int lock, const struct ncl_range *hints, int nhints)
 
     /* Departing = the lock leaves the node; else a cohort pass to a local
      * waiter (under the cap) keeps global ownership here. */
-    int departing = 1;
+    int departing = 1, under_cap = 1, waiter = 0;
     if (cohort()) {
         int cap = cfg.local_cap > 0 ? cfg.local_cap : 64;
-        if (ncl_sub_has_waiter(&L->sub)) {
-            if (L->handoffs < cap)
+        under_cap = L->handoffs < cap;
+        if ((waiter = ncl_sub_has_waiter(&L->sub))) {
+            if (under_cap)
                 departing = 0;
             else
                 NCL_STAT(L->st.cap_releases++);
@@ -1538,12 +1540,15 @@ void ncl_release(int lock, const struct ncl_range *hints, int nhints)
     }
     /* keep (design §3.6): no local waiter, so keep the global lock unless another node
      * asked (revoke) or the lock's backoff says no. A request seen by the sweeper also
-     * ends a run of local handoffs. */
+     * ends a run of local handoffs. Kept hits count toward the cap, and a release at the
+     * cap departs: without both, a node with a steady stream of local acquisitions kept
+     * the lock until its sweeper saw a request (dev box 16x1, one lock: node fairness
+     * 0.001; CXL 32x2: 0.14). */
     int keep = 0, revoked = 0;
     if (cfg.keep) {
         if (atomic_load_explicit(&L->revoke, memory_order_relaxed)) {
             departing = revoked = 1;
-        } else if (departing) {
+        } else if (departing && !waiter && under_cap) {
             if (L->keep_skip > 0) {
                 L->keep_skip--;
                 NCL_STAT(L->st.base.keep_skips++);
