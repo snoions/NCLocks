@@ -891,6 +891,8 @@ add_test(NAME stress_keep_emu_holder_tournament
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --keep --keep-holder on -b emu -M local -n 6 -t 1 -l 3 -i 20000 -d 2000 --timeout 100)
 add_test(NAME stress_keep_cached-flush_pinned
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --keep -p -b cached-flush -M local -n 4 -t 2 -l 2 -i 20000 --timeout 100)
+add_test(NAME stress_keep_emu_pause
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --keep --keep-wait pause -b emu -M local -n 4 -t 2 -l 4 -i 20000 --timeout 100)
 add_test(NAME stress_keep_cached-flush_cpus
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --keep --keep-pin cpus:0-1 -p -b cached-flush -M local -n 4 -t 2 -l 2 -i 20000 --timeout 100)
 add_test(NAME kv_emu_keep_holder

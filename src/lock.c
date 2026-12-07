@@ -740,7 +740,7 @@ int ncl_keep_poll_us = 1, ncl_keep_lease_us = 200, ncl_debug_keep = 0;
  * default: with every node on one lock it ends every run at once, so keep no longer
  * batches (dev box 8x1: 7.4M acq/s, fairness 0.98 without it; 1.7M, as without keep,
  * with it). */
-int ncl_keep_holder = 0, ncl_keep_pin = 1, ncl_keep_pin_tpn = 0;
+int ncl_keep_holder = 0, ncl_keep_pin = 1, ncl_keep_pin_tpn = 0, ncl_keep_spin = 0;
 static int keep_cpus[NCL_MAX_NODES], keep_ncpus; /* ncl_keep_pin 2: --keep-pin cpus:LIST */
 
 int ncl_keep_opt(const char *opt, const char *arg)
@@ -782,6 +782,14 @@ int ncl_keep_opt(const char *opt, const char *arg)
         fprintf(stderr, "--keep-pin cpus:LIST: e.g. cpus:60-91 (at most %d CPUs)\n", NCL_MAX_NODES);
         return -1;
     }
+    if (!strcmp(opt, "wait")) {
+        if (strcmp(arg, "sleep") && strcmp(arg, "pause")) {
+            fprintf(stderr, "--keep-wait: sleep or pause\n");
+            return -1;
+        }
+        ncl_keep_spin = !strcmp(arg, "pause");
+        return 0;
+    }
     if (!strcmp(opt, "holder") || !strcmp(opt, "pin")) {
         const char *on = !strcmp(opt, "holder") ? "on" : "sibling";
         if (strcmp(arg, on) && strcmp(arg, !strcmp(opt, "holder") ? "off" : "none")) {
@@ -815,9 +823,10 @@ const char *ncl_keep_describe(char *buf, size_t n)
         snprintf(poll, sizeof poll, "off");
     else
         snprintf(poll, sizeof poll, "%d", ncl_keep_poll_us);
-    snprintf(buf, n, "poll%s/lease%d/%s/%s", poll, ncl_keep_lease_us,
+    snprintf(buf, n, "poll%s/lease%d/%s/%s%s", poll, ncl_keep_lease_us,
              ncl_keep_holder ? "holder" : "noholder",
-             ncl_keep_pin == 2 ? "cpus" : ncl_keep_pin ? "sibling" : "nopin");
+             ncl_keep_pin == 2 ? "cpus" : ncl_keep_pin ? "sibling" : "nopin",
+             ncl_keep_spin ? "/pause" : "");
     return buf;
 }
 
@@ -972,6 +981,7 @@ static void *keep_sweeper_main(void *arg)
     uint64_t v[CHUNK];
     int lk[CHUNK];
     const uint64_t lease_ns = (uint64_t)ncl_keep_lease_us * 1000u;
+    const uint64_t poll_cycles = ncl_ns_to_cycles((uint64_t)(ncl_keep_poll_us > 0 ? ncl_keep_poll_us : 0) * 1000u);
 #ifdef PR_SET_TIMERSLACK
     prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0); /* nanosleep's default 50 us slack: 1 us */
 #endif
@@ -1032,7 +1042,13 @@ static void *keep_sweeper_main(void *arg)
                 n = 0;
             }
         }
-        if (ncl_keep_poll_us > 0) {
+        if (ncl_keep_poll_us > 0 && ncl_keep_spin) {
+            /* --keep-wait pause: spin on pause until the next poll (no syscall, no timer
+             * interrupt on the SMT sibling's core). */
+            const uint64_t until = ncl_cycles() + poll_cycles;
+            while (ncl_cycles() < until)
+                ncl_cpu_relax();
+        } else if (ncl_keep_poll_us > 0) {
             struct timespec ts = {ncl_keep_poll_us / 1000000, (long)(ncl_keep_poll_us % 1000000) * 1000};
             nanosleep(&ts, NULL);
         } else {

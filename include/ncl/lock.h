@@ -315,8 +315,10 @@ extern int ncl_keep_poll_us, ncl_keep_lease_us, ncl_debug_keep;
  * Callers that do not pin their threads set ncl_keep_pin = 0 if it is 1. ncl_keep_pin = 2
  * (`--keep-pin cpus:LIST`): node n's sweeper runs on LIST[n % len] (a placement test, e.g.
  * sweepers on a socket of their own). */
-extern int ncl_keep_holder, ncl_keep_pin, ncl_keep_pin_tpn;
-/* --keep-poll US|off, --keep-lease US, --keep-holder on|off, --keep-pin sibling|none|cpus:LIST,
+/* ncl_keep_spin (`--keep-wait pause`, default 0 = sleep): the sweeper waits between polls
+ * by spinning on pause instead of nanosleep. */
+extern int ncl_keep_holder, ncl_keep_pin, ncl_keep_pin_tpn, ncl_keep_spin;
+/* --keep-poll US|off, --keep-lease US, --keep-holder on|off, --keep-pin sibling|none|cpus:LIST, --keep-wait sleep|pause,
  * --debug-keep BITS. opt: "poll", "lease", "holder", "pin", "debug". 0 or -1 (message
  * printed). */
 int ncl_keep_opt(const char *opt, const char *arg);

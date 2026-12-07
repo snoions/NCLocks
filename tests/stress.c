@@ -329,6 +329,7 @@ static void usage(const char *argv0)
             "  --keep-lease US  release a kept lock not acquired for this long (200)\n"
             "  --keep-holder on|off  the holder ends a run on another node's request (off)\n"
             "  --keep-pin sibling|none|cpus:LIST  sweeper next to a worker CPU (sibling; only with -p)\n"
+            "  --keep-wait sleep|pause  sweeper between polls: nanosleep or pause spin (sleep)\n"
             "  --debug-keep BITS  keep, UNSAFE: 1 = sweeper releases without the submutex,\n"
             "                2 = without the data writeback\n"
             "  --hot-probe   -a tournament: also read hot_mode (never set) in the root's entry check\n"
@@ -413,6 +414,7 @@ int main(int argc, char **argv)
         {"debug-keep", required_argument, 0, 53},
         {"keep-holder", required_argument, 0, 54},
         {"keep-pin", required_argument, 0, 55},
+        {"keep-wait", required_argument, 0, 56},
         {"help", no_argument, 0, 'h'},
         HARNESS_LONGOPTS,
         {0, 0, 0, 0},
@@ -519,6 +521,7 @@ int main(int argc, char **argv)
         case 53: if (ncl_keep_opt("debug", optarg) < 0) return 2; break;
         case 54: if (ncl_keep_opt("holder", optarg) < 0) return 2; break;
         case 55: if (ncl_keep_opt("pin", optarg) < 0) return 2; break;
+        case 56: if (ncl_keep_opt("wait", optarg) < 0) return 2; break;
 
         case 19:
             if (!strcmp(optarg, "all")) ncl_bakery_poll_all = 1;

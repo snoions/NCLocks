@@ -192,7 +192,9 @@ access, no data invalidation: the data never left the node).
   `--keep-holder on`: the releasing holder reads the want line before keeping and departs if
   it changed since the keeper's sweeper recorded its base; off by default, since under contention it ends every run at once
   and so removes keep's batching (dev box 8x1, one lock: 7.4M acq/s with fairness 0.98
-  without it, 1.7M, the rate without keep, with it). The sweeper polls every 1 us (`--keep-poll`): at 5 us local
+  without it, 1.7M, the rate without keep, with it). Where nothing is kept, the main cost is the sweeper
+  sharing a worker's core (a 1 us `nanosleep`: dev box keep / no keep 0.92-0.95 at 256 locks, 0.99 on
+  a core of its own); `--keep-wait pause` spins on pause between polls instead (0.95-0.98). The sweeper polls every 1 us (`--keep-poll`): at 5 us local
   acquisitions piled up while a requester waited, so runs looked long, the backoff never
   engaged, and raytrace ran 1.5x slower with keep on CXL (`docs/cxl_results.md`, 2026-12-06
   09:41).

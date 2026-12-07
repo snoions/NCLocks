@@ -2763,3 +2763,51 @@ DRAM absorbs the `want` stores far more cheaply than the CXL device, so the CXL 
 be larger. Also new: `--keep-pin cpus:LIST` (node n's sweeper on LIST[n mod len]) to check
 whether the 32x2 fairness loss is placement: sweepers on socket 1, where every core is free.
 Needs a CXL rerun (`KEEP_EXT="--keep-pin@cpus:60-119"`).
+
+## Requests only to a keeper; sweepers on socket 1 (`keep`, `kvkeep`, 2026-12-07 21:16)
+
+`results/cxl_20261207_2116`, commit 2bcdcf5 (keeper line: waiting nodes write `want` only while
+another node keeps), `KEEP_EXT="--keep-pin@cpus:60-119"` (`[cpus]`: node n's sweeper on CPU
+60+n, socket 1, a core of its own). 810 + 478 runs, no errors. Plain reactive is within 5% of
+19:43 in every cell (median 1.00).
+
+**Every node on one lock at 32x2: fairness is back.** Node min/max with keep 0.91-0.93
+(tournament, bakery, reactive; 19:43: 0.30-0.37), 0.98 with sweepers on socket 1, 0.95-0.97
+without keep. The loss came from the `want` stores: up to 32 writers on one line every
+microsecond.
+
+**Small groups at 32x2 (think 2 us) are placement.** Default / socket 1: far4 0.30 / 0.69, near4
+0.31 / 0.82, far2 0.69 / 1.00, near2 0.82 / 1.00. At 8x3 and 16x3, socket 1 is not better
+(e.g. 8x3 far4 0.96 / 0.58): a sweeper on the other socket reaches its node's lines and the
+device over UPI. Socket 1 also costs throughput (every node busy 0.92 of reactive against 0.95;
+KV 0.92-0.94 against 0.96-0.97), so it is not a configuration to use, only a diagnosis: with 32
+emulated nodes on one 60-core socket, some sweepers share other nodes' cores. On separate hosts
+that cannot happen.
+
+**Keep's fixed cost did not move.** reactive+keep / reactive, 19:43 -> 21:16, median: every node
+busy 0.955 -> 0.955; KV 16x3 0.955 -> 0.97, 32x2 0.95 -> 0.965. So the `want` stores were not the
+main cost. Dev box (cf on DRAM, tournament 4x1, 256 locks, workers on cores 0-3): keep / no keep
+0.92 with the sweeper on a worker's SMT sibling, 0.99 on a core of its own (`cpus:4-7`) or
+unpinned, 0.95 with `--keep-poll 20` on the sibling. The cost is the sweeper sharing its
+worker's core: a `nanosleep` every microsecond (a syscall and a timer interrupt).
+
+Costs of the change:
+- **Open-loop p99 at 256 locks, low load:** 12.8 us at 500k acq/s (19:43: 9.2; no keep 5.9);
+  equal to 19:43 from 2M up. A request now takes two sweeper polls (the waiter's sees the keeper,
+  then the keeper's sees the request) instead of one.
+- **KV with affinity:** gains 1.23-1.27x at 16x3 (19:43: 1.25-1.34x), 1.07-1.18x at 32x2
+  (1.14-1.18x), probably for the same reason. Gains with one node active are unchanged
+  (median 1.43x).
+
+**Follow-up (dev box, after 21:16): `--keep-wait pause`.** The sweeper spins on `pause` until its
+next poll instead of calling `nanosleep`. Dev box, tournament 4x1, 2 reps, keep / no keep:
+
+| | sleep (default) | pause |
+|---|---|---|
+| 256 locks | 0.92-0.95 | 0.95-0.98 |
+| 1 lock | 3.9-4.5x | 4.0-4.5x |
+| one node, think 2 us | 1.42-1.46x | 1.42-1.47x |
+
+Runs end sooner with pause at one lock (revokes on request 0.012 per acquisition, sleep 0.0016),
+since the poll is exact, with the same throughput and fairness. A sweeper waiting on pause
+uses its whole hardware thread. Needs a CXL rerun (`KEEP_EXT="--keep-wait@pause"`).

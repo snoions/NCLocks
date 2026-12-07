@@ -158,7 +158,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   cost 2-12% where nothing was kept, CXL 2026-12-07 19:43)
   (`--keep-poll` 1 us, `--keep-lease` 200 us; 5 us cost raytrace 1.5x); each node's sweeper
   is pinned to a free SMT sibling of one of its worker CPUs (`--keep-pin sibling|none|cpus:LIST`,
-  `cpus:` = node n's sweeper on LIST[n mod len], a placement test; unpinned,
+  `cpus:` = node n's sweeper on LIST[n mod len], a placement test; `--keep-wait sleep|pause`: the sweeper waits between polls with nanosleep (default) or a pause spin, which costs its SMT sibling less (dev box 256 locks: keep/no keep 0.92-0.95 vs 0.95-0.98); unpinned,
   runs ended when a node's sweeper happened to run: CXL node fairness 0.21 at 32x2; at 32x2
   the workers fill socket 0's cores, so some sweepers share other nodes' cores);
   `--keep-holder on` (off by default) also ends a run when the releasing holder sees a request

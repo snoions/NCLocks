@@ -417,6 +417,7 @@ static void usage(const char *a0)
             "  --keep-holder on|off  the holder ends a run on another node's request (off)\n"
             "  --keep-pin sibling|none|cpus:LIST  sweeper on an SMT sibling of a worker CPU (sibling),\n"
             "                    unpinned, or node n's on LIST[n mod len]\n"
+            "  --keep-wait sleep|pause  sweeper between polls: nanosleep or pause spin (sleep)\n"
             "  --hot K [--hot-window US --hot-lease US --hot-admit cap|always]  with --retain:\n"
             "                hot-slot subtree on the tournament locks (§4g g2; as ncl_bench)\n"
             "  --bakery-arity K  -a bakery: tree of K-way nodes (0 = flat, default)\n"
@@ -500,6 +501,7 @@ int main(int argc, char **argv)
         {"debug-keep", required_argument, 0, 1103},
         {"keep-holder", required_argument, 0, 1104},
         {"keep-pin", required_argument, 0, 1105},
+        {"keep-wait", required_argument, 0, 1106},
                                  HARNESS_LONGOPTS,
                                  {0, 0, 0, 0}};
     int c;
@@ -582,6 +584,7 @@ int main(int argc, char **argv)
         case 1103: if (ncl_keep_opt("debug", optarg) < 0) return 2; break;
         case 1104: if (ncl_keep_opt("holder", optarg) < 0) return 2; break;
         case 1105: if (ncl_keep_opt("pin", optarg) < 0) return 2; break;
+        case 1106: if (ncl_keep_opt("wait", optarg) < 0) return 2; break;
         case 1007:
             if (ncl_react_parse(optarg) < 0) { usage(argv[0]); return 2; }
             break;
