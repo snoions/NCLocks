@@ -3,7 +3,7 @@
 
 Usage: scripts/cxl_summary.py results/cxl_<date>/ [phase ...]
 Phases: p1 abl 2a 2b own ho locks base open dram conc open2b mt kv kvreact kviso kvg2
-kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost react3 kvreact3 skew apps domp1 kvprobe (default: those whose CSV exists).
+kvbase klayout kstride kfix g1bound g1 g2bound g2bypass g2 g2grp robust kvrobust reactup kvreactup bkhost react3 kvreact3 skew apps domp1 kvprobe keep kvkeep (default: those whose CSV exists).
 Closed loop: throughput in k acq/s (median over reps), node fairness (min/max
 completions, median) and the rep spread (max-min)/min in %. Open loop: achieved
 rate, unserved fraction and sojourn p50/p99 in us.
@@ -897,6 +897,93 @@ def kvrobust(d):
     return "\n\n".join(out)
 
 
+def keep_ratios(t, key_parts, cand="react+keep"):
+    """cand vs plain reactive (> 1 = keep faster) and vs the best variant without keep."""
+    rel = pd.DataFrame(index=t.index)
+    rel["/react"] = t[cand] / t["react"]
+    nokeep = [c for c in t.columns if not c.endswith("+keep")]
+    rel["/best_nokeep"] = t[cand] / t[nokeep].max(axis=1)
+    rel["/best"] = t[cand] / t.drop(columns=cand).max(axis=1)
+    rel["best"] = t.drop(columns=cand).idxmax(axis=1)
+    s = rel.drop(columns="best").groupby(level=key_parts).agg(["min", "median", "max"])
+    return rel, s
+
+
+def keep(d):
+    """Phase keep: reactive+keep in the microbenchmark (2a) against plain reactive, the
+    fixed locks and their +keep variants. Closed loop: k acq/s and ratios per part;
+    open loop: lock p99 and unserved fraction."""
+    d = d.copy()
+    d["variant"] = d.alg.map({"tournament": "tour", "reactive": "react"}).fillna(d.alg)
+    d.loc[d["keep"].astype(str) != "-", "variant"] += "+keep"
+    d["part"] = d.config.str.split(":").str[-1]
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["think"] = (d.think_ns / 1000).map("{:g}us".format)
+    order = [c for c in ("lamport", "tour", "bakery", "react", "tour+keep", "bakery+keep", "react+keep")
+             if c in set(d.variant)]
+    out = []
+    c = d[d.part != "open"]
+    c = c.assign(sub=c.part.where(c.part == "locks", "sub"))
+    key = ["sub", "part", "NT", "think", "locks"]
+    t = c.pivot_table(index=key, columns="variant", values="achieved_rps", aggfunc="median")
+    t = t[[o for o in order if o in t.columns]]
+    out.append("closed loop, k acq/s, median over reps\n" + (t / 1e3).round(0).to_string())
+    rel, s = keep_ratios(t, ["sub", "part"])
+    out.append("react+keep ratios per cell\n" + rel.round(2).to_string())
+    out.append("react+keep ratios by part (min / median / max)\n" + s.round(2).to_string())
+    h = c[c.variant == "react+keep"].pivot_table(index=key, values=["keep_hit_frac", "keep_want_revokes_per_acq", "keep_lease_revokes_per_acq"], aggfunc="median")
+    out.append("react+keep counters (per acquisition)\n" + h.round(4).to_string())
+    f = c.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")
+    f = f[[o for o in order if o in f.columns]]
+    out.append("node fairness (min/max, median), cells where any variant < 0.85\n"
+               + f[(f < 0.85).any(axis=1)].round(2).to_string())
+    o = d[d.part == "open"]
+    if len(o):
+        k = ["locks", "target_rps"]
+        a = o.pivot_table(index=k, columns="variant", values="lock_p99", aggfunc="median") / 1e3
+        u = o.pivot_table(index=k, columns="variant", values="unserved_frac", aggfunc="median")
+        out.append("open loop: lock p99 us (median)\n" + a[[x for x in order if x in a.columns]].round(1).to_string())
+        out.append("open loop: unserved fraction (median)\n" + u[[x for x in order if x in u.columns]].round(3).to_string())
+    return "\n\n".join(out)
+
+
+def kvkeep(d):
+    """Phase kvkeep: reactive+keep in the KV store against plain reactive, the Lamport and
+    16-hottest maps, the bakery and bakery+keep."""
+    d = d.copy()
+    d["variant"] = d.apply(kvg2_variant, axis=1).replace({"reactive": "react"})
+    d.loc[d.alg == "bakery", "variant"] = "bakery"
+    d.loc[d["keep"].astype(str) != "-", "variant"] += "+keep"
+    d["NT"] = d.nodes.astype(str) + "x" + d.threads_per_node.astype(str)
+    d["keys"] = d.apply(lambda r: ("uniform" if r.dist == "uniform" else "zipf")
+                        + ("+aff%.1f" % r.affinity if r.affinity > 0 else "")
+                        + ("+share" + str(r.share) if str(r.share) not in ("1:adj", "nan") else ""),
+                        axis=1)
+    d["part"] = d.config.str.split(":").str[-1]
+    order = [c for c in ("lamport", "top16", "bakery", "react", "bakery+keep", "react+keep") if c in set(d.variant)]
+    out = []
+    c = d[d.part != "open"]
+    key = ["NT", "workload", "keys", "locks"]
+    t = c.pivot_table(index=key, columns="variant", values="achieved_rps", aggfunc="median")[order]
+    out.append("k ops/s, median over reps\n" + (t / 1e3).round(0).to_string())
+    rel, s = keep_ratios(t, ["NT"])
+    out.append("react+keep ratios per cell\n" + rel.round(2).to_string())
+    out.append("react+keep ratios by NT (min / median / max)\n" + s.round(2).to_string())
+    h = c[c.variant == "react+keep"].pivot_table(index=key, values=["keep_hit_frac", "keep_want_revokes_per_acq", "local_handoff_frac"], aggfunc="median")
+    out.append("react+keep counters\n" + h.round(4).to_string())
+    f = c.pivot_table(index=key, columns="variant", values="node_min_max_ratio", aggfunc="median")[order]
+    out.append("node fairness (min/max, median)\n" + f.round(2).to_string())
+    o = d[d.part == "open"]
+    if len(o):
+        a = o.pivot_table(index="target_rps", columns="variant", values="op_p99", aggfunc="median") / 1e3
+        u = o.pivot_table(index="target_rps", columns="variant", values="unserved_frac", aggfunc="median")
+        out.append("open loop (Zipf 0.99, L=1024): op p99 us\n" + a.round(1).to_string())
+        out.append("open loop: unserved fraction\n" + u.round(3).to_string())
+    if d.errors.max() > 0:
+        out.append("!!! %d runs with KV check errors" % (d.errors > 0).sum())
+    return "\n\n".join(out)
+
+
 def rup_table(t, refs, key):
     """Each reactive threshold's ratio to the best reference, per cell and summarized."""
     best = t[refs].max(axis=1)
@@ -1026,7 +1113,7 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1]
     phases = sys.argv[2:] or ["p1", "abl", "2a", "2b", "own", "ho", "locks", "base", "open", "dram",
-                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost", "react3", "kvreact3", "skew", "apps", "domp1", "kvprobe"]
+                              "conc", "open2b", "mt", "kv", "kvreact", "kviso", "kvbase", "klayout", "kstride", "kfix", "g1bound", "g1", "g2bound", "g2bypass", "g2", "g2grp", "kvg2", "robust", "kvrobust", "reactup", "kvreactup", "bkhost", "react3", "kvreact3", "skew", "apps", "domp1", "kvprobe", "keep", "kvkeep"]
     for ph in phases:
         f = os.path.join(root, ph + ".csv")
         if not os.path.exists(f):
@@ -1075,6 +1162,10 @@ def main():
             print(domp1(d))
         elif ph == "kvprobe":
             print(kvprobe(d))
+        elif ph == "keep":
+            print(keep(d))
+        elif ph == "kvkeep":
+            print(kvkeep(d))
         elif ph == "kviso":
             print(kviso(d))
         elif ph == "kvbase":

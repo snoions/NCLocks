@@ -2553,3 +2553,34 @@ Not model-checked.
 **Default changed (2026-12-06): `--keep-poll 1`.** The apps CSV now also has `keep_skips` and
 `keep_full`. Sweeper CPU on the dev box (ncl_bench 4x2, 2 s, cf): poll 1 used ~1.9 core-seconds
 more than poll 5 over the 4 sweepers, about 0.23 of a core each; not measured on CXL.
+
+## All eight programs with the 1 us keep poll (`apps`, 2026-12-06 10:28)
+
+`results/cxl_20261206_1028` (`apps`), commit 9dfd92a (`--keep-poll 1` default), cf + clwb, CXL
+node 2, 2a, simlarge, 2 reps, 384 runs, all exit 0. Same cells as 07:22.
+
+**Keep's gain on reactive (time without / with, 16x2 / 4x4 / 8x4), poll 5 (07:22) -> poll 1:**
+
+| app | poll 5 | poll 1 |
+|---|---|---|
+| fluidanimate | 2.85 / 2.91 / 2.65 | 2.61 / 2.91 / 2.34 |
+| barnes | 1.21 / 1.21 / 1.16 | 1.21 / 1.22 / 1.04 |
+| radiosity | 1.05 / 1.10 / 1.12 | 1.05 / 1.29 / 1.18 |
+| volrend | 0.97 / 1.07 / 0.98 | 1.11 / 1.26 / 1.00 |
+| raytrace | 0.68 / 0.65 / 0.61 | **1.00 / 0.98 / 0.98** |
+| bodytrack | 0.94 / 1.04 / 0.96 | 0.99 / 1.01 / 1.01 |
+| streamcluster | 0.99 / 0.98 / 0.94 | 0.97 / 1.00 / 0.95 |
+| vips | 0.88 / 1.02 / 1.13 | 1.04 / 1.30 / 0.92 |
+
+- raytrace's loss is gone (09:41's 1.04-1.11 gain is not repeated: within noise of plain
+  reactive). Its kept hits are 4-10% of acquisitions, against 24-57% at poll 5.
+- No cell is below 0.92 (vips, ~0.15 s runs, noisy). reactive+keep is 0.86-1.12 of the best
+  variant in every cell (lowest bodytrack 8x4, where plain reactive is 0.86 too), against
+  0.31-1.05 for plain reactive: fluidanimate 1.9-2.9x real mutexes instead of 4.9-6.7x.
+- Among the fixed locks, tour+keep is the best in 9 cells and bakery+keep in 9.
+- `keep_full` is ~0 at the 200 us lease: the kept set of 256 does not fill. 09:47's guess for the
+  1 ms lease (a full set) is untested.
+
+Candidate: reactive+keep as the Phase 2a default. Keep was measured only in the applications so
+far; the microbenchmark and the KV store (`robust`, `kvrobust`) have not run with it. Not
+model-checked.

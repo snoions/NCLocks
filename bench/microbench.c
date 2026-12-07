@@ -617,7 +617,8 @@ static void usage(const char *argv0)
     "svc_mean,svc_p50,svc_p99,svc_p999,soj_p50,soj_p99,soj_p999,"                          \
     "fast_frac,meta_memtype,meta_load_ns,node_min_max_ratio,server_place,scan_loads_per_acq,lamport_retries_per_acq,fast_release,announce,pick,global_handoff_frac,local_handoff_frac,missed_announce_per_acq,owner_polls_per_acq,gate_entries_per_acq,announce_loads_per_acq,chain_window,meta_batch,wb_overlap,meta_layout,mem_node,uc_pool_node,wb,cpus,wait,grant_polls_per_acq,ho_opts,gate_skips_per_acq,bakery_arity,bakery_poll,bakery_wait,active,retain,ret_hits_per_acq,ret_skipped_per_acq,ret_drops_per_acq,ret_sweep_drops_per_acq,ret_policy_skips_per_acq,ret_cap_lowers_per_acq,ret_cap_raises_per_acq,hot_probe,hot,hot_path_frac,hot_r_frac,hot_claims_per_acq,hot_frees_per_acq,groups,react,react_switches,react_lam_slow_ns,react_tour_ns,react_tour_frac,react_bak_frac,"                                     \
     "skew,bg_rate,phase,dom_frac,dom_lock_p50,dom_lock_p99,bg_lock_p50,bg_lock_p99,dom_phase_bins," \
-    "react_t_ns,react_bak_ns,react_l_evals,react_l_to_bak,react_l_to_tour,react_probe_up,react_l_reprobes,react_l_lost"
+    "react_t_ns,react_bak_ns,react_l_evals,react_l_to_bak,react_l_to_tour,react_probe_up,react_l_reprobes,react_l_lost,"   \
+    "keep,keep_hit_frac,keep_want_revokes_per_acq,keep_lease_revokes_per_acq"
 
 int main(int argc, char **argv)
 {
@@ -1083,10 +1084,11 @@ int main(int argc, char **argv)
     char bak_arity[16] = "-"; /* BAKERY: 0 = flat */
     if (cfg.alg == NCL_ALG_BAKERY)
         snprintf(bak_arity, sizeof bak_arity, "%d", ncl_bakery_arity);
+    char keep_buf[48];
     if (csv) {
         printf("%s,%s,%d,%d,%d,%u,%u,%zu,%u,%d,%s,%d,%u,%u,%s,%.0f,%.0f,%.0f,%.5f,"
                "%.0f,%lu,%lu,%lu,%lu,%lu,%.0f,%lu,%lu,%lu,%lu,%lu,%lu,%.4f,%s,%.1f,%.3f,%s,%.3f,%.3f,%s,%s,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%d,%s,%s,%s,%d,%d,%s,%s,%s,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s,%.4f,%.4f,%.5f,%.5f,%s,%s,%llu,%.0f,%.0f,%.4f,%.4f,"
-               "%s,%s,%s,%.4f,%lu,%lu,%lu,%lu,%s,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,%llu\n",
+               "%s,%s,%s,%.4f,%lu,%lu,%lu,%lu,%s,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,%llu,%s,%.4f,%.5f,%.5f\n",
                ncl_alg_name(cfg.alg), ncl_backend_name(cfg.backend), nnodes, nthreads, nlocks,
                cs_ns, think_ns, footprint, cfg.dev_lat_ns, cfg.no_submutex, ncl_mode_name(cfg.mode),
                cfg.mode != NCL_MODE_PHASE1 ? (cfg.local_cap > 0 ? cfg.local_cap : 64) : 0, ncl_backoff_cap,
@@ -1140,7 +1142,9 @@ int main(int argc, char **argv)
                tot->base.react_bak_acqs ? (double)tot->base.react_bak_ns / (double)tot->base.react_bak_acqs : 0.0,
                (unsigned long long)tot->base.react_l_evals, (unsigned long long)tot->base.react_l_to_bak,
                (unsigned long long)tot->base.react_l_to_tour, (unsigned long long)tot->base.react_probe_up,
-               (unsigned long long)tot->base.react_l_reprobes, (unsigned long long)tot->base.react_l_lost);
+               (unsigned long long)tot->base.react_l_reprobes, (unsigned long long)tot->base.react_l_lost,
+               ncl_keep_describe(keep_buf, sizeof keep_buf), PER(tot->base.keep_hits),
+               PER(tot->base.keep_want_revokes), PER(tot->base.keep_lease_revokes));
     } else {
         printf("alg=%s backend=%s mode=%s%s nodes=%d threads/node=%d locks=%d cs=%uns "
                "footprint=%zuB lat=%uns secs=%.2f warmup=%.2f\n",

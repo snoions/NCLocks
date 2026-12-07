@@ -156,7 +156,9 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   (`--keep-poll` 1 us, `--keep-lease` 200 us; 5 us cost raytrace 1.5x); backoff per lock and node after runs ended by a
   request with < 8 hits. `--debug-keep 1|2` must FAIL (ctests `keep_detects_*`). Interposer
   report `keep_*`; `--reuse-stats` (interposer, measurement only) reports how often the
-  previous holder was the same node. Not model-checked. `ncl_bench` reports per-node fairness (min/max completions) and
+  previous holder was the same node. CSV columns (`ncl_bench`, `ncl_kv`) `keep`, `keep_hit_frac`,
+  `keep_want_revokes_per_acq`, `keep_lease_revokes_per_acq`; sweep phases `keep` (robust's
+  locks, subsets and open parts, 2a) and `kvkeep` (kvrobust's cells). Not model-checked. `ncl_bench` reports per-node fairness (min/max completions) and
   takes `-B` for the base algorithms' spin backoff cap and `-Y next|sibling` for (c)/(e)
   server placement (sibling = SMT sibling of the node's worker; use it when servers must share
   cores, e.g. N=8 on this 10-core host). Always report fairness with

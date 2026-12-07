@@ -185,6 +185,12 @@
 #              (apps_work/APP.SIZE.T/fail.*.log); APPS_OPTS=--check adds the mutual-exclusion
 #              check. CSV columns from scripts/ncl_app.sh -H; compare run_s (time after the
 #              library's setup).
+#   keep       keep (design §3.6, --keep, 2a only) in the microbenchmark: reactive, the
+#              tournament and the flat bakery with and without keep, Lamport as a reference;
+#              robust's parts locks, subsets (one ... far4) and open, 2a only. CSV columns keep,
+#              keep_hit_frac, keep_want_revokes_per_acq, keep_lease_revokes_per_acq
+#   kvkeep     keep in the KV store: kvrobust's cells for the Lamport map, the 16-hottest map,
+#              the bakery and reactive, the last two also with keep; open loop at KV_NT
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive (the default), the bakery,
 #              the 16-hottest map on g1+g2 and react+g2; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
@@ -1322,6 +1328,68 @@ kvrobust() {
   done; done
 }
 
+# Keep (design §3.6, --keep, 2a only) in the microbenchmark: reactive, the tournament and the
+# flat bakery with and without keep, Lamport as a reference. Parts as robust's, 2a only:
+# locks (ROB_NT x ROB_LOCKS), the subsets one / near2 / far2 / near4 / far4 (ROB_NT with
+# N >= 8, think ROB_THINK) and open (MT_MAIN, L=1 and 256).
+keep() {
+  local csv=$OUT/keep.csv; header "$csv"
+  local M=(-M local -K 64)
+  local V=("-a lamport" "-a tournament" "-a bakery" "-a reactive --react $REACT_BEST"
+           "-a tournament --keep" "-a bakery --keep" "-a reactive --react $REACT_BEST --keep")
+  local VS=("-a lamport" "-a tournament" "-a bakery" "-a reactive --react $REACT_BEST"
+            "-a reactive --react $REACT_BEST --keep")
+  local VO=("-a tournament" "-a bakery" "-a reactive --react $REACT_BEST"
+            "-a reactive --react $REACT_BEST --keep")
+  local v l r th set h q MN MT
+  MN=${MT_MAIN%x*}; MT=${MT_MAIN#*x}
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $ROB_NT; do nt_split "$nt"; for l in $ROB_LOCKS; do for v in "${V[@]}"; do
+      run "$csv" "$rep" "$c:locks" $v "${M[@]}" -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
+    done; done; done
+    for nt in $ROB_NT; do nt_split "$nt"; h=$((N / 2)); q=$((N / 4))
+      [ "$N" -ge 8 ] || continue
+      for th in $ROB_THINK; do
+        for set in "one:0" "near2:0,1" "far2:0,$h" "near4:0-3" "far4:0,$q,$h,$((h + q))"; do
+          for v in "${VS[@]}"; do
+            run "$csv" "$rep" "$c:${set%%:*}" $v "${M[@]}" -n "$N" -t "$T" -l 1 -T "$th" --active "${set#*:}" ${CFG[$c]} "${COMMON[@]}"
+          done
+        done
+      done
+    done
+    for l in 1 256; do
+      local rates=$MT_RATES1; [ "$l" = 256 ] && rates=$MT_RATES256
+      for r in $rates; do for v in "${VO[@]}"; do
+        run "$csv" "$rep" "$c:open" $v "${M[@]}" -n "$MN" -t "$MT" -l "$l" -r "$r" -A poisson ${CFG[$c]} "${COMMON[@]}"
+      done; done
+    done
+  done; done
+}
+
+# Keep in the KV store: kvrobust's cells (2a, ROB_KV_NT, workloads A and B x ROB_KV_KEYS x
+# L = 64, 1024) for the Lamport map, the 16-hottest map, the bakery and reactive, with and
+# without keep (the bakery, reactive); open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES).
+kvkeep() {
+  [ -x "$KV" ] || die "$KV not built"
+  local csv=$OUT/kvkeep.csv
+  [ -s "$csv" ] || echo "rep,config,$("$KV" -H)" >"$csv"
+  local RUNBIN=$KV N T c nt v m w l r
+  local VM=("--algmap@top:0" "--algmap@top:16" "-a@bakery" "-a@reactive@--react@$REACT_BEST"
+            "-a@bakery@--keep" "-a@reactive@--react@$REACT_BEST@--keep")
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $ROB_KV_NT; do N=${nt%x*}; T=${nt#*x}
+      local KC=(-n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local)
+      for w in A B; do for v in $ROB_KV_KEYS; do for l in 64 1024; do for m in "${VM[@]}"; do
+        run "$csv" "$rep" "$c:$nt" -w "$w" ${v//@/ } -l "$l" ${m//@/ } ${CFG[$c]} "${KC[@]}"
+      done; done; done; done
+    done
+    N=${KV_NT%x*}; T=${KV_NT#*x}
+    for r in $KV_RATES; do for m in "--algmap@top:16" "-a@reactive@--react@$REACT_BEST" "-a@reactive@--react@$REACT_BEST@--keep"; do
+      run "$csv" "$rep" "$c:open" -z 0.99 -l 1024 ${m//@/ } -r "$r" -n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local ${CFG[$c]}
+    done; done
+  done; done
+}
+
 # Reactive's switch rules at each RUP_THR, with Lamport and the tournament as
 # references. Same cells as
 # robust's part locks (ROB_NT x ROB_LOCKS, Phase 1 and 2a). CSV columns react,
@@ -1421,6 +1489,8 @@ for ph in $PHASES; do
     reactup) reactup ;;
     kvreactup) kvreactup ;;
     kvrobust) kvrobust ;;
+    keep) keep ;;
+    kvkeep) kvkeep ;;
     skew) skew ;;
     apps) apps ;;
     domp1) domp1 ;;
