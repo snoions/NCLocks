@@ -2700,3 +2700,66 @@ node's request) works as intended but removes keep's batching under contention: 
 node on the lock, every run ends at its first release (hits 0%), so throughput falls to the
 no-keep rate. It is an option, off by default. Each pinned sweeper uses ~41% of its CPU at the
 1 us poll (dev box). Needs a CXL rerun (`KEEP_EXT="--keep-pin@none --keep-holder@on"`).
+
+## Pinned sweepers and the holder check on CXL (`keep`, `kvkeep`, 2026-12-07 19:43)
+
+`results/cxl_20261207_1943`, commit 829b69f, `KEEP_EXT="--keep-pin@none --keep-holder@on"`:
+reactive+keep with the defaults (sweeper pinned to a free SMT sibling, no holder check), unpinned
+(`[nopin]`) and with the holder check (`[holder]`). 936 + 542 runs, no errors.
+
+Think 2 us, one lock, active subsets (2 reps; throughput k acq/s / node min/max / keep hit
+fraction; reactive without keep: 8 nodes 620-767k, 16 nodes 574-890k, 32 nodes 214-416k):
+
+| nodes | pinned (default) | unpinned | holder check |
+|---|---|---|---|
+| 8 (far2) | 998 / 0.99 / 0.67 | 1033-1040 / 0.56 / 0.75 | 747-760 / 1.00 / 0 |
+| 8 (near4) | 891-893 / 0.89 / 0.68 | 935-941 / 0.43-0.46 / 0.75 | 658-687 / 1.00 / 0 |
+| 16 (near4) | 889-909 / 0.91-0.92 / 0.68 | 926-929 / 0.38-0.52 / 0.73 | 676-677 / 1.00 / 0 |
+| 32 (far2) | 477-490 / 0.30-0.33 / 0.52 | 475-485 / 0.38-0.54 / 0.46 | 345-348 / 1.00 / 0 |
+| 32 (near2) | 210-214 / 1.00 / 0.00 | 321-339 / 0.93-1.00 / 0.50 | 204-219 / 1.00 / 0 |
+| 32 (near4) | 259 / 0.96-0.99 / 0.01 | 355-383 / 0.38-0.62 / 0.48 | 254-258 / 1.00 / 0 |
+| one node, 8-32 | 766-1128 / 1.00 / 0.95-0.97 | 770-1135 / 1.00 / 0.95-0.97 | 652-819 / 1.00 / 0.92-0.97 |
+
+- **Pinning works at 8 and 16 nodes:** node min/max 0.85-0.99 in the 2 us subsets (unpinned
+  0.38-0.94), for 2-6% less throughput (runs end sooner, hits 0.67 instead of 0.75).
+- **At 32x2 it does not.** far2/far4 stay at 0.28-0.33. In near2/near4 keep backs off entirely
+  (hits <= 2%, throughput = reactive), where unpinned keep gives 1.5x. At 32x2 the 64 workers
+  fill all 60 cores of socket 0 plus 4 siblings (CPU list 0-59, 120-179), so nodes 0, 1, 30
+  and 31 have no free sibling and their sweepers run on other nodes' cores. Nodes 0 and 1 are
+  in every subset.
+- **The holder check costs too much.** Fairness is 1.00 everywhere, but every multi-node run ends
+  at its first release (hits 0). With one active node, where no request ever comes, it still
+  costs 25-31% (the `want` load on every kept release). It stays an option, off.
+
+**Every node on one lock at 32x2: 0.30-0.37 with keep in every variant** (tournament+keep,
+bakery+keep, reactive+keep, including the holder check with 0 hits; unpinned 0.18-0.21; without
+keep 0.97-1.00). Keep almost never keeps there (hit fraction <= 0.0008), so run length is not the
+cause; keep's presence is. Its fixed costs are one `want` store per global acquisition, and every
+waiting node's sweeper re-writing `want` every 1 us. At L=1 that is up to 32 writers on one line,
+~30M stores/s. The same cost shows where keep never keeps: every node busy, reactive+keep /
+reactive 0.93-0.98 (median 0.95); KV store without affinity 0.88-0.96.
+
+KV store: as at 09:57. Zipf with affinity 0.9 gains 1.14-1.34x, with node min/max 0.43-0.47 at
+L=64 (0.70-0.90 without keep). Pinned and unpinned differ by <= 2%. The holder check gives up
+5-10% of the gain for 0.52-0.57.
+
+Open loop: keep adds 6-16% to the lock's p99 at one lock and 11-56% at 256 locks (where nothing
+is kept: the same fixed cost), and 57% to the KV store's op p99 at 6M ops/s (225 vs 143 us).
+
+**Follow-up (dev box, after 19:43): requests only to a keeper.** Each lock gets a `keeper` line
+(written only by the global holder: its node while the run keeps, cleared with a fence before
+the run's global release). A global acquisition no longer writes `want`; a waiting node's
+sweeper reads the keeper line each poll and writes `want` only while another node keeps. Not
+model-checked. Dev box (cf on DRAM, clflushopt), tournament 8x1, 2 reps, keep / no keep:
+
+| | before | after |
+|---|---|---|
+| L=1, every node | 3.9-4.1x, fairness 0.92-0.99 | 3.8-4.0x, 0.99 |
+| L=256, every node | 0.90 | 0.93 |
+| think 2 us, nodes 0 / 0,4 / 0-3 | 1.49-1.52 / 0.95-0.99 / 0.95-1.00 | 1.49-1.52 / 0.95-1.01 / 0.99-1.03 |
+
+Requests still reach keepers (want revokes per acquisition unchanged; lease revokes <= 0.0002).
+DRAM absorbs the `want` stores far more cheaply than the CXL device, so the CXL gain should
+be larger. Also new: `--keep-pin cpus:LIST` (node n's sweeper on LIST[n mod len]) to check
+whether the 32x2 fairness loss is placement: sweepers on socket 1, where every core is free.
+Needs a CXL rerun (`KEEP_EXT="--keep-pin@cpus:60-119"`).

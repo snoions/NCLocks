@@ -151,11 +151,16 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
 - Phase 2a local handoff: `NCL_MODE_LOCAL` (`-M local`, cap `-K`), for all variants; see
   `docs/local_handoff.md`. `--keep` (design §3.6, 2a only, not with g1/g2 or the servers): a
   release without a local waiter keeps the global lock; a per-node sweeper releases it when
-  another node's fresh value appears in the lock's `want` line (written at the start of a
-  global acquisition and re-written by the waiter's sweeper every poll) or after the lease
+  another node's fresh value appears in the lock's `want` line or after the lease. Requests go
+  only to a keeper: the holder names its node in the lock's `keeper` line while the run keeps
+  (cleared, with a fence, before the global release), and a waiting node's sweeper writes
+  `want` every poll only while it reads another node there (announcing at every acquisition
+  cost 2-12% where nothing was kept, CXL 2026-12-07 19:43)
   (`--keep-poll` 1 us, `--keep-lease` 200 us; 5 us cost raytrace 1.5x); each node's sweeper
-  is pinned to a free SMT sibling of one of its worker CPUs (`--keep-pin sibling|none`; unpinned,
-  runs ended when a node's sweeper happened to run: CXL node fairness 0.21 at 32x2);
+  is pinned to a free SMT sibling of one of its worker CPUs (`--keep-pin sibling|none|cpus:LIST`,
+  `cpus:` = node n's sweeper on LIST[n mod len], a placement test; unpinned,
+  runs ended when a node's sweeper happened to run: CXL node fairness 0.21 at 32x2; at 32x2
+  the workers fill socket 0's cores, so some sweepers share other nodes' cores);
   `--keep-holder on` (off by default) also ends a run when the releasing holder sees a request
   (removes keep's batching under contention); backoff per lock and node after runs ended by a
   request with < 8 hits. `--debug-keep 1|2` must FAIL (ctests `keep_detects_*`). Interposer

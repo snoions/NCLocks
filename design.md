@@ -151,10 +151,17 @@ access, no data invalidation: the data never left the node).
 
 - **Request.** Each lock gets a `want` line: one word that any node may write (multi-writer,
   a line of its own, so a full-line writeback only overwrites another writer's value of the
-  same word). A node starting a global acquisition stores a fresh value (node id + its own
-  sequence number); while that acquisition waits, the node's sweeper stores a fresh value at
-  every poll. Lost or early requests (overwritten by another writer, or written before the
-  keeper started keeping) are therefore repeated until seen.
+  same word). Requests go only to a keeper: each lock also has a `keeper` line (a line of its
+  own, written only by the global holder) naming the node whose run keeps the lock, set at the
+  run's first keep and cleared, with a fence, before the run's global release (a late clear
+  would hide the next holder's run). While a node waits in a global acquisition, its sweeper
+  reads the keeper lines of the locks it waits for at every poll and, while another node
+  keeps one, stores a fresh value (node id + its own sequence number) in that lock's want
+  line. Lost or early requests (overwritten by another writer, or written before the keeper
+  recorded its base) are therefore repeated until seen. Nothing is written while nobody keeps:
+  announcing at every global acquisition and every poll cost 2-12% where nothing was kept
+  (CXL 2026-12-07 19:43). An acquisition that finds the node's 64 wait slots full stores one
+  request itself (the lease bounds its wait).
 - **Release by the sweeper.** Each node's sweeper reads, in one batch, the want lines of its
   kept locks. A value other than the one it read first after the run started keeping is a
   request: it try-locks the lock's submutex and, holding it, does the deferred global
@@ -182,15 +189,16 @@ access, no data invalidation: the data never left the node).
   a CPU no worker or other sweeper uses; `--keep-pin`). Unpinned, sweepers sharing cores
   unevenly gave nodes runs of different lengths (CXL 2026-12-07 09:57: node fairness 0.21 at
   32x2, one lock; dev box 8x1, sweeper never sleeping: 0.45, pinned 0.98). Option
-  `--keep-holder on`: the releasing holder reads the want line before keeping and departs on
-  another node's request; off by default, since under contention it ends every run at once
+  `--keep-holder on`: the releasing holder reads the want line before keeping and departs if
+  it changed since the keeper's sweeper recorded its base; off by default, since under contention it ends every run at once
   and so removes keep's batching (dev box 8x1, one lock: 7.4M acq/s with fairness 0.98
   without it, 1.7M, the rate without keep, with it). The sweeper polls every 1 us (`--keep-poll`): at 5 us local
   acquisitions piled up while a requester waited, so runs looked long, the backoff never
   engaged, and raytrace ran 1.5x slower with keep on CXL (`docs/cxl_results.md`, 2026-12-06
   09:41).
-- Phase 2a only (`-M local`, needs the submutex); not with g1/g2 or the lock servers. Cost
-  on every global acquisition: one want store. Not model-checked.
+- Phase 2a only (`-M local`, needs the submutex); not with g1/g2 or the lock servers. Cost:
+  two keeper stores per run that keeps; per poll of a waiting node, one keeper load per lock
+  it waits for. Not model-checked.
 
 ## 4. Global algorithms
 

@@ -32,7 +32,7 @@
  * -K CAP, -n NODES, -t THREADS_PER_NODE (mapping), -l POOL (max mutexes, default
  * 16384), -B BACKOFF, -L DEV_LAT_NS, -U uniform|split, --react S, --retain,
  * --retain-check|poll|lease|max|probe ARG, --keep [--keep-poll|lease US, --keep-holder on|off,
- * --keep-pin sibling|none], --hot K, --hot-window|lease|admit ARG
+ * --keep-pin sibling|none|cpus:LIST], --hot K, --hot-window|lease|admit ARG
  * (as in ncl_bench), --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
  * --nopin, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
  * --stats FILE (append the report there instead of stderr), --real
@@ -781,7 +781,7 @@ __attribute__((constructor)) static void ncl_ip_init(void)
     cfg.threads_per_node = MAX_SLOTS;
     /* keep sweepers: worker slots are k = node * map_T + i (block map) */
     ncl_keep_pin_tpn = map_T;
-    if (!pin || map_rr)
+    if ((!pin || map_rr) && ncl_keep_pin == 1)
         ncl_keep_pin = 0;
     cfg.nlocks = pool;
     cfg.data_size = NCL_CACHELINE; /* no protected data: lock cost only */

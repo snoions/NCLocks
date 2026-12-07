@@ -570,7 +570,8 @@ static void usage(const char *argv0)
             "  --keep [--keep-poll US --keep-lease US]  -M local: keep the global lock at a\n"
             "                release without a local waiter (design.md §3.6; poll 1, lease 200)\n"
             "  --keep-holder on|off  the holder ends a run on another node's request (off)\n"
-            "  --keep-pin sibling|none  sweeper on an SMT sibling of a worker CPU (sibling)\n"
+            "  --keep-pin sibling|none|cpus:LIST  sweeper on an SMT sibling of a worker CPU (sibling),\n"
+            "                    unpinned, or node n's on LIST[n mod len]\n"
             "  --hot K       -a tournament --retain: hot-slot subtree with K slots (design.md\n"
             "                §4g g2): nodes whose g1 cap shows contenders meeting low claim a\n"
             "                slot and acquire through a K-leaf subtree under a new root R\n"
@@ -967,7 +968,7 @@ int main(int argc, char **argv)
     cfg.nlocks = nlocks;
     cfg.data_size = stride * (size_t)nlocks;
     cfg.server_pin = pin ? srv_place : NCL_SRV_PIN_NONE;
-    if (!pin)
+    if (!pin && ncl_keep_pin == 1)
         ncl_keep_pin = 0; /* unpinned workers: nothing to place the sweepers next to */
     if (harness.role == HR_QUERY)
         return harness_query(nnodes, cfg.backend, 0);

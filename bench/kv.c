@@ -415,7 +415,8 @@ static void usage(const char *a0)
             "  --keep [--keep-poll US --keep-lease US]  -M local: keep the global lock at a\n"
             "                release without a local waiter (design.md §3.6; poll 1, lease 200)\n"
             "  --keep-holder on|off  the holder ends a run on another node's request (off)\n"
-            "  --keep-pin sibling|none  sweeper on an SMT sibling of a worker CPU (sibling)\n"
+            "  --keep-pin sibling|none|cpus:LIST  sweeper on an SMT sibling of a worker CPU (sibling),\n"
+            "                    unpinned, or node n's on LIST[n mod len]\n"
             "  --hot K [--hot-window US --hot-lease US --hot-admit cap|always]  with --retain:\n"
             "                hot-slot subtree on the tournament locks (§4g g2; as ncl_bench)\n"
             "  --bakery-arity K  -a bakery: tree of K-way nodes (0 = flat, default)\n"
@@ -689,7 +690,7 @@ int main(int argc, char **argv)
     cfg.data_size = off;
     cfg.precise_data = !full;
     cfg.server_pin = pin ? NCL_SRV_PIN_NEXT : NCL_SRV_PIN_NONE;
-    if (!pin)
+    if (!pin && ncl_keep_pin == 1)
         ncl_keep_pin = 0;
     if (cfg.backend == NCL_BACKEND_UC && access(getenv("NCL_UC_DEV") ? getenv("NCL_UC_DEV")
                                                                       : "/dev/ncl_uc", F_OK)) {

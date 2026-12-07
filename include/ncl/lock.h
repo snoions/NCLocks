@@ -224,7 +224,8 @@ struct ncl_sys_cfg {
                                (LOCAL mode, the submutex, not with retain or the servers;
                                design §3.6): a later local acquisition needs no global work;
                                a per-node sweeper releases it when another node asks (want
-                               line) or after ncl_keep_lease_us */
+                               line, written by waiting nodes' sweepers while the keeper
+                               line names a keeper) or after ncl_keep_lease_us */
     /* EMU split: write back only the stored word of a cached metadata line (the old
      * model). Default 0: write back the node's whole line, as hardware does. */
     int emu_word_wb;
@@ -311,9 +312,11 @@ extern int ncl_keep_poll_us, ncl_keep_lease_us, ncl_debug_keep;
  * runs on the SMT sibling of one of the node's worker CPUs that is not itself a worker
  * CPU (else on a CPU no worker uses; else unpinned, with a message); 0 = unpinned. Worker
  * slots are node*T + i (cpus.h), T = ncl_keep_pin_tpn if > 0, else cfg.threads_per_node.
- * Callers that do not pin their threads set ncl_keep_pin = 0. */
+ * Callers that do not pin their threads set ncl_keep_pin = 0 if it is 1. ncl_keep_pin = 2
+ * (`--keep-pin cpus:LIST`): node n's sweeper runs on LIST[n % len] (a placement test, e.g.
+ * sweepers on a socket of their own). */
 extern int ncl_keep_holder, ncl_keep_pin, ncl_keep_pin_tpn;
-/* --keep-poll US|off, --keep-lease US, --keep-holder on|off, --keep-pin sibling|none,
+/* --keep-poll US|off, --keep-lease US, --keep-holder on|off, --keep-pin sibling|none|cpus:LIST,
  * --debug-keep BITS. opt: "poll", "lease", "holder", "pin", "debug". 0 or -1 (message
  * printed). */
 int ncl_keep_opt(const char *opt, const char *arg);

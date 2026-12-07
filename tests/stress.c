@@ -328,7 +328,7 @@ static void usage(const char *argv0)
             "                other nodes wait for a kept lock forever)\n"
             "  --keep-lease US  release a kept lock not acquired for this long (200)\n"
             "  --keep-holder on|off  the holder ends a run on another node's request (off)\n"
-            "  --keep-pin sibling|none  sweeper next to a worker CPU (sibling; only with -p)\n"
+            "  --keep-pin sibling|none|cpus:LIST  sweeper next to a worker CPU (sibling; only with -p)\n"
             "  --debug-keep BITS  keep, UNSAFE: 1 = sweeper releases without the submutex,\n"
             "                2 = without the data writeback\n"
             "  --hot-probe   -a tournament: also read hot_mode (never set) in the root's entry check\n"
@@ -582,7 +582,7 @@ int main(int argc, char **argv)
              ~(size_t)(NCL_CACHELINE - 1);
     cfg.nnodes = nnodes;
     cfg.threads_per_node = nthreads;
-    if (!pin)
+    if (!pin && ncl_keep_pin == 1)
         ncl_keep_pin = 0;
     cfg.nlocks = nlocks;
     cfg.data_size = stride * (size_t)nlocks;
