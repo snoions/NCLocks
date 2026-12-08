@@ -2811,3 +2811,40 @@ next poll instead of calling `nanosleep`. Dev box, tournament 4x1, 2 reps, keep 
 Runs end sooner with pause at one lock (revokes on request 0.012 per acquisition, sleep 0.0016),
 since the poll is exact, with the same throughput and fairness. A sweeper waiting on pause
 uses its whole hardware thread. Needs a CXL rerun (`KEEP_EXT="--keep-wait@pause"`).
+
+## The sweeper waiting on pause (`keep`, `kvkeep`, 2026-12-07 23:00)
+
+`KEEP_EXT="--keep-wait@pause"`: reactive+keep with the default `nanosleep` wait (column "sleep")
+and with the pause spin, same build (72823d3), cached-flush on CXL node 2. Sleep reproduces 21:16.
+
+| reactive+keep / reactive, median | sleep | pause |
+|---|---|---|
+| every node busy (locks 1-256) | 0.96 | 0.97 |
+| one node active, think 2 us | 1.39 | 1.39 |
+| near2 / near4 (think 0 and 2 us) | 1.10 / 1.11 | 1.01 / 1.00 |
+| far2 / far4 | 1.04 / 0.97 | 0.98 / 1.00 |
+| KV 16x3 / 32x2 | 0.96 / 0.96 | 0.97 / 0.92 |
+
+**Pause turns keep off where nodes take turns.** In the small groups at think 2 us, pause's hit
+fraction is 0.000-0.001 (sleep 0.24-0.72), and throughput, fairness (1.00) and p99 equal plain
+reactive's. The difference is the poll period, not the wait: pause polls every 1 us, while
+`nanosleep(1 us)` returns after about 3.3 us (dev box, 1 us timer slack). A request takes two
+polls, so with pause a run ends after fewer than 8 hits, and the backoff (§3.6) stops keeping. With
+sleep the runs reach about 23 hits (0.67 hits / 0.029 revokes per acquisition), which is where
+keep's gains in these cells come from, along with their unfairness at 32x2 (0.27-0.71, sweeper
+placement, 21:16).
+
+**Pause costs the KV store with affinity at 1024 locks.** 16x3: 12.1-13.2 k ops/s against sleep's
+13.8-15.2 (react 11.1-12.0); 32x2: 11.6-12.6 against 15.1-16.3, below plain reactive (14.2-15.3).
+Reps agree within 3%. The hit fraction falls only from 0.50 to 0.46. Most likely cause: every poll
+loads the `want` lines of the node's kept locks and the `keeper` lines of the locks it waits for,
+and a 1 us poll triples that read traffic to the device. With 64 locks, fewer locks are kept per
+node and pause equals sleep.
+
+**Where pause helps.** Every node busy: 0.97 against 0.96 (dev box: 0.95-0.98 against 0.92-0.95).
+Open-loop p99 at 256 locks: 8.7 us at 500k acq/s (sleep 12.8, no keep 5.9), 8.7 against 10.8 at 1M.
+Every node on one lock at 32x2: fairness 0.83 against 0.95.
+
+Verdict: sleep stays the default. Pause with a 1 us poll is a faster poll, and that both removes
+keep's batching under contention and adds device reads. Comparing the waits fairly needs equal
+poll periods: `KEEP_EXT="--keep-wait@pause@--keep-poll@3"` (not run).

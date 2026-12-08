@@ -905,7 +905,8 @@ def keep_label(desc):
     desc = str(desc)
     if desc in ("-", "nan"):
         return ""
-    diffs = [p for p, q in zip(desc.split("/"), KEEP_DEFAULT.split("/")) if p != q]
+    parts, dflt = desc.split("/"), KEEP_DEFAULT.split("/")
+    diffs = [p for p, q in zip(parts, dflt) if p != q] + parts[len(dflt):]
     return "+keep" + ("[" + ",".join(diffs) + "]" if diffs else "")
 
 
