@@ -12,6 +12,10 @@
  *   - a recursive mutex (stays a real pthread mutex under the library).
  *   - a timed wait nobody signals must time out (ETIMEDOUT, after the deadline), and
  *     one broadcast must release every thread waiting at a gate.
+ *   - barriers: every round, each thread counts its arrival and waits; after the wait
+ *     the count must show every arrival of the round and none past the next. With an
+ *     even thread count, a second barrier for half the threads, the first and the second
+ *     half alternating by round. One serial thread per episode.
  * Usage: ncl_ip_test [threads] [iters] [mutexes] [items]. Exit 0 = pass.
  */
 #define _GNU_SOURCE
@@ -193,6 +197,36 @@ static int timedwait_ok(void)
     return rc == ETIMEDOUT && late;
 }
 
+/* Barriers. */
+#define BAR_ROUNDS 1000
+static pthread_barrier_t bar_all, bar_half;
+static long bar_arr, bar_half_arr, bar_serial, bar_half_serial;
+static volatile long bar_err;
+
+static void *bar_worker(void *arg)
+{
+    const long i = (long)(intptr_t)arg, n = nthreads, h = nthreads / 2;
+    for (long r = 0; r < BAR_ROUNDS; r++) {
+        if (n % 2 == 0 && (i < h) == (r % 2 == 0)) {
+            __atomic_fetch_add(&bar_half_arr, 1, __ATOMIC_RELAXED);
+            int rc = pthread_barrier_wait(&bar_half);
+            long c = __atomic_load_n(&bar_half_arr, __ATOMIC_RELAXED);
+            if (c != (r + 1) * h || (rc && rc != PTHREAD_BARRIER_SERIAL_THREAD))
+                __atomic_fetch_add(&bar_err, 1, __ATOMIC_RELAXED);
+            if (rc == PTHREAD_BARRIER_SERIAL_THREAD)
+                __atomic_fetch_add(&bar_half_serial, 1, __ATOMIC_RELAXED);
+        }
+        __atomic_fetch_add(&bar_arr, 1, __ATOMIC_RELAXED);
+        int rc = pthread_barrier_wait(&bar_all);
+        long c = __atomic_load_n(&bar_arr, __ATOMIC_RELAXED);
+        if (c < (r + 1) * n || c > (r + 2) * n || (rc && rc != PTHREAD_BARRIER_SERIAL_THREAD))
+            __atomic_fetch_add(&bar_err, 1, __ATOMIC_RELAXED);
+        if (rc == PTHREAD_BARRIER_SERIAL_THREAD)
+            __atomic_fetch_add(&bar_serial, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) nthreads = atoi(argv[1]);
@@ -249,6 +283,17 @@ int main(int argc, char **argv)
         pthread_join(th[i], NULL);
     const int timed_ok = timedwait_ok();
 
+    pthread_barrier_init(&bar_all, NULL, (unsigned)nthreads);
+    pthread_barrier_init(&bar_half, NULL, (unsigned)(nthreads / 2));
+    for (int i = 0; i < nthreads; i++)
+        pthread_create(&th[i], NULL, bar_worker, (void *)(intptr_t)i);
+    for (int i = 0; i < nthreads; i++)
+        pthread_join(th[i], NULL);
+    pthread_barrier_destroy(&bar_all);
+    pthread_barrier_destroy(&bar_half);
+    const int bar_ok = bar_err == 0 && bar_serial == BAR_ROUNDS &&
+                       bar_half_serial == (nthreads % 2 ? 0 : BAR_ROUNDS);
+
     uint64_t counters = 0, bad = 0;
     for (int l = 0; l < nlocks; l++) {
         counters += g[l].counter;
@@ -256,11 +301,13 @@ int main(int argc, char **argv)
     }
     const long expect_sum = total * (total + 1) / 2; /* items 1..total */
     int ok = violations == 0 && bad == 0 && counters == enters_total && consumed_n == total &&
-             consumed_sum == expect_sum && gate_passed == nthreads && timed_ok;
+             consumed_sum == expect_sum && gate_passed == nthreads && timed_ok && bar_ok;
     printf("ip_test: threads=%d iters=%ld mutexes=%d enters=%llu/%llu violations=%ld bad_checksums=%llu "
-           "consumed=%ld/%ld sum_ok=%d recursive=%llu gate=%d/%d timedwait_ok=%d -> %s\n",
+           "consumed=%ld/%ld sum_ok=%d recursive=%llu gate=%d/%d timedwait_ok=%d "
+           "barrier_errors=%ld serials=%ld/%ld -> %s\n",
            nthreads, iters, nlocks, (unsigned long long)counters, (unsigned long long)enters_total, violations,
            (unsigned long long)bad, consumed_n, total, consumed_sum == expect_sum,
-           (unsigned long long)rcount, gate_passed, nthreads, timed_ok, ok ? "PASS" : "FAIL");
+           (unsigned long long)rcount, gate_passed, nthreads, timed_ok,
+           (long)bar_err, bar_serial, bar_half_serial, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

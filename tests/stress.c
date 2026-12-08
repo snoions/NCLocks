@@ -29,6 +29,7 @@
 
 #include "../bench/harness.h"
 #include "ncl/lock.h"
+#include "ncl/barrier.h"
 #include "ncl/cond.h"
 #include "ncl/cpus.h"
 
@@ -52,6 +53,9 @@ enum { COND_OFF, COND_RING, COND_PC };
 static int cond_mode = COND_OFF;
 static unsigned cond_delay_ns = 0;
 #define PC_SLOTS 8
+/* --barrier all|alt: barrier modes (see barrier_worker). */
+enum { BAR_OFF, BAR_ALL, BAR_ALT };
+static int bar_mode = BAR_OFF;
 
 /* User lines [0..nlocks): occupant of each lock. */
 static ncl_line_t *occ_line(int l) { return ncl_user_line((size_t)l); }
@@ -59,6 +63,7 @@ static ncl_line_t *occ_line(int l) { return ncl_user_line((size_t)l); }
 struct node_result {
     uint64_t acq, viol, cksum_err;
     uint64_t psum, csum; /* --cond pc: sums of the values produced / consumed */
+    uint64_t berr;       /* --barrier: passes before every arrival (or after a later one) */
 };
 
 static struct lockdata *ld(int l) { return ncl_data_ptr((ncl_off_t)l * stride); }
@@ -97,6 +102,7 @@ struct worker {
     int node, idx;
     uint64_t acq, viol, cksum_err;
     uint64_t psum, csum;
+    uint64_t berr;
 };
 
 static uint64_t thread_seed(const struct worker *w)
@@ -185,6 +191,63 @@ static void cond_worker(struct worker *w, struct ncl_thread *t, uint64_t *rng, u
     }
 }
 
+/* --barrier: lock l's counter + 1 (an arrival's record), in a critical section. */
+static void bar_bump(struct worker *w, struct ncl_thread *t, int l, uint64_t tag, uint64_t *rng)
+{
+    ncl_acquire(t, l);
+    cs_enter(w, l, tag);
+    struct lockdata *d = ld(l);
+    rand_delay(rng);
+    d->counter++;
+    d->checksum = checksum(d);
+    cs_leave(w, l, tag);
+    ncl_release(l, NULL, 0);
+    w->acq++;
+}
+
+/* --barrier: after a pass, lock l's counter must be in [lo, hi]; the serial thread
+ * counts itself in words[0]. */
+static void bar_check(struct worker *w, struct ncl_thread *t, int l, uint64_t tag, uint64_t lo,
+                      uint64_t hi, int serial)
+{
+    ncl_acquire(t, l);
+    cs_enter(w, l, tag);
+    struct lockdata *d = ld(l);
+    if (d->counter < lo || d->counter > hi)
+        w->berr++;
+    if (serial) {
+        d->words[0]++;
+        d->checksum = checksum(d);
+    }
+    cs_leave(w, l, tag);
+    ncl_release(l, NULL, 0);
+}
+
+/* --barrier all: every round, each of the P = N*T threads adds 1 to lock 0's counter,
+ * waits at barrier 0 (count P), then checks that the counter is in [(r+1)P, (r+2)P]
+ * (everyone arrived in round r, nobody past round r+1's arrival).
+ * --barrier alt: first, the threads of the nodes with (node + r) even do the same on
+ * lock 1 and barrier 1 (count P/2), where the counter must be exactly (r+1)P/2; a node
+ * takes part in every other episode of barrier 1, so it must learn the current episode
+ * from the device. The serial threads count themselves (one per episode). */
+static void barrier_worker(struct worker *w, struct ncl_thread *t, uint64_t *rng, uint64_t tag)
+{
+    const uint64_t P = (uint64_t)nnodes * (uint64_t)nthreads;
+    for (long it = 0; it < iters; it++) {
+        const uint64_t r = (uint64_t)it;
+        if (bar_mode == BAR_ALT && (w->node + it) % 2 == 0) {
+            bar_bump(w, t, 1, tag, rng);
+            int s = ncl_barrier_wait(t, 1, (unsigned)(P / 2));
+            bar_check(w, t, 1, tag, (r + 1) * P / 2, (r + 1) * P / 2, s);
+        }
+        bar_bump(w, t, 0, tag, rng);
+        rand_delay(rng);
+        int s = ncl_barrier_wait(t, 0, (unsigned)P);
+        bar_check(w, t, 0, tag, (r + 1) * P, (r + 2) * P, s);
+        rand_delay(rng);
+    }
+}
+
 static void *worker_main(void *arg)
 {
     struct worker *w = arg;
@@ -201,6 +264,10 @@ static void *worker_main(void *arg)
 
     if (cond_mode) {
         cond_worker(w, &t, &rng, tag);
+        return NULL;
+    }
+    if (bar_mode) {
+        barrier_worker(w, &t, &rng, tag);
         return NULL;
     }
     for (long it = 0; it < iters; it++) {
@@ -253,9 +320,10 @@ static int node_main(int node)
         pthread_create(&ws[i].tid, NULL, worker_main, &ws[i]);
     }
     harness_start();
-    uint64_t acq = 0, viol = 0, ck = 0, psum = 0, csum = 0;
+    uint64_t acq = 0, viol = 0, ck = 0, psum = 0, csum = 0, berr = 0;
     for (int i = 0; i < nthreads; i++) {
         pthread_join(ws[i].tid, NULL);
+        berr += ws[i].berr;
         acq += ws[i].acq;
         viol += ws[i].viol;
         ck += ws[i].cksum_err;
@@ -334,9 +402,17 @@ static int node_main(int node)
                (unsigned long)cs.waits, (unsigned long)cs.signals, (unsigned long)cs.polls,
                (unsigned long)cs.poll_news, (unsigned long)cs.sleeps);
     }
+    if (bar_mode) {
+        struct ncl_barrier_stats bs;
+        ncl_barrier_stats(&bs);
+        printf(" bar_waits=%lu bar_serials=%lu bar_catchups=%lu bar_polls=%lu bar_sleeps=%lu"
+               " bar_errors=%lu",
+               (unsigned long)bs.waits, (unsigned long)bs.serials, (unsigned long)bs.catchups,
+               (unsigned long)bs.polls, (unsigned long)bs.sleeps, (unsigned long)berr);
+    }
     printf("\n");
     fflush(stdout);
-    struct node_result res = {acq, viol, ck, psum, csum};
+    struct node_result res = {acq, viol, ck, psum, csum, berr};
     harness_put_result(&res); /* after printing: node 0 prints the total last */
     free(ws);
     return 0;
@@ -450,6 +526,10 @@ static void usage(const char *argv0)
             "                snapshot after the release, 2 = signals stay on the node\n"
             "  --cond-delay NS  DEBUG: spin between a waiter's snapshot and its release\n"
             "                (with --debug-cond 1: between the release and the snapshot)\n"
+            "  --barrier all|alt  barriers (ncl/barrier.h): all = every thread, every round;\n"
+            "                alt = also barrier 1 with half the nodes, alternating (N even)\n"
+            "  --debug-barrier BITS  barrier, UNSAFE (must FAIL): 1 = count arrivals of any\n"
+            "                episode, 2 = no episode read at arrival (alt), 4 = node-local arrivals\n"
             "  --mix-algs    per-lock algorithms: even locks lamport, odd locks tournament\n"
             "  --grant-delay NS  DEBUG: 2b releaser spins between its owner and grant stores\n"
             "  --reset-delay NS  DEBUG: (d) spin after the reset check's door read and after its scan\n"
@@ -529,6 +609,8 @@ int main(int argc, char **argv)
         {"cond-poll", required_argument, 0, 61},
         {"debug-cond", required_argument, 0, 62},
         {"cond-delay", required_argument, 0, 63},
+        {"barrier", required_argument, 0, 64},
+        {"debug-barrier", required_argument, 0, 65},
         {"help", no_argument, 0, 'h'},
         HARNESS_LONGOPTS,
         {0, 0, 0, 0},
@@ -644,6 +726,12 @@ int main(int argc, char **argv)
         case 61: if (ncl_cond_opt("poll", optarg) < 0) return 2; break;
         case 62: if (ncl_cond_opt("debug", optarg) < 0) return 2; break;
         case 63: cond_delay_ns = (unsigned)atoi(optarg); break;
+        case 64:
+            if (!strcmp(optarg, "all")) bar_mode = BAR_ALL;
+            else if (!strcmp(optarg, "alt")) bar_mode = BAR_ALT;
+            else { fprintf(stderr, "--barrier: all|alt\n"); return 2; }
+            break;
+        case 65: ncl_debug_barrier = atoi(optarg); break;
 
         case 19:
             if (!strcmp(optarg, "all")) ncl_bakery_poll_all = 1;
@@ -715,6 +803,19 @@ int main(int argc, char **argv)
             nwords = 2 + PC_SLOTS;
         cfg.nconds = 2;
     }
+    if (bar_mode) {
+        if (cond_mode || precise) {
+            fprintf(stderr, "--barrier: not with --cond or -H\n");
+            return 2;
+        }
+        if (bar_mode == BAR_ALT && nnodes % 2) {
+            fprintf(stderr, "--barrier alt: N must be even\n");
+            return 2;
+        }
+        if (nlocks < 2)
+            nlocks = 2;
+        cfg.nbarriers = 2;
+    }
 
     stride = (sizeof(struct lockdata) + (size_t)nwords * sizeof(uint64_t) + NCL_CACHELINE - 1) &
              ~(size_t)(NCL_CACHELINE - 1);
@@ -781,10 +882,11 @@ int main(int argc, char **argv)
 
     /* Node 0: gather the per-node results (all nodes are past ncl_node_detach,
      * so no more acquisitions) and check the final data. */
-    uint64_t acq = 0, viol = 0, ck = 0, sum = 0, final_ck_bad = 0, psum = 0, csum = 0;
+    uint64_t acq = 0, viol = 0, ck = 0, sum = 0, final_ck_bad = 0, psum = 0, csum = 0, berr = 0;
     for (int n = 0; n < nnodes; n++) {
         struct node_result r;
         harness_get_result(n, &r);
+        berr += r.berr;
         acq += r.acq;
         viol += r.viol;
         ck += r.cksum_err;
@@ -799,8 +901,18 @@ int main(int argc, char **argv)
             final_ck_bad++;
     }
     uint64_t expect = (uint64_t)nnodes * (uint64_t)nthreads * (uint64_t)iters;
+    int bar_ok = 1;
+    if (bar_mode) {
+        if (bar_mode == BAR_ALT)
+            expect += expect / 2;
+        uint64_t s0 = ld(0)->words[0], s1 = bar_mode == BAR_ALT ? ld(1)->words[0] : 0;
+        bar_ok = berr == 0 && s0 == (uint64_t)iters &&
+                 s1 == (bar_mode == BAR_ALT ? (uint64_t)iters : 0);
+        printf("barrier: episodes=%ld order_errors=%lu serials=%lu alt_serials=%lu%s\n", iters,
+               (unsigned long)berr, (unsigned long)s0, (unsigned long)s1, bar_ok ? "" : " BAD");
+    }
     int ok = viol == 0 && ck == 0 && final_ck_bad == 0 && sum == expect && acq == expect &&
-             psum == csum;
+             psum == csum && bar_ok;
     if (cond_mode == COND_PC)
         printf("pc: produced_sum=%016lx consumed_sum=%016lx%s\n", (unsigned long)psum,
                (unsigned long)csum, psum == csum ? "" : " MISMATCH");

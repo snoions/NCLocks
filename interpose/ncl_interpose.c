@@ -26,18 +26,22 @@
  * coherent memory: correct only within one host): each of our locks has a real "aux"
  * mutex used only around cond wait/signal; a waiter takes it before releasing our
  * lock, a signaler takes it before signaling, so no wakeup is lost. The address
- * maps (mutexes, condition variables) are process memory, as all nodes share the
- * process.
+ * maps (mutexes, condition variables, barriers) are process memory, as all nodes
+ * share the process. Barriers are ours too (ncl/barrier.h, --barrier ncl, the
+ * default; pool --barriers, default 256, assigned at pthread_barrier_init; --barrier
+ * real keeps them real); process-shared ones and those initialised before the library
+ * was ready stay real.
  * pthread_mutex_trylock fails only if the calling node's submutex is taken; it
  * then waits for other nodes like a lock (the base algorithms have no try path;
- * counted). pthread_mutex_timedlock ignores the timeout (counted). Barriers,
- * rwlocks and spinlocks stay real.
+ * counted). pthread_mutex_timedlock ignores the timeout (counted). Rwlocks and
+ * spinlocks stay real.
  *
  * Options (NCL_OPTS, whitespace-separated): -a ALG, -b BACKEND, -M phase1|local,
  * -K CAP, -n NODES, -t THREADS_PER_NODE (mapping), -l POOL (max mutexes, default
  * 16384), -B BACKOFF, -L DEV_LAT_NS, -U uniform|split, --react S, --retain,
  * --retain-check|poll|lease|max|probe ARG, --keep [--keep-poll|lease US, --keep-holder on|off,
- * --keep-pin sibling|none|cpus:LIST], --cond ncl|litl, --conds C, --cond-poll US, --hot K, --hot-window|lease|admit ARG
+ * --keep-pin sibling|none|cpus:LIST], --cond ncl|litl, --conds C, --cond-poll US,
+ * --barrier ncl|real, --barriers B, --hot K, --hot-window|lease|admit ARG
  * (as in ncl_bench), --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
  * --nopin, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
  * --stats FILE (append the report there instead of stderr), --real
@@ -68,6 +72,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ncl/barrier.h"
 #include "ncl/cond.h"
 #include "ncl/cpus.h"
 #include "ncl/lock.h"
@@ -86,6 +91,9 @@ static int (*real_cond_timedwait)(pthread_cond_t *, pthread_mutex_t *, const str
 static int (*real_cond_signal)(pthread_cond_t *);
 static int (*real_cond_broadcast)(pthread_cond_t *);
 static int (*real_create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static int (*real_barrier_init)(pthread_barrier_t *, const pthread_barrierattr_t *, unsigned);
+static int (*real_barrier_wait)(pthread_barrier_t *);
+static int (*real_barrier_destroy)(pthread_barrier_t *);
 
 static void *sym(const char *name, const char *ver)
 {
@@ -114,6 +122,9 @@ static void resolve(void)
     real_cond_timedwait = sym("pthread_cond_timedwait", "GLIBC_2.3.2");
     real_cond_signal = sym("pthread_cond_signal", "GLIBC_2.3.2");
     real_cond_broadcast = sym("pthread_cond_broadcast", "GLIBC_2.3.2");
+    real_barrier_init = sym("pthread_barrier_init", NULL);
+    real_barrier_wait = sym("pthread_barrier_wait", NULL);
+    real_barrier_destroy = sym("pthread_barrier_destroy", NULL);
     real_create = sym("pthread_create", NULL);
 }
 
@@ -129,6 +140,7 @@ static struct ncl_sys_cfg cfg;
 static int pool = 16384, map_T = 1, map_rr = 0, pin = 1, real_mode = 0, check = 0;
 static int reuse; /* --reuse-stats */
 static int cond_litl = 0, cond_pool = 1024; /* --cond ncl|litl, --conds C */
+static int bar_real = 0, bar_pool = 256;    /* --barrier ncl|real, --barriers B */
 static const char *stats_path;
 static _Atomic int ready;
 static double t_start, t_ready; /* constructor entry, end of setup (CLOCK_MONOTONIC s) */
@@ -208,6 +220,13 @@ static int parse_opts(const char *s)
             else return -1;
         }
         else if (!strcmp(o, "--conds")) { ARG(); cond_pool = atoi(a); }
+        else if (!strcmp(o, "--barrier")) {
+            ARG();
+            if (!strcmp(a, "real")) bar_real = 1;
+            else if (!strcmp(a, "ncl")) bar_real = 0;
+            else return -1;
+        }
+        else if (!strcmp(o, "--barriers")) { ARG(); bar_pool = atoi(a); }
         else if (!strcmp(o, "--cond-poll")) { ARG(); if (ncl_cond_opt("poll", a) < 0) return -1; }
         else {
             fprintf(stderr, "ncl_interpose: unknown option %s\n", o);
@@ -216,8 +235,10 @@ static int parse_opts(const char *s)
 #undef ARG
     }
     free(buf);
-    if (cfg.nnodes < 1 || cfg.nnodes > NCL_MAX_NODES || map_T < 1 || pool < 1 || cond_pool < 1) {
-        fprintf(stderr, "ncl_interpose: -n 1..%d, -t >= 1, -l >= 1, --conds >= 1\n", NCL_MAX_NODES);
+    if (cfg.nnodes < 1 || cfg.nnodes > NCL_MAX_NODES || map_T < 1 || pool < 1 || cond_pool < 1 ||
+        bar_pool < 1) {
+        fprintf(stderr, "ncl_interpose: -n 1..%d, -t >= 1, -l >= 1, --conds >= 1, --barriers >= 1\n",
+                NCL_MAX_NODES);
         return -1;
     }
     if (cfg.mode != NCL_MODE_PHASE1 && cfg.mode != NCL_MODE_LOCAL) {
@@ -743,6 +764,86 @@ static int cond_wake(pthread_cond_t *c, int all)
 EXPORT int pthread_cond_signal(pthread_cond_t *c) { return cond_wake(c, 0); }
 EXPORT int pthread_cond_broadcast(pthread_cond_t *c) { return cond_wake(c, 1); }
 
+/* ---- barriers ---------------------------------------------------------------------- */
+
+#define BMAP_BITS 12
+#define BMAP_SIZE (1u << BMAP_BITS)
+struct bent {
+    _Atomic uintptr_t key;
+    _Atomic int bi;           /* our barrier + 1; 0 = real */
+    _Atomic unsigned count;
+};
+static struct bent bmap[BMAP_SIZE];
+static _Atomic int nbar;
+static _Atomic uint64_t n_bar_waits, n_bar_real_waits;
+
+static struct bent *bar_entry(const pthread_barrier_t *b, int create)
+{
+    const uintptr_t k = (uintptr_t)b;
+    for (unsigned i = 0, h = (unsigned)(((k >> 3) * 0x9e3779b97f4a7c15ull) >> (64 - BMAP_BITS));; i++) {
+        struct bent *e = &bmap[(h + i) & (BMAP_SIZE - 1)];
+        uintptr_t cur = atomic_load_explicit(&e->key, memory_order_acquire);
+        if (cur == k)
+            return e;
+        if (!cur) {
+            if (!create)
+                return NULL;
+            uintptr_t z = 0;
+            if (atomic_compare_exchange_strong(&e->key, &z, k) || z == k)
+                return e;
+        }
+        if (i >= BMAP_SIZE)
+            fatal("barrier table full");
+    }
+}
+
+/* Ours from init on (count known only there); the real one is initialised too, so a
+ * barrier stays usable whichever path a wait takes. Re-initialising an address keeps
+ * its index (POSIX: only after destroy, with no waiters), the episodes continue. */
+EXPORT int pthread_barrier_init(pthread_barrier_t *b, const pthread_barrierattr_t *a, unsigned count)
+{
+    resolve();
+    int rc = real_barrier_init(b, a, count);
+    if (rc || !atomic_load(&ready) || real_mode || bar_real)
+        return rc;
+    int ps = PTHREAD_PROCESS_PRIVATE;
+    if (a && pthread_barrierattr_getpshared(a, &ps) == 0 && ps == PTHREAD_PROCESS_SHARED)
+        return rc;
+    struct bent *e = bar_entry(b, 1);
+    atomic_store_explicit(&e->count, count, memory_order_relaxed);
+    if (!atomic_load_explicit(&e->bi, memory_order_acquire)) {
+        const int i = atomic_fetch_add(&nbar, 1);
+        if (i >= bar_pool) {
+            fprintf(stderr, "ncl_interpose: more than %d barriers: raise --barriers\n", bar_pool);
+            fatal("barrier pool exhausted");
+        }
+        atomic_store_explicit(&e->bi, i + 1, memory_order_release);
+    }
+    return rc;
+}
+
+EXPORT int pthread_barrier_wait(pthread_barrier_t *b)
+{
+    resolve();
+    struct bent *e = atomic_load(&ready) ? bar_entry(b, 0) : NULL;
+    const int bi = e ? atomic_load_explicit(&e->bi, memory_order_acquire) : 0;
+    if (bi <= 0) {
+        atomic_fetch_add_explicit(&n_bar_real_waits, 1, memory_order_relaxed);
+        return real_barrier_wait(b);
+    }
+    atomic_fetch_add_explicit(&n_bar_waits, 1, memory_order_relaxed);
+    struct tstate *s = me();
+    return ncl_barrier_wait(&s->t, bi - 1, atomic_load_explicit(&e->count, memory_order_relaxed))
+               ? PTHREAD_BARRIER_SERIAL_THREAD
+               : 0;
+}
+
+EXPORT int pthread_barrier_destroy(pthread_barrier_t *b)
+{
+    resolve();
+    return real_barrier_destroy(b);
+}
+
 /* ---- SIGUSR1: where every thread is (for hung runs; scripts/ncl_app.sh sends it at its
  * timeout). Not async-signal-safe (snprintf); used only on a process about to be killed. */
 
@@ -861,6 +962,7 @@ __attribute__((constructor)) static void ncl_ip_init(void)
         ncl_keep_pin = 0;
     cfg.nlocks = pool;
     cfg.nconds = cond_litl ? 0 : cond_pool;
+    cfg.nbarriers = bar_real ? 0 : bar_pool;
     cfg.data_size = NCL_CACHELINE; /* no protected data: lock cost only */
     if (ncl_sys_create(&cfg, NULL) < 0)
         fatal("cannot create the shared region");
@@ -900,12 +1002,12 @@ __attribute__((constructor)) static void ncl_ip_init(void)
         ncl_react_describe(rb, sizeof rb);
     fprintf(stderr,
             "ncl_interpose: alg=%s react=%s backend=%s mode=%s nodes=%d map=%s/%d pool=%d "
-            "(%.1f MB of lock state) cond=%s pin=%s%s; lock cost only (program data coherent)\n"
+            "(%.1f MB of lock state) cond=%s barrier=%s pin=%s%s; lock cost only (program data coherent)\n"
             "ncl_interpose: mem: %s\n",
             ncl_alg_name(cfg.alg), rb, ncl_backend_name(cfg.backend), ncl_mode_name(cfg.mode),
             cfg.nnodes, map_rr ? "rr" : "block", map_T, pool,
             (double)ncl_lines_per_lock() * NCL_CACHELINE * pool / 1e6, cond_litl ? "litl" : "ncl",
-            pin ? ncl_cpus_describe() : "no",
+            bar_real ? "real" : "ncl", pin ? ncl_cpus_describe() : "no",
             check == 2 ? " check=plain" : check ? " check=on" : "",
             ncl_mem_describe());
     thread_register(atomic_fetch_add(&next_k, 1)); /* the main thread: k = 0 */
@@ -948,6 +1050,13 @@ __attribute__((destructor)) static void ncl_ip_fini(void)
                 (unsigned long long)n_cond_timeouts, (unsigned long long)cs.signals,
                 (unsigned long long)cs.polls, (unsigned long long)cs.poll_news,
                 (unsigned long long)cs.sleeps);
+        struct ncl_barrier_stats bs;
+        ncl_barrier_stats(&bs);
+        fprintf(f, " barrier=%s barriers=%d bar_waits=%llu bar_real_waits=%llu bar_polls=%llu"
+                   " bar_sleeps=%llu bar_catchups=%llu",
+                bar_real ? "real" : "ncl", atomic_load(&nbar), (unsigned long long)n_bar_waits,
+                (unsigned long long)n_bar_real_waits, (unsigned long long)bs.polls,
+                (unsigned long long)bs.sleeps, (unsigned long long)bs.catchups);
     }
     if (cfg.alg == NCL_ALG_REACTIVE) {
         const uint64_t *m = st.base.react_mode_acqs, ra = m[0] + m[1] + m[2];

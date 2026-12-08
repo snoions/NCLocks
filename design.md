@@ -234,8 +234,40 @@ the nodes. `include/ncl/cond.h`, `src/cond.c`:
 - **Interposer:** `pthread_cond_*` with a mapped mutex use these (`--cond ncl`, default;
   pool `--conds`, 1024); `--cond litl` keeps LiTL's scheme (the kernel's condition variable,
   correct only within one host). SPLASH-2x builds its barriers from a mutex and a condition
-  variable, so they are covered; `pthread_barrier_*` stays real (next: a barrier on the same
-  principle).
+  variable, so they are covered; `pthread_barrier_*` uses §3.8.
+
+### 3.8 Barriers (implemented 2026-12-08; not model-checked)
+
+`include/ncl/barrier.h`, `src/barrier.c`; for `pthread_barrier_wait` (PARSEC's bodytrack
+and canneal; SPLASH-2x, fluidanimate and streamcluster build theirs from §3.7).
+
+- **Shared state:** per barrier, two scan-region lines per node (`cfg.nbarriers`), one for
+  even and one for odd episodes. Node n's line of parity e & 1 holds `(e << 32) | arrivals
+  of node n's threads in episode e`; only node n writes it (node-local lock, one 8-byte store
+  and writeback per arrival).
+- **Arrive:** read all 2N lines in one batch; the current episode is the highest tag E, or
+  E + 1 when E's arrivals already reach the count. Store the own line of that parity with the
+  node's arrival count + 1.
+- **Wait:** until the arrivals tagged e in the parity-(e & 1) lines reach the count. As in
+  §3.7, one waiter per node polls (spin, then `--cond-poll` sleeps), the others sleep on a
+  node-local futex.
+- **Why two lines, no reset:** episode e + 2 cannot start before every thread of e has
+  arrived in e + 1, i.e. left e, so the parity line keeps e's count while anyone waits in e;
+  an older episode's count never passes a wait (its tag differs).
+- **Why the read at arrival:** a node none of whose threads took part in an episode never saw
+  it complete; the device says which episode is current. This relies on the normal use: a
+  thread arrives in e + 1 only after e completed for it.
+- **Serial thread** (`PTHREAD_BARRIER_SERIAL_THREAD`): the first arriver of episode e on the
+  lowest-numbered node with arrivals in e, read from the lines that completed e.
+- **Data:** the barrier orders only its own state; data written before it is not written back
+  (pair it with a lock's data maintenance; the interposer measures lock cost only).
+- **Checks:** `ncl_stress --barrier all|alt` (a lock-protected arrival count checked after each
+  pass; alt adds a barrier for half the nodes, alternating, so nodes skip episodes). Must FAIL:
+  `--debug-barrier 1` (count any episode's arrivals), `--debug-barrier 2` (no episode read at
+  arrival; alt), `--debug-barrier 4` (arrivals node-local), and on emu `-U split
+  --skip-meta-inv|wb`.
+- **Interposer:** `pthread_barrier_init` maps the barrier (pool `--barriers`, 256);
+  `--barrier real` keeps the real ones; process-shared barriers stay real.
 
 ## 4. Global algorithms
 
@@ -590,7 +622,7 @@ release the old mode's lock         # as usual
 - **Key-value store driven by YCSB.** This one is modifiable, so it provides precise dirty-range hints. *Implemented:* `ncl_kv` (`docs/kv.md`): records striped over L locks, static key index (no inserts: workloads A/B/C/F), uniform or scrambled-Zipfian keys, key-to-node affinity, per-lock algorithm map (`--algmap top:H`), precise or full data maintenance, open or closed loop, every read and the final state verified.
 - **Parameterized microbenchmark.**
 
-*Implemented (2026-12-03):* `interpose/ncl_interpose.c` (`libncl_interpose.so`, LD_PRELOAD; not model-checked). All nodes run in the program's one process; threads map to nodes in creation order, block by default; protected data is not maintained (**lock cost only**: the lock's own state follows the non-coherent rules, the program's data is coherent); trylock fails only when the node's submutex is taken (the base algorithms have no try path; PARSEC uses trylock only in spin loops); condition variables sleep in the kernel (aux real mutex per lock, LiTL's scheme; since 2026-12-08 ours by default, §3.7, `--cond litl` keeps LiTL's). Interposition requirements: thread-to-slot mapping; protected-data writeback (interposition cannot scope it, so use full flush or uncached data for these apps and state which); `pthread_mutex_trylock` for every variant; condition-variable support; `pthread_create` interposition fix for glibc ≥ 2.34.
+*Implemented (2026-12-03):* `interpose/ncl_interpose.c` (`libncl_interpose.so`, LD_PRELOAD; not model-checked). All nodes run in the program's one process; threads map to nodes in creation order, block by default; protected data is not maintained (**lock cost only**: the lock's own state follows the non-coherent rules, the program's data is coherent); trylock fails only when the node's submutex is taken (the base algorithms have no try path; PARSEC uses trylock only in spin loops); condition variables sleep in the kernel (aux real mutex per lock, LiTL's scheme; since 2026-12-08 ours by default, §3.7, `--cond litl` keeps LiTL's); barriers ours since 2026-12-08 (§3.8, `--barrier real`). Interposition requirements: thread-to-slot mapping; protected-data writeback (interposition cannot scope it, so use full flush or uncached data for these apps and state which); `pthread_mutex_trylock` for every variant; condition-variable support; `pthread_create` interposition fix for glibc ≥ 2.34.
 
 ### 6.2 Microbenchmark axes
 

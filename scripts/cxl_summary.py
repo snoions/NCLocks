@@ -707,6 +707,8 @@ def app_variant(opts):
         alg += "+keep"
     if "--cond" in o and o[o.index("--cond") + 1] == "litl":
         alg += "+litl"
+    if "--barrier" in o and o[o.index("--barrier") + 1] == "real":
+        alg += "+realbar"
     return alg
 
 

@@ -175,7 +175,9 @@
 #              also tour+g1, react+g1: g1's retention alone; react+keep, tour+keep,
 #              bakery+keep: keeping the global lock between local runs, design §3.6, 2a only:
 #              with APPS_MODES including phase1 their phase1 rows are skipped; react+litl:
-#              reactive with LiTL's condition variables, the kernel's, instead of ours) in APPS_MODES (default Phase 1 and 2a).
+#              reactive with LiTL's condition variables, the kernel's, instead of ours;
+#              react+realbar: reactive with the real pthread barriers, for bodytrack and
+#              canneal) in APPS_MODES (default Phase 1 and 2a).
 #              Lock cost only: the
 #              programs' data stays in coherent memory on the CPU node; lock state on
 #              MEMNODE. Needs PARSEC (default ../parsec/parsec-3.0 next to the repo) with the
@@ -1293,6 +1295,7 @@ apps() {
     react+g1) A+=("-a reactive --react $REACT_BEST --retain") ;;
     react+keep) A+=("-a reactive --react $REACT_BEST --keep") ;;
     react+litl) A+=("-a reactive --react $REACT_BEST --cond litl") ;;
+    react+realbar) A+=("-a reactive --react $REACT_BEST --barrier real") ;;
     tour+keep) A+=("-a tournament --keep") ;;
     bakery+keep) A+=("-a bakery --keep") ;;
     react+g2) A+=("-a reactive --react $REACT_BEST --retain --hot $ROB_K") ;;

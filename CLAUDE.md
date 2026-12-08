@@ -155,6 +155,12 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   and cond var, the rest sleep on a node-local futex. `ncl_stress --cond ring|pc`;
   `--debug-cond 1|2` and emu `-U split --skip-meta-inv|wb` must FAIL (ctests `cond_detects_*`,
   `emu_split_cond_detects_*`).
+- `include/ncl/barrier.h`, `src/barrier.c` (design §3.8, not model-checked): barriers. Per
+  barrier two scan-region lines per node (`cfg.nbarriers`; even/odd episodes), word = episode
+  << 32 | the node's arrivals; arrival reads all lines for the current episode (nodes may skip
+  episodes), waits until the episode's arrivals reach the count; one poller per node.
+  `ncl_stress --barrier all|alt`; `--debug-barrier 1|2|4` and emu `-U split
+  --skip-meta-inv|wb` must FAIL (ctests `barrier_detects_*`, `emu_split_barrier_detects_*`).
 - Phase 2a local handoff: `NCL_MODE_LOCAL` (`-M local`, cap `-K`), for all variants; see
   `docs/local_handoff.md`. `--keep` (design §3.6, 2a only, not with g1/g2 or the servers): a
   release without a local waiter keeps the global lock; a per-node sweeper releases it when
@@ -256,7 +262,8 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   (`ncl_try_acquire_q`; then waits for other nodes). Cond vars: ours (`--cond ncl`, default,
   pool `--conds` 1024, design §3.7); `--cond litl`: LiTL's aux-mutex scheme (sleep in the
   kernel; correct only within one host; sweep variant `react+litl`). SPLASH-2x barriers are
-  mutex + cond var; `pthread_barrier_*` stays real. **Lock cost only:** lock state follows the non-coherent rules,
+  mutex + cond var; `pthread_barrier_*` (bodytrack, canneal) are ours (`--barrier ncl`,
+  default, pool `--barriers` 256, mapped at `pthread_barrier_init`; `--barrier real`). **Lock cost only:** lock state follows the non-coherent rules,
   program data is coherent and not maintained. `NCL_IP_EXE=name` keeps it inactive in
   other executables (run scripts). Report on stderr (`--stats FILE`). Test program
   `ncl_ip_test`, ctests `ip_*`. `--real`: real mutexes with the same thread placement (the

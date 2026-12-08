@@ -2848,3 +2848,28 @@ Every node on one lock at 32x2: fairness 0.83 against 0.95.
 Verdict: sleep stays the default. Pause with a 1 us poll is a faster poll, and that both removes
 keep's batching under contention and adds device reads. Comparing the waits fairly needs equal
 poll periods: `KEEP_EXT="--keep-wait@pause@--keep-poll@3"` (not run).
+
+## Our condition variables against LiTL's (`apps`, 2026-12-08 03:51)
+
+`APPS=splash APPS_ALGS="react react+litl" APPS_MODES=local`: all nine SPLASH-2x programs,
+simlarge, 2 reps, cached-flush on CXL node 2, build 7004566. "react" waits with our condition
+variables (design §3.7: per-node wakeup counts on the device, one poller per node); "react+litl"
+uses LiTL's scheme (the kernel's condition variable behind a real aux mutex, correct only within
+one host). Times are run time after setup.
+
+| ours / LiTL's, run time | 4x4 | 8x4 | 16x2 |
+|---|---|---|---|
+| geometric mean, 9 programs | 1.02 | 0.99 | 1.01 |
+| ocean_cp / ocean_ncp | 1.02 / 1.01 | 1.03 / 1.02 | 1.03 / 1.05 |
+| volrend | 1.02 | 0.99 | 0.98 |
+
+**No measurable cost.** The programs that wait most are ocean (21k waits, 680 signals per run at
+32 threads) and volrend (46k waits, 1500 signals); their reps agree within 2-5%, and ours is
+within 5% of LiTL's, ocean 1-5% slower. The larger ratios are rep noise: radiosity 1.11 at 4x4
+and 16x2 (ours 3.06 and 3.94 s against 2.92 and 3.36; 3.95 and 4.92 against 3.94 and 4.03),
+water_spatial 0.88 at 8x4 (one LiTL rep at 0.156 s against 0.129). In ocean and volrend, a wait
+takes 6-11 device polls (ocean 8x4: 127k polls for 21k waits), and 50-75% of waits sleep on the
+node-local futex while another waiter of the node polls.
+
+Verdict: ours stays the default (`--cond ncl`). Unlike LiTL's, it is correct across hosts and
+costs no more here.

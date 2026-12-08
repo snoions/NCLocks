@@ -23,7 +23,7 @@
 # Only lock cost is measured: the program's data stays in ordinary coherent memory.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-FIELDS="real alg backend mode nodes threads mutexes real_mutexes early_real acquires global local_handoff_frac try_ok try_busy timedlock cond_waits foreign_unlocks react_lamport react_tour react_bakery switches setup_s run_s threads_per_node reuse_other reuse_first reuse_same reuse_same_gaps reuse_run keep_hit_frac keep_keeps keep_want_revokes keep_lease_revokes keep_forced keep_idle keep_skips keep_full keep_holder_ends cond conds cond_timeouts cond_signals cond_polls cond_sleeps"
+FIELDS="real alg backend mode nodes threads mutexes real_mutexes early_real acquires global local_handoff_frac try_ok try_busy timedlock cond_waits foreign_unlocks react_lamport react_tour react_bakery switches setup_s run_s threads_per_node reuse_other reuse_first reuse_same reuse_same_gaps reuse_run keep_hit_frac keep_keeps keep_want_revokes keep_lease_revokes keep_forced keep_idle keep_skips keep_full keep_holder_ends cond conds cond_timeouts cond_signals cond_polls cond_sleeps barrier barriers bar_waits bar_real_waits bar_polls bar_sleeps"
 if [ "${1:-}" = -H ]; then
   echo "app,size,nthreads,opts,secs,rc,$(echo $FIELDS | tr ' ' ,)"
   exit 0

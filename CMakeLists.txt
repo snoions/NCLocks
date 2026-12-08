@@ -24,7 +24,7 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_library(ncl STATIC src/mem.c src/data.c src/base.c src/lock.c src/cond.c src/server.c src/cpus.c)
+add_library(ncl STATIC src/mem.c src/data.c src/base.c src/lock.c src/cond.c src/barrier.c src/server.c src/cpus.c)
 target_include_directories(ncl PUBLIC include)
 target_compile_definitions(ncl PUBLIC
   NCL_MAX_NODES=${NCL_MAX_NODES} NCL_MAX_PARTICIPANTS=${NCL_MAX_PARTICIPANTS})
@@ -37,7 +37,7 @@ endif()
 # unmodified pthread programs (SPLASH-2x / PARSEC) on our locks, all nodes in one
 # process. Built from a position-independent copy of the library, whose symbols
 # stay hidden (only the pthread_* wrappers are exported).
-add_library(ncl_pic STATIC src/mem.c src/data.c src/base.c src/lock.c src/cond.c src/server.c src/cpus.c)
+add_library(ncl_pic STATIC src/mem.c src/data.c src/base.c src/lock.c src/cond.c src/barrier.c src/server.c src/cpus.c)
 set_target_properties(ncl_pic PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 target_include_directories(ncl_pic PUBLIC include)
 target_compile_definitions(ncl_pic PUBLIC
@@ -111,6 +111,15 @@ add_test(NAME ip_cached-flush_cond_pool_exhaustion
   COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 2 -l 512 --nopin --conds 1"
           $<TARGET_FILE:ncl_ip_test> 4 1000 16 1000)
 set_tests_properties(ip_cached-flush_cond_pool_exhaustion PROPERTIES WILL_FAIL TRUE)
+# Barriers: ours (default) in every test above; the real ones (--barrier real).
+add_test(NAME ip_cached-flush_barrier_real
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 4 -t 2 -l 512 --nopin --barrier real"
+          $<TARGET_FILE:ncl_ip_test> 8 2000 16 2000)
+set_tests_properties(ip_cached-flush_barrier_real PROPERTIES PASS_REGULAR_EXPRESSION "barrier=real(.|\n)*PASS|PASS(.|\n)*barrier=real")
+add_test(NAME ip_cached-flush_barrier_pool_exhaustion
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 2 -l 512 --nopin --barriers 1"
+          $<TARGET_FILE:ncl_ip_test> 4 1000 16 1000)
+set_tests_properties(ip_cached-flush_barrier_pool_exhaustion PROPERTIES WILL_FAIL TRUE)
 set_tests_properties(ip_cached-flush_react_g2_local ip_cached-flush_n8_many_threads ip_uc_reactive_local
   PROPERTIES PASS_REGULAR_EXPRESSION "PASS")
 set_tests_properties(ip_uc_reactive_local PROPERTIES RESOURCE_LOCK ncl_uc_device
@@ -1021,3 +1030,39 @@ foreach(m ring pc)
   set_tests_properties(cond_detects_snapshot_after_release_${m} cond_detects_node_local_signal_${m}
     PROPERTIES WILL_FAIL TRUE)
 endforeach()
+
+# Barriers (ncl/barrier.h): all = every thread every round; alt = also a barrier for half
+# the nodes, alternating, so nodes skip episodes and must read the current one.
+foreach(m all alt)
+  foreach(be emu cached-flush uc)
+    add_test(NAME stress_barrier_${m}_${be}
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier ${m} -a reactive -b ${be} -M local -n 4 -t 2 -i 3000 --timeout 100)
+    if(be STREQUAL "uc")
+      set_tests_properties(stress_barrier_${m}_uc PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ncl_uc_device)
+    endif()
+  endforeach()
+  add_test(NAME stress_barrier_${m}_emu_split
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier ${m} -a tournament -b emu -U split -M local -n 4 -t 2 -i 2000 --timeout 100)
+  add_test(NAME stress_barrier_${m}_emu_keep
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier ${m} -a reactive --keep -b emu -M local -n 4 -t 3 -i 2000 --timeout 100)
+  add_test(NAME stress_barrier_${m}_emu_lamport_phase1
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier ${m} -a lamport -b emu -n 2 -t 2 -i 2000 --timeout 100)
+  add_test(NAME stress_barrier_${m}_emu_server
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier ${m} -a server -b emu -n 4 -t 2 -i 2000 --timeout 100)
+  foreach(k inv wb)
+    add_test(NAME emu_split_barrier_detects_missing_meta_${k}_${m}
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier ${m} -a tournament -b emu -U split -M local -n 4 -t 2 -i 2000 --skip-meta-${k} --timeout 15)
+    set_tests_properties(emu_split_barrier_detects_missing_meta_${k}_${m} PROPERTIES WILL_FAIL TRUE)
+  endforeach()
+endforeach()
+add_test(NAME stress_barrier_all_emu_oversub
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier all -a reactive -b emu -M local -n 3 -t 8 -i 1000 --timeout 100)
+# Must FAIL (early pass: order errors, or a hang caught by --timeout).
+add_test(NAME barrier_detects_any_episode
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier all -a tournament -b emu -M local -n 4 -t 2 -i 2000 --debug-barrier 1 --timeout 15)
+add_test(NAME barrier_detects_no_episode_read
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier alt -a tournament -b emu -M local -n 4 -t 2 -i 2000 --debug-barrier 2 --timeout 15)
+add_test(NAME barrier_detects_node_local_arrival
+  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --barrier all -a tournament -b emu -M local -n 4 -t 2 -i 2000 --debug-barrier 4 --timeout 15)
+set_tests_properties(barrier_detects_any_episode barrier_detects_no_episode_read
+  barrier_detects_node_local_arrival PROPERTIES WILL_FAIL TRUE)

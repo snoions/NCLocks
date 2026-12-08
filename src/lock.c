@@ -29,6 +29,8 @@ struct ncl_hdr {
     ncl_off_t done_off;   /* meta offset of per-node "done" lines (detach barrier) */
     ncl_off_t conds_off;  /* scan offset of the condition variables' blocks (cond.c) */
     uint64_t cond_stride; /* scan-region lines per condition variable */
+    ncl_off_t bars_off;   /* scan offset of the barriers' blocks (barrier.c) */
+    uint64_t bar_stride;  /* scan-region lines per barrier */
     struct ncl_srv_layout srv; /* SERVER/FASTSRV queues and grant slots */
 };
 
@@ -401,6 +403,15 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
         return -1;
     }
     size_t conds_sz = cond_stride * NCL_CACHELINE * (size_t)c->nconds;
+    /* Barriers (barrier.c): two lines per node each (even and odd episodes). */
+    size_t bar_stride = 2 * (size_t)c->nnodes;
+    if (!c->raw_layout && bar_stride % 8 == 0)
+        bar_stride += 2;
+    if (c->nbarriers < 0) {
+        fprintf(stderr, "ncl: nbarriers must be >= 0\n");
+        return -1;
+    }
+    conds_sz += bar_stride * NCL_CACHELINE * (size_t)c->nbarriers;
     if (server && !(srv_sz = ncl_srv_layout(c, &srv, srv_off, slocks_sz + conds_sz, &srv_scan_sz)))
         return -1;
 
@@ -433,7 +444,8 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
             hdr->cfg.nnodes != c->nnodes || hdr->cfg.nlocks != c->nlocks ||
             hdr->cfg.alg != c->alg || hdr->cfg.mode != c->mode ||
             hdr->cfg.backend != c->backend || hdr->srv.grant_off != srv.grant_off ||
-            hdr->cfg.nconds != c->nconds || hdr->cond_stride != cond_stride) {
+            hdr->cfg.nconds != c->nconds || hdr->cond_stride != cond_stride ||
+            hdr->cfg.nbarriers != c->nbarriers || hdr->bar_stride != bar_stride) {
             fprintf(stderr, "ncl: %s was created with a different configuration (command "
                             "line); every node must be started with the creator's\n", path);
             goto bad;
@@ -461,6 +473,8 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
     hdr->done_off = hdr->user_off + user_sz;
     hdr->conds_off = slocks_sz;
     hdr->cond_stride = cond_stride;
+    hdr->bars_off = slocks_sz + cond_stride * NCL_CACHELINE * (size_t)c->nconds;
+    hdr->bar_stride = bar_stride;
     hdr->srv = srv;
     {
         struct ncl_lock_desc *d = (struct ncl_lock_desc *)ncl_meta_ptr(hdr->descs_off);
@@ -1797,6 +1811,14 @@ ncl_line_t *ncl_cond_line(int cond, int node)
     if (cond < 0 || cond >= cfg.nconds || node < 0 || node >= cfg.nnodes)
         abort();
     return (ncl_line_t *)ncl_scan_ptr(hdr->conds_off) + (size_t)cond * hdr->cond_stride + node;
+}
+
+ncl_line_t *ncl_barrier_line(int b, int parity, int node)
+{
+    if (b < 0 || b >= cfg.nbarriers || node < 0 || node >= cfg.nnodes || (parity & ~1))
+        abort();
+    return (ncl_line_t *)ncl_scan_ptr(hdr->bars_off) + (size_t)b * hdr->bar_stride +
+           (size_t)parity * (size_t)cfg.nnodes + node;
 }
 
 ncl_line_t *ncl_user_line(size_t i)

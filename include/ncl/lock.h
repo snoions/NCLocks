@@ -186,6 +186,7 @@ struct ncl_sys_cfg {
     size_t user_meta_lines; /* extra uncached lines for applications/tests */
     int nconds;             /* condition variables (ncl/cond.h): one scan-region line per
                                node each */
+    int nbarriers;          /* barriers (ncl/barrier.h): two scan-region lines per node each */
     uint32_t dev_lat_ns;
     int mem_node;           /* NUMA node + 1 for the shared regions (meta, scan, data);
                                0 = default placement (or env NCL_MEM_NODE). uc: the
@@ -407,6 +408,9 @@ int ncl_chain_window(void);
 
 /* Condition variable cond's line of node (ncl/cond.h; written only by node). */
 ncl_line_t *ncl_cond_line(int cond, int node);
+/* Barrier b's line of node for episodes of the given parity (ncl/barrier.h; written only
+ * by node). */
+ncl_line_t *ncl_barrier_line(int b, int parity, int node);
 
 /* Uncached lines reserved for the application (cfg.user_meta_lines). */
 ncl_line_t *ncl_user_line(size_t i);
