@@ -565,10 +565,6 @@ add_test(NAME stress_reactive_bak_hot_emu_toggle
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --retain --retain-probe 0 --hot 2 --hot-admit always --hot-lease 0 --hot-window 100000 -n 8 -t 2 -d 2000 -b emu -l 2 -i 20000 --react 12:4:64+k --debug-react 8 --timeout 200)
 add_test(NAME stress_reactive_bak_hot_cached-flush_local_toggle
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive --retain --retain-probe 0 --hot 2 --hot-admit always --hot-lease 0 --hot-window 100000 -n 8 -t 2 -d 2000 -b cached-flush -M local -K 4 -l 2 -i 10000 --react 12:4:64+k --debug-react 8 --timeout 100)
-add_test(NAME reactive_bak_emu_detects_no_mode_check
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -l 2 -i 50000 -d 2000 --react 12:4:64+k --debug-react 136 --timeout 20)
-add_test(NAME reactive_bak_emu_detects_mode_first
-  COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --react 0:64+k --debug-react 256 --mode-delay 5000 --timeout 30)
 add_test(NAME bench_cached-flush_reactive_bak
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive --react 12:4:64+t128:75+b16+k -b cached-flush -n 4 -t 2 -l 16 -s 0.3 -W 0.1 -P -C)
 add_test(NAME bench_rejects_react_bak_n
@@ -610,9 +606,8 @@ add_test(NAME bench_rejects_react_l_without_k
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+l)
 add_test(NAME bench_rejects_react_f_above_k
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+k8+f9)
-set_tests_properties(reactive_bak_emu_detects_no_mode_check reactive_bak_emu_detects_mode_first
-  bench_rejects_react_bak_n bench_rejects_react_l_without_k bench_rejects_react_f_above_k
-  PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(bench_rejects_react_bak_n bench_rejects_react_l_without_k
+  bench_rejects_react_f_above_k PROPERTIES WILL_FAIL TRUE)
 # The xy-first block layout ([x][y][mode][tree]): safe variants and two unsafe ones.
 foreach(be emu cached-flush)
   foreach(m phase1 local)
@@ -633,9 +628,17 @@ add_test(NAME reactive_emu_detects_mode_before_flag
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -l 1 -i 50000 -d 2000 --react 0:64 --debug-react 32 --mode-delay 5000 --timeout 20)
 add_test(NAME reactive_cf_detects_mode_before_flag
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b cached-flush -n 8 -t 2 -l 1 -i 50000 -d 2000 --react 0:64 --debug-react 32 --mode-delay 5000 --timeout 20)
+# With the bakery mode (+k). Timing-dependent detection (mode_first missed ~1 run in 10 on
+# the dev box and on the CXL host, before and after 2026-12-08): up to 5 attempts
+# (scripts/ncl_detect.sh).
+add_test(NAME reactive_bak_emu_detects_no_mode_check
+  COMMAND ${NCL_DETECT} ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -l 2 -i 50000 -d 2000 --react 12:4:64+k --debug-react 136 --timeout 20)
+add_test(NAME reactive_bak_emu_detects_mode_first
+  COMMAND ${NCL_DETECT} ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -l 1 -i 30000 -d 2000 --react 0:64+k --debug-react 256 --mode-delay 5000 --timeout 30)
 set_tests_properties(reactive_emu_detects_no_new_lock reactive_emu_detects_no_mode_check
   reactive_emu_detects_no_invalid reactive_emu_detects_no_slow_recheck
-  reactive_emu_detects_mode_before_flag reactive_cf_detects_mode_before_flag PROPERTIES WILL_FAIL TRUE)
+  reactive_emu_detects_mode_before_flag reactive_cf_detects_mode_before_flag
+  reactive_bak_emu_detects_no_mode_check reactive_bak_emu_detects_mode_first PROPERTIES WILL_FAIL TRUE)
 add_test(NAME kv_emu_reactive_local COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a reactive -M local ${KV_ARGS})
 add_test(NAME kv_emu_reactive_local_0_64 COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a reactive -M local --react 0:64 ${KV_ARGS})
 add_test(NAME kv_emu_reactive_local_dwell COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_kv> -b emu -a reactive -M local --react 4:2:1024 ${KV_ARGS})

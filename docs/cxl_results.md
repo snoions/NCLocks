@@ -2904,3 +2904,30 @@ locking (one acquisition per thread), so it measures the barrier alone.
 Ours against the real barriers: 0.96 / 0.95 / 1.02. The 4x4 first rep was disturbed for every
 variant that ran in it (real mutexes 3.98 s, ours 3.91 s; in parentheses); the second rep agrees
 with 8x4. Each wait takes 4-10 device polls. Barriers cost nothing measurable on either program.
+
+## Lazy node-local lock state and mutexes mapped at init (`regress`, `apps`, 2026-12-08 20:31 / 20:41 / 21:07)
+
+Build 8823eac (1bd4e66: a node's state of a lock set up at its first use; the interposer maps
+mutexes at `pthread_mutex_init`, fluidanimate with `--map-at wrap`), cached-flush with clwb on
+CXL node 2, 2 reps.
+
+**Lazy lock state: no cost.** `regress` runs every cell with the new binaries and with
+faefa8e's, alternating per cell. Microbenchmark (8x3, 16x3, 32x2 x L = 1, 16, 256 x Phase 1 / 2a
+x Lamport, tournament, reactive, flat bakery; 72 cells): new/ref geomean 1.001; reactive,
+tournament and bakery cells 0.957-1.038, Lamport 0.94-1.09 (its 32x2 L=256 reps differ by 21%);
+fairness unchanged. KV (16x3, workload A, 2a; 8 cells): geomean 0.994; uniform keys at 64 locks
+with `--algmap top:16` was lower in both reps (0.986, 0.973), within two reps' noise but not
+ruled out.
+
+**Mapping at init against first lock (`APPS_ALGS="react react+maplock"`, 2a, all 15
+programs).** No run failed. Run time of reactive with init mapping over reactive with
+first-lock mapping, medians, geomean 1.012 / 1.024 / 1.039 (4x4 / 8x4 / 16x2), within noise: two
+reps of programs whose times swing by 30-50% between reps (vips 0.11-0.26 s; radiosity's real
+mutexes 1.88 and 2.90 s at 16x2; dedup, fmm up to 30%), and `react` always ran just before
+`react+maplock`. radiosity at 16x2 (4.50, 4.88 s against 3.90, 4.00 s; same acquisitions, mode
+mix and switches) was noise: rerun alone (`APPS=radiosity APPS_NT=16x2 REPS=6`, 21:07), init
+mapping 3.958 s and first-lock 3.973 s (medians; ratio 0.996), 3.88-3.99 against 3.94-4.02 s
+without the first rep, which was disturbed for every variant (init 4.71 s, real mutexes 3.05
+s against 1.82-1.93). The one consistent effect is fluidanimate (wrap), whose reps agree
+within 0.1%: 1.04 at 8x4 and 1.05 at 16x2 (+0.15-0.19 s), the cost of mapping its 6.9M
+`pthread_mutex_init` calls inside its run (~25 ns each; dev box ~40 ns).
