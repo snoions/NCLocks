@@ -20,6 +20,12 @@
 # FILE naming the shared device there.
 #
 # env: NCL_SHM_DIR (/dev/shm) directory for FILE; NCL_UC_DEV (/dev/ncl_uc).
+#      NCL_DEVICE: use this file as FILE instead of a fresh one, e.g. a devdax device
+#      (/dev/daxX.Y: the memory hosts share; -b cached-flush): kept after the run,
+#      flock'ed against overlapping experiments on this host (not across hosts). Every
+#      run gets a fresh NCL_RUN_ID (in the nodes' command-line fingerprint), so a node
+#      cannot attach to a previous run's state left in the device; nodes started on
+#      another host need the same NCL_RUN_ID in their environment.
 #      For -b uc the launcher opens the driver once and passes it to every process
 #      (NCL_UC_FD): the driver admits one open file at a time, which keeps
 #      experiments from overlapping.
@@ -38,12 +44,20 @@ for kv in $plan; do
 done
 [[ $nodes =~ ^[1-9][0-9]*$ ]] || { echo "ncl_run: bad plan from --query: $plan" >&2; exit 2; }
 
-shm=$(mktemp "${NCL_SHM_DIR:-/dev/shm}/ncl.XXXXXX") || exit 2
+export NCL_RUN_ID=${NCL_RUN_ID:-$(date +%s%N).$$}
+if [ -n "${NCL_DEVICE:-}" ]; then
+  shm=$NCL_DEVICE keep_shm=1
+  exec {devlk}<"$shm" || { echo "ncl_run: cannot open $shm" >&2; exit 2; }
+  flock -n "$devlk" || { echo "ncl_run: $shm is in use by another experiment" >&2; exit 2; }
+else
+  keep_shm=0
+  shm=$(mktemp "${NCL_SHM_DIR:-/dev/shm}/ncl.XXXXXX") || exit 2
+fi
 pids=()
 cleanup() {
   [ ${#pids[@]} -gt 0 ] && kill -KILL "${pids[@]}" 2>/dev/null
   wait 2>/dev/null
-  rm -f "$shm"
+  [ "$keep_shm" = 1 ] || rm -f "$shm"
 }
 trap cleanup EXIT
 trap 'exit 143' TERM

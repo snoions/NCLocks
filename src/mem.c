@@ -9,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -120,6 +121,8 @@ static int touch_and_check(char *p, size_t len, int node, const char *what)
 /* Bind (if node >= 0) and verify one shared region. */
 static int place_region(char *p, size_t len, int node, const char *what)
 {
+    if (ncl_mem.dax)
+        return 0; /* device memory: no page allocator, nothing to bind (ncl_mem_init) */
     if (node >= 0 && !attaching && bind_region(p, len, node, what) < 0)
         return -1;
     int got = touch_and_check(p, len, node, what);
@@ -134,6 +137,7 @@ static int place_region(char *p, size_t len, int node, const char *what)
 #define NCL_DEFAULT_BASE ((uintptr_t)0x600000000000ULL)
 
 static double tsc_per_ns = 1.0, ns_per_tsc = 1.0;
+static void flush_range(const char *p, size_t len);
 static void emu_copy_lines(char *dst, const char *src, size_t len);
 
 static uint64_t now_ns(void)
@@ -184,6 +188,23 @@ void ncl_lat_spin_cycles(uint64_t c)
     while (cycles() - start < c)
         ncl_cpu_relax();
 }
+
+/* devdax: a sysfs attribute of character device rdev (-1 if absent). */
+static long long dax_attr(dev_t rdev, const char *name)
+{
+    char path[128];
+    snprintf(path, sizeof path, "/sys/dev/char/%u:%u/%s", major(rdev), minor(rdev), name);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    long long v = -1;
+    if (fscanf(f, "%lli", &v) != 1)
+        v = -1;
+    fclose(f);
+    return v;
+}
+
+static size_t round_to(size_t n, size_t a) { return (n + a - 1) / a * a; }
 
 static size_t round_page(size_t n)
 {
@@ -369,11 +390,9 @@ int ncl_mem_init(const struct ncl_mem_cfg *cfg)
     calibrate_tsc();
     ncl_mem.lat_cycles = cfg->dev_lat_ns ? ncl_ns_to_cycles(cfg->dev_lat_ns) : 0;
 
-    /* memfd layout: [meta (unused by UC backend)] [scan (unused by uniform UC)] [data] */
-    size_t meta_all = ncl_mem.meta_size + ncl_mem.scan_size;
-    size_t dev_size = meta_all + ncl_mem.data_size;
     attaching = cfg->path && cfg->attach;
     int fd;
+    struct stat dsb;
     if (!cfg->path) {
         fd = memfd_create("ncl-device", 0);
         if (fd < 0) {
@@ -386,8 +405,48 @@ int ncl_mem_init(const struct ncl_mem_cfg *cfg)
             fprintf(stderr, "ncl: open %s: %s\n", cfg->path, strerror(errno));
             return -1;
         }
+        if (fstat(fd, &dsb) == 0 && S_ISCHR(dsb.st_mode))
+            ncl_mem.dax = 1;
     }
-    if (attaching) {
+    long long dax_size = 0;
+    if (ncl_mem.dax) {
+        /* devdax: mappings must be aligned to the device's alignment (2 MB unless
+         * reconfigured), in VA, offset and length. */
+        long long a = dax_attr(dsb.st_rdev, "align");
+        dax_size = dax_attr(dsb.st_rdev, "size");
+        long long tn = dax_attr(dsb.st_rdev, "target_node");
+        ncl_mem.dax_node = (int)(tn >= 0 ? tn : dax_attr(dsb.st_rdev, "numa_node"));
+        size_t al = a > 0 ? (size_t)a : (size_t)2 << 20;
+        if (dax_size <= 0 || (cfg->base_addr ? cfg->base_addr : NCL_DEFAULT_BASE) % al) {
+            fprintf(stderr, "ncl: %s: not a devdax device (no size in /sys/dev/char/%u:%u) or "
+                            "base address not %zu-aligned\n",
+                    cfg->path, major(dsb.st_rdev), minor(dsb.st_rdev), al);
+            goto fail_fd;
+        }
+        if (cfg->backend == NCL_BACKEND_UC) {
+            fprintf(stderr, "ncl: %s: the uc backend maps the ncl_uc driver's pool, not a dax "
+                            "device; use -b cached-flush\n", cfg->path);
+            goto fail_fd;
+        }
+        if (node >= 0 && node != ncl_mem.dax_node) {
+            fprintf(stderr, "ncl: %s is on NUMA node %d, not %d (--mem-node); refusing to run\n",
+                    cfg->path, ncl_mem.dax_node, node);
+            goto fail_fd;
+        }
+        ncl_mem.meta_size = round_to(ncl_mem.meta_size, al);
+        ncl_mem.scan_size = round_to(ncl_mem.scan_size, al);
+        ncl_mem.data_size = round_to(ncl_mem.data_size, al);
+    }
+    /* Device layout: [meta (unused by UC backend)] [scan (unused by uniform UC)] [data] */
+    size_t meta_all = ncl_mem.meta_size + ncl_mem.scan_size;
+    size_t dev_size = meta_all + ncl_mem.data_size;
+    if (ncl_mem.dax) {
+        if ((long long)dev_size > dax_size) {
+            fprintf(stderr, "ncl: %s holds %lld bytes, the layout needs %zu\n", cfg->path,
+                    dax_size, dev_size);
+            goto fail_fd;
+        }
+    } else if (attaching) {
         struct stat sb;
         if (fstat(fd, &sb) < 0 || (size_t)sb.st_size != dev_size) {
             fprintf(stderr, "ncl: %s is %lld bytes, expected %zu: not created with the same "
@@ -401,6 +460,12 @@ int ncl_mem_init(const struct ncl_mem_cfg *cfg)
         return -1;
     }
     ncl_mem.memfd = fd;
+    if (0) {
+    fail_fd:
+        close(fd);
+        ncl_mem.dax = 0;
+        return -1;
+    }
 
     uintptr_t base = cfg->base_addr ? cfg->base_addr : NCL_DEFAULT_BASE;
     int prot = PROT_READ | PROT_WRITE;
@@ -463,7 +528,25 @@ int ncl_mem_init(const struct ncl_mem_cfg *cfg)
         ncl_mem.data_dev = ncl_mem.data;
     }
 
-    if (node >= 0)
+    if (ncl_mem.dax && !attaching) {
+        /* Device memory keeps the last run's contents (no truncation): zero what the
+         * layout uses and write it back before anything is set up in it. */
+        char *dev_meta = ncl_mem.meta;
+        size_t dev_meta_len = ncl_mem.split ? ncl_mem.meta_size : meta_all;
+        memset(dev_meta, 0, dev_meta_len);
+        if (ncl_mem.split)
+            memset(ncl_mem.scan_dev, 0, ncl_mem.scan_size);
+        memset(ncl_mem.data_dev, 0, ncl_mem.data_size);
+        if (cfg->backend != NCL_BACKEND_COHERENT) {
+            flush_range(dev_meta, dev_meta_len);
+            if (ncl_mem.split)
+                flush_range(ncl_mem.scan_dev, ncl_mem.scan_size);
+            flush_range(ncl_mem.data_dev, ncl_mem.data_size);
+        }
+    }
+    if (ncl_mem.dax)
+        ncl_mem.mem_node = ncl_mem.dax_node;
+    else if (node >= 0)
         ncl_mem.mem_node = node;
     if (cfg->backend == NCL_BACKEND_UC && node >= 0 && ncl_mem.uc_pool_node != node) {
         fprintf(stderr, "ncl: uc pool pages are on NUMA node %d, not %d: reload the driver "
@@ -504,7 +587,7 @@ const char *ncl_mem_describe(void)
              ncl_backend_name(ncl_mem.backend), ncl_mem.meta_memtype, ncl_mem.meta_load_ns,
              !ncl_mem.split ? "uniform"
              : ncl_mem.backend == NCL_BACKEND_EMU ? "split(emu-cached)" : "split(WB+clflush)",
-             ncl_mem_node(), ncl_mem.mem_node >= 0 ? "(bound)" : "(default)", pool,
+             ncl_mem_node(), ncl_mem.dax ? "(devdax)" : ncl_mem.mem_node >= 0 ? "(bound)" : "(default)", pool,
              ncl_wb_mode_name());
     return buf;
 }

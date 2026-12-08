@@ -10,8 +10,17 @@
  * first), block by default (threads 0..T-1 on node 0, T..2T-1 on node 1, ...,
  * wrapping after N*T) or round-robin (--map rr), and pinned to CPU slot k of the
  * --cpus list (--nopin: not pinned). Every normal (and adaptive) pthread mutex
- * becomes one of our locks, mapped by address on first use (a lock-free table;
- * PTHREAD_MUTEX_INITIALIZER mutexes need no init call): pthread_mutex_lock /
+ * becomes one of our locks, by address in a lock-free table. It is mapped at
+ * pthread_mutex_init (--map-at init, default: lock numbers follow the init order,
+ * usually the main thread's, so copies of a program on several hosts agree), or at
+ * its first lock (--map-at lock: the order of first locks, which depends on thread
+ * timing; needs a pool of the mutexes locked, not of those initialised), or at
+ * pthread_mutex_init wrapped around the pool (--map-at wrap: lock = init number mod -l;
+ * deterministic with a small pool, but mutexes -l inits apart share a lock: only for
+ * programs that never hold two mutexes at once, e.g. fluidanimate; a thread locking a
+ * lock it already holds aborts; report wrap_shared). Mutexes
+ * without an init call (PTHREAD_MUTEX_INITIALIZER) are mapped at their first lock
+ * either way. pthread_mutex_lock /
  * trylock / timedlock / unlock. Recursive, error-checking, robust, priority and
  * process-shared mutexes, and mutexes first used before the library was ready,
  * stay real pthread mutexes (counted).
@@ -41,7 +50,9 @@
  * 16384), -B BACKOFF, -L DEV_LAT_NS, -U uniform|split, --react S, --retain,
  * --retain-check|poll|lease|max|probe ARG, --keep [--keep-poll|lease US, --keep-holder on|off,
  * --keep-pin sibling|none|cpus:LIST], --cond ncl|litl, --conds C, --cond-poll US,
- * --barrier ncl|real, --barriers B, --hot K, --hot-window|lease|admit ARG
+ * --barrier ncl|real, --barriers B, --map-at init|lock|wrap, --dev PATH (the shared region in
+ * PATH, e.g. a devdax device, instead of an anonymous memfd), --map-dump FILE (measurement:
+ * write "address lock" per locked mutex at exit; compare runs under setarch -R), --hot K, --hot-window|lease|admit ARG
  * (as in ncl_bench), --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
  * --nopin, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
  * --stats FILE (append the report there instead of stderr), --real
@@ -63,6 +74,7 @@
 #include <execinfo.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <stdatomic.h>
@@ -138,6 +150,11 @@ static void fatal(const char *msg)
 
 static struct ncl_sys_cfg cfg;
 static int pool = 16384, map_T = 1, map_rr = 0, pin = 1, real_mode = 0, check = 0;
+enum { MAP_AT_LOCK, MAP_AT_INIT, MAP_AT_WRAP };
+static int map_at = MAP_AT_INIT; /* --map-at lock|init|wrap */
+static const char *const map_at_names[] = {"lock", "init", "wrap"};
+static const char *map_dump; /* --map-dump FILE: "address lock" of every locked mutex at exit */
+static const char *dev_path;  /* --dev PATH: the shared region in this file (devdax), else a memfd */
 static int reuse; /* --reuse-stats */
 static int cond_litl = 0, cond_pool = 1024; /* --cond ncl|litl, --conds C */
 static int bar_real = 0, bar_pool = 256;    /* --barrier ncl|real, --barriers B */
@@ -207,6 +224,15 @@ static int parse_opts(const char *s)
             if (!strcmp(a, "rr")) map_rr = 1;
             else if (strcmp(a, "block")) return -1;
         }
+        else if (!strcmp(o, "--map-at")) {
+            ARG();
+            if (!strcmp(a, "init")) map_at = MAP_AT_INIT;
+            else if (!strcmp(a, "lock")) map_at = MAP_AT_LOCK;
+            else if (!strcmp(a, "wrap")) map_at = MAP_AT_WRAP;
+            else return -1;
+        }
+        else if (!strcmp(o, "--dev")) { ARG(); dev_path = strdup(a); }
+        else if (!strcmp(o, "--map-dump")) { ARG(); map_dump = strdup(a); }
         else if (!strcmp(o, "--nopin")) pin = 0;
         else if (!strcmp(o, "--real")) real_mode = 1;
         else if (!strcmp(o, "--check")) check = 1;
@@ -258,15 +284,17 @@ static int parse_opts(const char *s)
 
 /* ---- mutex address -> lock ------------------------------------------------- */
 
-#define MAP_BITS 20
+#define MAP_BITS 24 /* fluidanimate initialises 6.9M mutexes at 32 threads (simlarge) */
 #define MAP_SIZE (1u << MAP_BITS)
 /* idx: 0 = being inserted, 1 = real pthread mutex, i + 2 = our lock i */
 struct ment {
     _Atomic uintptr_t key;
     _Atomic int idx;
+    _Atomic int used; /* locked at least once (report: mutexes_locked) */
 };
-static struct ment map[MAP_SIZE];
-static _Atomic int nmapped, nreal, nreal_early;
+static struct ment map[MAP_SIZE] __attribute__((aligned(2 << 20)));
+static _Atomic int nmapped, nreal, nreal_early, nlocked;
+static _Atomic uint64_t n_mutex_inits;
 
 static unsigned hash(uintptr_t k) { return (unsigned)(((k >> 3) * 0x9e3779b97f4a7c15ull) >> (64 - MAP_BITS)); }
 
@@ -285,8 +313,11 @@ static int decide(const pthread_mutex_t *m, int force_real)
         return 1;
     }
     int i = atomic_fetch_add(&nmapped, 1);
+    if (map_at == MAP_AT_WRAP)
+        return i % pool + 2;
     if (i >= pool) {
-        fprintf(stderr, "ncl_interpose: more than %d mutexes: raise -l\n", pool);
+        fprintf(stderr, "ncl_interpose: more than %d mutexes: raise -l%s\n", pool,
+                map_at == MAP_AT_INIT ? " (or --map-at lock|wrap)" : "");
         abort();
     }
     return i + 2;
@@ -336,6 +367,9 @@ static inline int lock_of(const pthread_mutex_t *m)
     int x;
     while (!(x = atomic_load_explicit(&e->idx, memory_order_acquire)))
         ncl_cpu_relax();
+    if (NCL_UNLIKELY(!atomic_load_explicit(&e->used, memory_order_relaxed)) && x > 1 &&
+        !atomic_exchange_explicit(&e->used, 1, memory_order_relaxed))
+        atomic_fetch_add_explicit(&nlocked, 1, memory_order_relaxed);
     return x - 2;
 }
 
@@ -479,6 +513,14 @@ static inline struct tstate *me(void)
 
 static struct ncl_qnode *q_take(struct tstate *s, int x)
 {
+    if (map_at == MAP_AT_WRAP)
+        for (int i = 0; i < MAX_HELD; i++)
+            if (s->held_lock[i] == x) {
+                fprintf(stderr, "ncl_interpose: thread %d locks lock %d, which it already holds "
+                                "for another mutex sharing it (--map-at wrap): it would deadlock; "
+                                "raise -l or use --map-at init\n", s->k, x);
+                abort();
+            }
     for (int i = 0; i < MAX_HELD; i++)
         if (s->held_lock[i] < 0) {
             s->held_lock[i] = x;
@@ -537,12 +579,17 @@ EXPORT int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *att
     int rc = real_mutex_init(m, attr);
     if (rc)
         return rc;
-    /* Mapped at the first lock, not here: programs initialise many more mutexes than they
-     * lock (fluidanimate: 128 per border cell, over a million). An address reused for a
-     * mutex of another kind: the entry follows the new kind. */
+    atomic_fetch_add_explicit(&n_mutex_inits, 1, memory_order_relaxed);
+    /* --map-at init: mapped here, in init order. --map-at lock: at the first lock
+     * (programs initialise many more mutexes than they lock: fluidanimate, 128 per
+     * border cell, over a million). Before the library is ready: at the first lock. An
+     * address reused for a mutex of another kind: the entry follows the new kind. */
     struct ment *e = map_lookup(m);
-    if (!e)
+    if (!e) {
+        if (map_at != MAP_AT_LOCK && !real_mode && atomic_load_explicit(&ready, memory_order_acquire))
+            map_find(m, 0);
         return 0;
+    }
     int x;
     while (!(x = atomic_load_explicit(&e->idx, memory_order_acquire)))
         ncl_cpu_relax();
@@ -964,7 +1011,7 @@ __attribute__((constructor)) static void ncl_ip_init(void)
     cfg.nconds = cond_litl ? 0 : cond_pool;
     cfg.nbarriers = bar_real ? 0 : bar_pool;
     cfg.data_size = NCL_CACHELINE; /* no protected data: lock cost only */
-    if (ncl_sys_create(&cfg, NULL) < 0)
+    if (ncl_sys_create(&cfg, dev_path) < 0)
         fatal("cannot create the shared region");
     ncl_sys_publish();
     for (int n = 0; n < cfg.nnodes; n++)
@@ -1001,15 +1048,27 @@ __attribute__((constructor)) static void ncl_ip_init(void)
     if (cfg.alg == NCL_ALG_REACTIVE)
         ncl_react_describe(rb, sizeof rb);
     fprintf(stderr,
-            "ncl_interpose: alg=%s react=%s backend=%s mode=%s nodes=%d map=%s/%d pool=%d "
+            "ncl_interpose: alg=%s react=%s backend=%s mode=%s nodes=%d map=%s/%d map_at=%s pool=%d "
             "(%.1f MB of lock state) cond=%s barrier=%s pin=%s%s; lock cost only (program data coherent)\n"
             "ncl_interpose: mem: %s\n",
             ncl_alg_name(cfg.alg), rb, ncl_backend_name(cfg.backend), ncl_mode_name(cfg.mode),
-            cfg.nnodes, map_rr ? "rr" : "block", map_T, pool,
+            cfg.nnodes, map_rr ? "rr" : "block", map_T, map_at_names[map_at], pool,
             (double)ncl_lines_per_lock() * NCL_CACHELINE * pool / 1e6, cond_litl ? "litl" : "ncl",
             bar_real ? "real" : "ncl", pin ? ncl_cpus_describe() : "no",
             check == 2 ? " check=plain" : check ? " check=on" : "",
             ncl_mem_describe());
+    if (map_at != MAP_AT_LOCK) {
+        /* Mapping every pthread_mutex_init inserts up to millions of entries into the
+         * table (fluidanimate: 6.9M); fault its pages in here, in setup, instead of in the
+         * program's own init (~80 ns per init on a cold table). A write that changes
+         * nothing: entries made before this point stay as they are. */
+#ifdef MADV_HUGEPAGE
+        madvise(map, sizeof map, MADV_HUGEPAGE); /* random inserts: fewer TLB misses */
+#endif
+        const size_t per_page = 4096 / sizeof map[0];
+        for (size_t i = 0; i < MAP_SIZE; i += per_page)
+            atomic_fetch_add_explicit(&map[i].used, 0, memory_order_relaxed);
+    }
     thread_register(atomic_fetch_add(&next_k, 1)); /* the main thread: k = 0 */
     t_ready = mono_s();
     atomic_store_explicit(&ready, 1, memory_order_release);
@@ -1027,14 +1086,43 @@ __attribute__((destructor)) static void ncl_ip_fini(void)
     uint64_t all = 0;
     for (int p = 0; p < NCL_PATH__COUNT; p++)
         all += st.path[p];
+    int wrap_shared = 0; /* --map-at wrap: locked mutexes whose lock another locked one shares */
+    if (map_at == MAP_AT_WRAP) {
+        unsigned char *uses = calloc((size_t)pool, 1);
+        for (unsigned pass = 0; uses && pass < 2; pass++)
+            for (unsigned i = 0; i < MAP_SIZE; i++) {
+                const int x = atomic_load(&map[i].idx);
+                if (x <= 1 || !atomic_load(&map[i].used))
+                    continue;
+                if (!pass)
+                    uses[x - 2] += uses[x - 2] < 2;
+                else
+                    wrap_shared += uses[x - 2] > 1;
+            }
+        free(uses);
+    }
+    if (map_dump) {
+        FILE *d = fopen(map_dump, "w");
+        if (d) {
+            for (unsigned i = 0; i < MAP_SIZE; i++) {
+                const int x = atomic_load(&map[i].idx);
+                if (x > 1 && atomic_load(&map[i].used))
+                    fprintf(d, "%#lx %d\n", (unsigned long)atomic_load(&map[i].key), x - 2);
+            }
+            fclose(d);
+        }
+    }
     FILE *f = stats_path ? fopen(stats_path, "a") : NULL;
     if (!f)
         f = stderr;
-    fprintf(f, "ncl_interpose: report real=%d alg=%s backend=%s mode=%s nodes=%d threads=%d mutexes=%d "
+    fprintf(f, "ncl_interpose: report real=%d alg=%s backend=%s mode=%s nodes=%d threads=%d "
+               "map_at=%s mutex_inits=%llu mutexes=%d mutexes_locked=%d wrap_shared=%d "
                "real_mutexes=%d early_real=%d acquires=%llu global=%llu local_handoff_frac=%.4f "
                "try_ok=%llu try_busy=%llu timedlock=%llu cond_waits=%llu foreign_unlocks=%llu",
             real_mode, ncl_alg_name(cfg.alg), ncl_backend_name(cfg.backend), ncl_mode_name(cfg.mode),
-            cfg.nnodes, atomic_load(&next_k), atomic_load(&nmapped), atomic_load(&nreal),
+            cfg.nnodes, atomic_load(&next_k), map_at_names[map_at],
+            (unsigned long long)atomic_load(&n_mutex_inits), atomic_load(&nmapped),
+            atomic_load(&nlocked), wrap_shared, atomic_load(&nreal),
             atomic_load(&nreal_early), (unsigned long long)st.acquires,
             (unsigned long long)st.global_releases,
             all ? (double)st.path[NCL_PATH_LOCAL_HANDOFF] / (double)all : 0.0,

@@ -61,10 +61,14 @@ int harness_opt(int c, const char *arg)
     return 0;
 }
 
-/* FNV-1a over the arguments, skipping the harness's own. */
+/* FNV-1a over the arguments, skipping the harness's own, and over NCL_RUN_ID (set by
+ * the launcher: a device that outlives runs, devdax, still holds the last run's
+ * header and ready/go lines, which an identical command line would accept). */
 static uint64_t fingerprint(int argc, char **argv)
 {
     uint64_t h = 0xcbf29ce484222325ull;
+    for (const char *p = getenv("NCL_RUN_ID"); p && *p; p++)
+        h = (h ^ (unsigned char)*p) * 0x100000001b3ull;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--init") || !strcmp(a, "--query") || !strncmp(a, "--shm=", 6) ||

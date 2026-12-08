@@ -108,7 +108,11 @@ struct ncl_mem_cfg {
     /* The "device": a shared file every node process maps at base_addr.
      * path == NULL: an anonymous memfd (one process only). attach == 0: create
      * (truncate) and zero it, bind it to mem_node, zero the uc pool. attach == 1:
-     * map an existing one of exactly this size and only verify placement. */
+     * map an existing one of exactly this size and only verify placement.
+     * path a devdax character device (/dev/daxX.Y, the memory several hosts share):
+     * no truncation; every region is rounded up to the device's alignment and the
+     * creator zeroes and writes back what the layout uses; no NUMA binding (mem_node,
+     * if set, must be the device's target node); not with the uc backend. */
     const char *path;
     int attach;
 };
@@ -147,6 +151,8 @@ struct ncl_mem {
     double meta_load_ns;   /* measured mean latency of a metadata load */
     int mem_node;          /* NUMA node of the shared regions (verified), -1 = not bound */
     int uc_pool_node;      /* uc: node of every pool page (kmod), -1 = mixed/unknown */
+    int dax;               /* the device is a devdax character device (path), see ncl_mem_cfg */
+    int dax_node;          /* its target NUMA node from sysfs, -1 = unknown */
     int wb_clwb;           /* writebacks use clwb instead of clflushopt (ncl_wb_mode) */
 };
 

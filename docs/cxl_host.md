@@ -83,3 +83,36 @@ correctness is still checked by `emu`.
    - `--wb clwb` vs `clflushopt` for the data writeback (footprint sweep).
    - Open-loop sweeps at N=16 (`scripts/sweep_load.sh`).
    - Optional: one far node (`--cpus` listing a socket-1 CPU for the last node).
+
+## Several hosts sharing a CXL device
+
+Not run yet. The nodes are separate processes that share only the region, so they can
+run on different hosts; what changes is where the region lives and how the nodes start.
+
+- **The region must be devdax.** A shared range onlined as system RAM (a NUMA node) on
+  each host is not shared memory: `mbind` on each host gets pages its own kernel chose,
+  and both kernels hand out the same physical memory to their own users, corrupting each
+  other. Put the shared range in devdax mode (`daxctl reconfigure-device --mode=devdax
+  daxX.Y`, or online it on at most one host) and check that offset 0 is the same device
+  address on every host: write a pattern with clwb on one host, read it after clflush on
+  the other.
+- **Library:** a character device as the region file is treated as devdax
+  (`src/mem.c`): every region is rounded up to the device's `align` (sysfs; 2 MB by
+  default: the mappings then use 2 MB pages, unlike the memfd's 4 KB), the creator zeroes
+  and writes back the used part (the device keeps the last run's contents), there is no
+  NUMA binding or page check (`--mem-node`, if given, must equal the device's
+  `target_node`), and the uc backend is refused (the kmod maps its own pool).
+- **Launch:** `NCL_DEVICE=/dev/daxX.Y scripts/ncl_run.sh ...` uses the device instead of
+  a /dev/shm file (flock'ed against overlapping experiments on this host only). Each
+  launch sets a fresh `NCL_RUN_ID`, which is part of the nodes' command-line fingerprint:
+  without it a node could attach to an identical previous run's header and start lines.
+  A two-host launcher (init on one host, then nodes `0..k-1` here and `k..N-1` over ssh
+  with the same `NCL_RUN_ID` and command line, killing the remote nodes on failure) is
+  not written yet. Node 0 reports; there is no shared clock (each node times from "go").
+- **Interposer:** `--dev PATH` puts its region on the device; all of its nodes are still
+  in one process (one host).
+- **Check first** (design.md §1, Open): the cross-host store-buffering litmus test (the
+  Dekker-style locks need a fence to wait until the other host can see the write), the
+  "No Clean Writebacks" bit, and the writeback granularity. `ncl_stress` across the hosts
+  then tests real non-coherence.
+

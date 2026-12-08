@@ -321,9 +321,15 @@ APPS_ALGS=${APPS_ALGS:-"lamport tour bakery react tour+g2 react+g2"} # phase app
 APPS_MODES=${APPS_MODES:-"phase1 local"}         # phase apps: -M modes for our locks
 APPS_OPTS=${APPS_OPTS:-}                         # phase apps: extra library options for our locks
                                                  # (e.g. --check: abort on a mutual-exclusion violation)
-APPS_POOL=${APPS_POOL:-262144}                   # phase apps: max mutexes (library -l;
-                                                 # simlarge: dedup locks ~83k, fluidanimate
-                                                 # ~54k at 16 threads, 132086 at 32)
+APPS_POOL=${APPS_POOL:-262144}                   # phase apps: max mutexes (library -l; mapped
+                                                 # at pthread_mutex_init: simlarge dedup inits
+                                                 # 144600)
+APPS_WRAP=${APPS_WRAP:-fluidanimate}             # phase apps: programs mapped with --map-at
+                                                 # wrap (init number mod pool): fluidanimate
+                                                 # inits 3.03M mutexes at 8 threads, 4.33M at
+                                                 # 16, 6.93M at 32 (locks 54k-132k, never two
+                                                 # at once); an exact pool would need inits x
+                                                 # lock size (reactive 5.5 KB at 16 nodes)
 SKEW_NT=${SKEW_NT:-"16x3 32x2"}                  # phase skew, parts dom / phase
 SKEW_BG=${SKEW_BG:-"0 100k 400k"}                # phase skew, part dom: background req/s in total
 SKEW_PHASES=${SKEW_PHASES:-"100 1000 10000 100000"} # phase skew, part phase: phase length, us
@@ -1304,11 +1310,13 @@ apps() {
   for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
     for nt in $APPS_NT; do nt_split "$nt"
       for app in $APPS; do
+        mapat=
+        for w in $APPS_WRAP; do [ "$w" = "$app" ] && mapat="--map-at wrap"; done
         app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) plain
         app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) --real -n "$N" -t "$T"
         for m in $APPS_MODES; do for a in "${A[@]}"; do
           [ "$m" = phase1 ] && [[ "$a" == *--keep* ]] && continue
-          app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" ${CFG[$c]} $APPS_OPTS
+          app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" $mapat ${CFG[$c]} $APPS_OPTS
         done; done
       done
     done

@@ -120,6 +120,22 @@ add_test(NAME ip_cached-flush_barrier_pool_exhaustion
   COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 2 -l 512 --nopin --barriers 1"
           $<TARGET_FILE:ncl_ip_test> 4 1000 16 1000)
 set_tests_properties(ip_cached-flush_barrier_pool_exhaustion PROPERTIES WILL_FAIL TRUE)
+# Mutexes mapped at their first lock instead of at pthread_mutex_init (the default).
+add_test(NAME ip_cached-flush_map_at_lock
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 4 -t 2 -l 512 --nopin --map-at lock"
+          $<TARGET_FILE:ncl_ip_test> 8 2000 16 2000)
+set_tests_properties(ip_cached-flush_map_at_lock PROPERTIES PASS_REGULAR_EXPRESSION "map_at=lock(.|\n)*PASS|PASS(.|\n)*map_at=lock")
+# --map-at wrap (init number mod pool): passes with a pool larger than the mutexes; with a
+# tiny pool, two mutexes ip_test holds at once share a lock: must abort, not deadlock.
+add_test(NAME ip_cached-flush_map_at_wrap
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 4 -t 2 -l 512 --nopin --map-at wrap"
+          $<TARGET_FILE:ncl_ip_test> 8 2000 16 2000)
+set_tests_properties(ip_cached-flush_map_at_wrap PROPERTIES PASS_REGULAR_EXPRESSION "map_at=wrap(.|\n)*PASS|PASS(.|\n)*map_at=wrap")
+add_test(NAME ip_cached-flush_map_at_wrap_detects_nesting
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 4 -t 2 -l 8 --nopin --map-at wrap"
+          $<TARGET_FILE:ncl_ip_test> 8 2000 16 2000)
+set_tests_properties(ip_cached-flush_map_at_wrap_detects_nesting PROPERTIES
+  PASS_REGULAR_EXPRESSION "which it already holds" TIMEOUT 60)
 set_tests_properties(ip_cached-flush_react_g2_local ip_cached-flush_n8_many_threads ip_uc_reactive_local
   PROPERTIES PASS_REGULAR_EXPRESSION "PASS")
 set_tests_properties(ip_uc_reactive_local PROPERTIES RESOURCE_LOCK ncl_uc_device

@@ -109,6 +109,14 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   the process affinity, so `numactl --cpunodebind` works. A warning is printed when pinned
   threads share CPUs or span NUMA nodes. `--wb clwb` uses clwb for writebacks; invalidates
   stay clflushopt. `NCL_MAX_NODES` is 64.
+- Shared device across hosts (`docs/cxl_host.md` "Several hosts"): a devdax character device
+  as the region file (`NCL_DEVICE=/dev/daxX.Y scripts/ncl_run.sh ...`, interposer `--dev
+  PATH`; `src/mem.c`): regions rounded up to the device's alignment, the creator zeroes and
+  writes back what it uses, no NUMA binding (`--mem-node`, if given, must be the device's
+  target node), not with uc. A shared range onlined as system RAM (NUMA node) on several
+  hosts is not shared (each kernel allocates its own pages) and is unsafe. `NCL_RUN_ID`
+  (fresh per launch) is in the fingerprint, so nodes never attach to a previous run's state
+  left in the device. Untested on a dax device so far.
 - `src/server.c`: lock servers (c) and fast-path server (e), Phase 1 (fixed home =
   hash % N). Message and reply bit layouts are in `src/server.h`. Nodes must call
   `ncl_node_detach()` (an all-nodes barrier) before servers stop. (d) and (e) are **not
@@ -268,8 +276,22 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   other executables (run scripts). Report on stderr (`--stats FILE`). Test program
   `ncl_ip_test`, ctests `ip_*`. `--real`: real mutexes with the same thread placement (the
   baseline); the report has `setup_s` and `run_s` (time after setup: compare that).
-  Mutexes are mapped at their first lock, not at `pthread_mutex_init` (fluidanimate
-  initialises over a million and locks ~54k). `scripts/ncl_app.sh APP SIZE THREADS WORKDIR
+  Mutexes are mapped at `pthread_mutex_init` (`--map-at init`, default: lock numbers follow
+  the init order, so copies of a program on two hosts agree; static initialisers at their
+  first lock), or at their first lock (`--map-at lock`: thread-timing order; the pool needs
+  only the mutexes locked: fluidanimate initialises 3.0-6.9M and locks 54k-132k), or at
+  init wrapped around the pool (`--map-at wrap`: lock = init number mod `-l`; deterministic
+  with a normal pool, but mutexes `-l` inits apart share a lock: only for programs that never
+  hold two mutexes at once; a thread locking a lock it already holds aborts; report
+  `wrap_shared`; sweep `APPS_WRAP`, default fluidanimate). Measured (dev box, ASLR off, two
+  runs): init and wrap give every locked mutex the same lock in both runs except dedup
+  (81%: it inits per-chunk mutexes in worker threads); first-lock mapping 0-7% for dedup,
+  radiosity, water_nsquared. Mapping at init costs ~40 ns per `pthread_mutex_init` (inside
+  the program's run time: fluidanimate +5-8%); the table is prefaulted at setup. The
+  library sets up a node's state of a lock at the node's first use (zero-filled mapping),
+  so a large pool costs node memory only for the locks used. Report `mutex_inits`,
+  `mutexes` (mapped), `mutexes_locked`; `--map-dump FILE` (address and lock per locked
+  mutex, for comparing runs). `scripts/ncl_app.sh APP SIZE THREADS WORKDIR
   OPTS|plain` runs one SPLASH-2x program or PARSEC package (arguments from its
   `parsec/SIZE.runconf`) and prints a CSV row; sweep phase `apps` (`APPS`, `APPS_SIZE`,
   `APPS_NT`, `APPS_POOL`, `APPS_ALGS` with `tour+g1` / `tour+g2` / `react+g1` for g1 / g2 alone, `APPS_MODES`). PARSEC 3.0 (with SPLASH-2x, sim and native inputs) is in
