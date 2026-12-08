@@ -2873,3 +2873,34 @@ node-local futex while another waiter of the node polls.
 
 Verdict: ours stays the default (`--cond ncl`). Unlike LiTL's, it is correct across hosts and
 costs no more here.
+
+## Our barriers against the real ones on bodytrack (`apps`, 2026-12-08 04:16)
+
+`APPS="bodytrack canneal" APPS_ALGS="react react+realbar" APPS_MODES=local`: simlarge, 2 reps,
+cached-flush on CXL node 2, build 29eea0f. canneal did not run: it was not in the packed PARSEC
+tree (`parsec.tgz` holds the six programs of `APPS_PARSEC`); `canneal.tgz` packs it, measured in
+04:24 below. Times are run time after setup.
+
+| bodytrack, run time (s) | 4x4 | 8x4 | 16x2 |
+|---|---|---|---|
+| real pthread mutexes and barriers | 0.224-0.230 | 0.190 | 0.186-0.194 |
+| reactive, real barriers | 0.215-0.232 | 0.182-0.187 | 0.201-0.206 |
+| reactive, our barriers | 0.208-0.228 | 0.187-0.188 | 0.203-0.204 |
+
+**No measurable cost.** Ours against the real barriers: 0.97 / 1.02 / 1.00 (medians), within
+the reps' spread. bodytrack waits 4.4k (16 threads) or 8.7k (32 threads) times per run, about
+270 episodes, with 6-8 device polls per wait; 50-75% of waits sleep on the node-local futex.
+Ours stays the default (`--barrier ncl`); unlike the real one, it works across hosts.
+
+canneal (`APPS=canneal`, 2026-12-08 04:24, same setup): 128 barrier episodes per run and almost no
+locking (one acquisition per thread), so it measures the barrier alone.
+
+| canneal, run time (s) | 4x4 | 8x4 | 16x2 |
+|---|---|---|---|
+| real pthread mutexes and barriers | 1.800 (3.980) | 1.764-1.789 | 1.752-1.773 |
+| reactive, real barriers | 1.775-1.813 | 1.767 | 1.710-1.765 |
+| reactive, our barriers | 1.708 (3.908) | 1.658-1.714 | 1.766-1.769 |
+
+Ours against the real barriers: 0.96 / 0.95 / 1.02. The 4x4 first rep was disturbed for every
+variant that ran in it (real mutexes 3.98 s, ours 3.91 s; in parentheses); the second rep agrees
+with 8x4. Each wait takes 4-10 device polls. Barriers cost nothing measurable on either program.
