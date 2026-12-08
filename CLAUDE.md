@@ -148,6 +148,13 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   columns `skew`, `bg_rate`, `phase`, `dom_frac`, `dom_lock_*`, `bg_lock_*`,
   `dom_phase_bins` (dominant completions per eighth of a phase: adaptation after a move);
   sweep phase `skew`.
+- `include/ncl/cond.h`, `src/cond.c` (design §3.7, not model-checked): condition variables
+  for NCL locks. Per cond var one scan-region line per node (`cfg.nconds`), a monotonic
+  single-writer count of the node's wakeups; a wait snapshots the sum holding the lock,
+  releases, blocks until the sum grows, reacquires; signal = broadcast. One poller per node
+  and cond var, the rest sleep on a node-local futex. `ncl_stress --cond ring|pc`;
+  `--debug-cond 1|2` and emu `-U split --skip-meta-inv|wb` must FAIL (ctests `cond_detects_*`,
+  `emu_split_cond_detects_*`).
 - Phase 2a local handoff: `NCL_MODE_LOCAL` (`-M local`, cap `-K`), for all variants; see
   `docs/local_handoff.md`. `--keep` (design §3.6, 2a only, not with g1/g2 or the servers): a
   release without a local waiter keeps the global lock; a per-node sweeper releases it when
@@ -246,8 +253,10 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   `--map rr`, pinned unless `--nopin`. Normal/adaptive mutexes map by address to locks
   (pool `-l`); recursive/errorcheck/robust/pshared stay real. Each held lock needs its own
   submutex queue node (`ncl_acquire_q`). trylock fails only on the node's submutex
-  (`ncl_try_acquire_q`; then waits for other nodes). Cond vars: LiTL's aux-mutex scheme
-  (sleep in the kernel). **Lock cost only:** lock state follows the non-coherent rules,
+  (`ncl_try_acquire_q`; then waits for other nodes). Cond vars: ours (`--cond ncl`, default,
+  pool `--conds` 1024, design §3.7); `--cond litl`: LiTL's aux-mutex scheme (sleep in the
+  kernel; correct only within one host; sweep variant `react+litl`). SPLASH-2x barriers are
+  mutex + cond var; `pthread_barrier_*` stays real. **Lock cost only:** lock state follows the non-coherent rules,
   program data is coherent and not maintained. `NCL_IP_EXE=name` keeps it inactive in
   other executables (run scripts). Report on stderr (`--stats FILE`). Test program
   `ncl_ip_test`, ctests `ip_*`. `--real`: real mutexes with the same thread placement (the

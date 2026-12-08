@@ -202,6 +202,41 @@ access, no data invalidation: the data never left the node).
   two keeper stores per run that keeps; per poll of a waiting node, one keeper load per lock
   it waits for. Not model-checked.
 
+### 3.7 Condition variables (implemented 2026-12-08; not model-checked)
+
+A condition variable used with an NCL lock cannot rely on a futex or on atomics shared by
+the nodes. `include/ncl/cond.h`, `src/cond.c`:
+
+- **Shared state:** per condition variable, one scan-region line per node (`cfg.nconds`).
+  Node n's line holds a monotonic count of the wakeups node n issued. Only node n writes it
+  (threads of the node serialize through a node-local lock; one 8-byte store and writeback).
+  Nothing is ever reset, so no line has two writers and there is nothing to clear.
+- **Wait:** holding the lock, read all counts in one batch (the snapshot, as a sum); release
+  the lock; block until the sum exceeds the snapshot; reacquire. **Signal:** own count + 1,
+  with or without the lock.
+- **No lost wakeups:** the predicate changes under the lock, and the waiter snapshots under
+  the lock after seeing it false, so a signal following the change raises a count after the
+  snapshot. Counts only grow, so the sum passes the snapshot exactly when some count grew
+  after it (or concurrently: a spurious wakeup, which callers tolerate).
+- **Signal = broadcast:** every waiter sees the change (POSIX allows a signal to wake more
+  than one). A targeted signal (per-target grant counts and a per-node taken count, both
+  monotonic) is possible if the herd shows up in measurements.
+- **Node-local waiting:** per node and condition variable, the node's own count and the
+  highest sum of the other nodes' counts read so far (coherent node-local memory). One waiter
+  per node polls the other nodes' lines (a spin phase of 64 polls, then `--cond-poll` 5 us
+  sleeps); the others sleep on a node-local futex, woken when either value grows or the
+  polling role frees. A same-node signal wakes without the device.
+- **Checks:** `ncl_stress --cond ring|pc` (a token passed through all threads in order; a
+  bounded queue with producers on even and consumers on odd nodes). Must FAIL (hang, caught
+  by `--timeout`): `--debug-cond 1` (snapshot after the release, `--cond-delay` widens the
+  window), `--debug-cond 2` (signals stay on the node), and on emu `-U split
+  --skip-meta-inv|wb`.
+- **Interposer:** `pthread_cond_*` with a mapped mutex use these (`--cond ncl`, default;
+  pool `--conds`, 1024); `--cond litl` keeps LiTL's scheme (the kernel's condition variable,
+  correct only within one host). SPLASH-2x builds its barriers from a mutex and a condition
+  variable, so they are covered; `pthread_barrier_*` stays real (next: a barrier on the same
+  principle).
+
 ## 4. Global algorithms
 
 All operate on N node-indexed participants. Every shared variable lives in the uncached metadata region. Insert fences between a store and a later load whose order matters.
@@ -555,7 +590,7 @@ release the old mode's lock         # as usual
 - **Key-value store driven by YCSB.** This one is modifiable, so it provides precise dirty-range hints. *Implemented:* `ncl_kv` (`docs/kv.md`): records striped over L locks, static key index (no inserts: workloads A/B/C/F), uniform or scrambled-Zipfian keys, key-to-node affinity, per-lock algorithm map (`--algmap top:H`), precise or full data maintenance, open or closed loop, every read and the final state verified.
 - **Parameterized microbenchmark.**
 
-*Implemented (2026-12-03):* `interpose/ncl_interpose.c` (`libncl_interpose.so`, LD_PRELOAD; not model-checked). All nodes run in the program's one process; threads map to nodes in creation order, block by default; protected data is not maintained (**lock cost only**: the lock's own state follows the non-coherent rules, the program's data is coherent); trylock fails only when the node's submutex is taken (the base algorithms have no try path; PARSEC uses trylock only in spin loops); condition variables sleep in the kernel (aux real mutex per lock, LiTL's scheme). Interposition requirements: thread-to-slot mapping; protected-data writeback (interposition cannot scope it, so use full flush or uncached data for these apps and state which); `pthread_mutex_trylock` for every variant; condition-variable support; `pthread_create` interposition fix for glibc ≥ 2.34.
+*Implemented (2026-12-03):* `interpose/ncl_interpose.c` (`libncl_interpose.so`, LD_PRELOAD; not model-checked). All nodes run in the program's one process; threads map to nodes in creation order, block by default; protected data is not maintained (**lock cost only**: the lock's own state follows the non-coherent rules, the program's data is coherent); trylock fails only when the node's submutex is taken (the base algorithms have no try path; PARSEC uses trylock only in spin loops); condition variables sleep in the kernel (aux real mutex per lock, LiTL's scheme; since 2026-12-08 ours by default, §3.7, `--cond litl` keeps LiTL's). Interposition requirements: thread-to-slot mapping; protected-data writeback (interposition cannot scope it, so use full flush or uncached data for these apps and state which); `pthread_mutex_trylock` for every variant; condition-variable support; `pthread_create` interposition fix for glibc ≥ 2.34.
 
 ### 6.2 Microbenchmark axes
 

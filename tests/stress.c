@@ -29,6 +29,7 @@
 
 #include "../bench/harness.h"
 #include "ncl/lock.h"
+#include "ncl/cond.h"
 #include "ncl/cpus.h"
 
 struct lockdata {
@@ -46,12 +47,18 @@ static unsigned lamport_delay_ns = 0, mode_delay_ns = 0, bakery_delay_ns = 0, re
 static unsigned max_delay_ns = 200;
 static size_t stride;
 static uint64_t delay_cycles;
+/* --cond ring|pc: condition-variable modes on lock 0 (see cond_worker). */
+enum { COND_OFF, COND_RING, COND_PC };
+static int cond_mode = COND_OFF;
+static unsigned cond_delay_ns = 0;
+#define PC_SLOTS 8
 
 /* User lines [0..nlocks): occupant of each lock. */
 static ncl_line_t *occ_line(int l) { return ncl_user_line((size_t)l); }
 
 struct node_result {
     uint64_t acq, viol, cksum_err;
+    uint64_t psum, csum; /* --cond pc: sums of the values produced / consumed */
 };
 
 static struct lockdata *ld(int l) { return ncl_data_ptr((ncl_off_t)l * stride); }
@@ -89,19 +96,101 @@ struct worker {
     pthread_t tid;
     int node, idx;
     uint64_t acq, viol, cksum_err;
+    uint64_t psum, csum;
 };
+
+static uint64_t thread_seed(const struct worker *w)
+{
+    /* splitmix64-scrambled seed: raw seeds differing in a few bits give
+     * correlated xorshift streams. */
+    uint64_t rng = (((uint64_t)w->node << 32) | (uint64_t)w->idx) + 0x9e3779b97f4a7c15ull;
+    rng = (rng ^ (rng >> 30)) * 0xbf58476d1ce4e5b9ull;
+    rng = (rng ^ (rng >> 27)) * 0x94d049bb133111ebull;
+    return (rng ^ (rng >> 31)) | 1;
+}
+
+/* Occupancy check of lock l around a stretch of its critical section. */
+static void cs_enter(struct worker *w, int l, uint64_t tag)
+{
+    ncl_line_t *occ = occ_line(l);
+    if (ncl_uc_load(occ) != 0)
+        w->viol++;
+    ncl_uc_store(occ, tag);
+    ncl_fence();
+    struct lockdata *d = ld(l);
+    if (d->checksum != checksum(d))
+        w->cksum_err++;
+}
+
+static void cs_leave(struct worker *w, int l, uint64_t tag)
+{
+    ncl_line_t *occ = occ_line(l);
+    ncl_fence();
+    if (ncl_uc_load(occ) != tag)
+        w->viol++;
+    ncl_uc_store(occ, 0);
+    ncl_fence();
+}
+
+/* Wait on cond, leaving and re-entering the critical section of lock 0. */
+static void cs_wait(struct worker *w, struct ncl_thread *t, int cond, uint64_t tag)
+{
+    cs_leave(w, 0, tag);
+    ncl_cond_wait(t, cond, 0, NULL, NULL);
+    cs_enter(w, 0, tag);
+}
+
+/* --cond ring: a token passes through all P = N*T threads in order (lock 0's counter mod
+ * P names the holder); a thread waits on cond 0 until it is its turn, takes it and
+ * broadcasts. A lost wakeup stops the ring (caught by --timeout).
+ * --cond pc: a bounded queue (PC_SLOTS) under lock 0, cond 0 = not empty, cond 1 = not
+ * full; the threads of even nodes produce iters values each, those of odd nodes consume
+ * iters each (every wakeup crosses nodes); node 0 checks that the sums match. */
+static void cond_worker(struct worker *w, struct ncl_thread *t, uint64_t *rng, uint64_t tag)
+{
+    const uint64_t P = (uint64_t)nnodes * (uint64_t)nthreads;
+    const uint64_t g = tag - 1;
+    struct lockdata *d = ld(0);
+    for (long it = 0; it < iters; it++) {
+        ncl_acquire(t, 0);
+        cs_enter(w, 0, tag);
+        int wake;
+        if (cond_mode == COND_RING) {
+            while (d->counter % P != g)
+                cs_wait(w, t, 0, tag);
+            wake = 0;
+        } else if (w->node % 2 == 0) {
+            while (d->words[1] - d->words[0] == PC_SLOTS)
+                cs_wait(w, t, 1, tag);
+            uint64_t v = mix(tag, (uint64_t)it);
+            d->words[2 + d->words[1] % PC_SLOTS] = v;
+            d->words[1]++;
+            w->psum += v;
+            wake = 0;
+        } else {
+            while (d->words[1] == d->words[0])
+                cs_wait(w, t, 0, tag);
+            w->csum += d->words[2 + d->words[0] % PC_SLOTS];
+            d->words[0]++;
+            wake = 1;
+        }
+        rand_delay(rng);
+        d->counter++;
+        d->checksum = checksum(d);
+        cs_leave(w, 0, tag);
+        ncl_cond_signal(t, wake);
+        ncl_release(0, NULL, 0);
+        w->acq++;
+        rand_delay(rng);
+    }
+}
 
 static void *worker_main(void *arg)
 {
     struct worker *w = arg;
     struct ncl_thread t;
     ncl_thread_init(&t, w->idx);
-    /* splitmix64-scrambled seed: raw seeds differing in a few bits give
-     * correlated xorshift streams. */
-    uint64_t rng = (((uint64_t)w->node << 32) | (uint64_t)w->idx) + 0x9e3779b97f4a7c15ull;
-    rng = (rng ^ (rng >> 30)) * 0xbf58476d1ce4e5b9ull;
-    rng = (rng ^ (rng >> 27)) * 0x94d049bb133111ebull;
-    rng = (rng ^ (rng >> 31)) | 1;
+    uint64_t rng = thread_seed(w);
     uint64_t tag = (uint64_t)w->node * (uint64_t)nthreads + (uint64_t)w->idx + 1;
 
     if (pin) {
@@ -110,6 +199,10 @@ static void *worker_main(void *arg)
 
     harness_wait_start();
 
+    if (cond_mode) {
+        cond_worker(w, &t, &rng, tag);
+        return NULL;
+    }
     for (long it = 0; it < iters; it++) {
         int l = (int)(xorshift(&rng) % (uint64_t)nlocks);
         ncl_acquire(&t, l);
@@ -160,12 +253,14 @@ static int node_main(int node)
         pthread_create(&ws[i].tid, NULL, worker_main, &ws[i]);
     }
     harness_start();
-    uint64_t acq = 0, viol = 0, ck = 0;
+    uint64_t acq = 0, viol = 0, ck = 0, psum = 0, csum = 0;
     for (int i = 0; i < nthreads; i++) {
         pthread_join(ws[i].tid, NULL);
         acq += ws[i].acq;
         viol += ws[i].viol;
         ck += ws[i].cksum_err;
+        psum += ws[i].psum;
+        csum += ws[i].csum;
     }
     ncl_node_detach(); /* all nodes done; servers stopped */
     struct ncl_node_stats st;
@@ -232,9 +327,16 @@ static int node_main(int node)
     if (st.srv.msgs)
         printf(" srv_msgs=%lu srv_errors=%lu top_acq=%lu", (unsigned long)st.srv.msgs,
                (unsigned long)st.srv.errors, (unsigned long)st.srv.top_acquires);
+    if (cond_mode) {
+        struct ncl_cond_stats cs;
+        ncl_cond_stats(&cs);
+        printf(" cond_waits=%lu cond_signals=%lu cond_polls=%lu cond_poll_news=%lu cond_sleeps=%lu",
+               (unsigned long)cs.waits, (unsigned long)cs.signals, (unsigned long)cs.polls,
+               (unsigned long)cs.poll_news, (unsigned long)cs.sleeps);
+    }
     printf("\n");
     fflush(stdout);
-    struct node_result res = {acq, viol, ck};
+    struct node_result res = {acq, viol, ck, psum, csum};
     harness_put_result(&res); /* after printing: node 0 prints the total last */
     free(ws);
     return 0;
@@ -340,6 +442,14 @@ static void usage(const char *argv0)
             "                8 = read hot_mode before C-top's flag and turn, 16 = clear\n"
             "                hot_mode without reading the slots\n"
             "  --hot-delay NS  DEBUG: spin in the --debug-hot windows\n"
+            "  --cond ring|pc  condition variables on lock 0 (ncl/cond.h): ring = a token\n"
+            "                passes through all threads in order (wait for your turn, broadcast);\n"
+            "                pc = bounded queue, even nodes produce, odd nodes consume (N even)\n"
+            "  --cond-poll US  polling waiter: sleep between polls after the spin phase (5)\n"
+            "  --debug-cond BITS  cond, UNSAFE (must FAIL: hang, caught by --timeout): 1 =\n"
+            "                snapshot after the release, 2 = signals stay on the node\n"
+            "  --cond-delay NS  DEBUG: spin between a waiter's snapshot and its release\n"
+            "                (with --debug-cond 1: between the release and the snapshot)\n"
             "  --mix-algs    per-lock algorithms: even locks lamport, odd locks tournament\n"
             "  --grant-delay NS  DEBUG: 2b releaser spins between its owner and grant stores\n"
             "  --reset-delay NS  DEBUG: (d) spin after the reset check's door read and after its scan\n"
@@ -415,6 +525,10 @@ int main(int argc, char **argv)
         {"keep-holder", required_argument, 0, 54},
         {"keep-pin", required_argument, 0, 55},
         {"keep-wait", required_argument, 0, 56},
+        {"cond", required_argument, 0, 60},
+        {"cond-poll", required_argument, 0, 61},
+        {"debug-cond", required_argument, 0, 62},
+        {"cond-delay", required_argument, 0, 63},
         {"help", no_argument, 0, 'h'},
         HARNESS_LONGOPTS,
         {0, 0, 0, 0},
@@ -522,6 +636,14 @@ int main(int argc, char **argv)
         case 54: if (ncl_keep_opt("holder", optarg) < 0) return 2; break;
         case 55: if (ncl_keep_opt("pin", optarg) < 0) return 2; break;
         case 56: if (ncl_keep_opt("wait", optarg) < 0) return 2; break;
+        case 60:
+            if (!strcmp(optarg, "ring")) cond_mode = COND_RING;
+            else if (!strcmp(optarg, "pc")) cond_mode = COND_PC;
+            else { fprintf(stderr, "--cond: ring|pc\n"); return 2; }
+            break;
+        case 61: if (ncl_cond_opt("poll", optarg) < 0) return 2; break;
+        case 62: if (ncl_cond_opt("debug", optarg) < 0) return 2; break;
+        case 63: cond_delay_ns = (unsigned)atoi(optarg); break;
 
         case 19:
             if (!strcmp(optarg, "all")) ncl_bakery_poll_all = 1;
@@ -580,6 +702,19 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 2;
     }
+    if (cond_mode) {
+        if (precise) {
+            fprintf(stderr, "--cond: not with -H (a wait writes back the lock's whole range)\n");
+            return 2;
+        }
+        if (cond_mode == COND_PC && nnodes % 2) {
+            fprintf(stderr, "--cond pc: N must be even (as many producers as consumers)\n");
+            return 2;
+        }
+        if (nwords < 2 + PC_SLOTS)
+            nwords = 2 + PC_SLOTS;
+        cfg.nconds = 2;
+    }
 
     stride = (sizeof(struct lockdata) + (size_t)nwords * sizeof(uint64_t) + NCL_CACHELINE - 1) &
              ~(size_t)(NCL_CACHELINE - 1);
@@ -636,6 +771,7 @@ int main(int argc, char **argv)
     ncl_debug_mode_delay = ncl_ns_to_cycles(mode_delay_ns);
     ncl_debug_bakery_delay = ncl_ns_to_cycles(bakery_delay_ns);
     ncl_debug_retain_delay = ncl_ns_to_cycles(retain_delay_ns);
+    ncl_debug_cond_delay = ncl_ns_to_cycles(cond_delay_ns);
 
     int rc = node_main(harness.node);
     if (rc || harness.node != 0) {
@@ -645,13 +781,15 @@ int main(int argc, char **argv)
 
     /* Node 0: gather the per-node results (all nodes are past ncl_node_detach,
      * so no more acquisitions) and check the final data. */
-    uint64_t acq = 0, viol = 0, ck = 0, sum = 0, final_ck_bad = 0;
+    uint64_t acq = 0, viol = 0, ck = 0, sum = 0, final_ck_bad = 0, psum = 0, csum = 0;
     for (int n = 0; n < nnodes; n++) {
         struct node_result r;
         harness_get_result(n, &r);
         acq += r.acq;
         viol += r.viol;
         ck += r.cksum_err;
+        psum += r.psum;
+        csum += r.csum;
     }
     for (int l = 0; l < nlocks; l++) {
         struct lockdata *d = ld(l);
@@ -661,7 +799,11 @@ int main(int argc, char **argv)
             final_ck_bad++;
     }
     uint64_t expect = (uint64_t)nnodes * (uint64_t)nthreads * (uint64_t)iters;
-    int ok = viol == 0 && ck == 0 && final_ck_bad == 0 && sum == expect && acq == expect;
+    int ok = viol == 0 && ck == 0 && final_ck_bad == 0 && sum == expect && acq == expect &&
+             psum == csum;
+    if (cond_mode == COND_PC)
+        printf("pc: produced_sum=%016lx consumed_sum=%016lx%s\n", (unsigned long)psum,
+               (unsigned long)csum, psum == csum ? "" : " MISMATCH");
     printf("total: expected=%lu acquired=%lu counter_sum=%lu mutex_violations=%lu "
            "checksum_errors=%lu final_bad_checksums=%lu -> %s\n",
            (unsigned long)expect, (unsigned long)acq, (unsigned long)sum, (unsigned long)viol,

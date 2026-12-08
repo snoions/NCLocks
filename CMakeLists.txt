@@ -24,7 +24,7 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_library(ncl STATIC src/mem.c src/data.c src/base.c src/lock.c src/server.c src/cpus.c)
+add_library(ncl STATIC src/mem.c src/data.c src/base.c src/lock.c src/cond.c src/server.c src/cpus.c)
 target_include_directories(ncl PUBLIC include)
 target_compile_definitions(ncl PUBLIC
   NCL_MAX_NODES=${NCL_MAX_NODES} NCL_MAX_PARTICIPANTS=${NCL_MAX_PARTICIPANTS})
@@ -37,7 +37,7 @@ endif()
 # unmodified pthread programs (SPLASH-2x / PARSEC) on our locks, all nodes in one
 # process. Built from a position-independent copy of the library, whose symbols
 # stay hidden (only the pthread_* wrappers are exported).
-add_library(ncl_pic STATIC src/mem.c src/data.c src/base.c src/lock.c src/server.c src/cpus.c)
+add_library(ncl_pic STATIC src/mem.c src/data.c src/base.c src/lock.c src/cond.c src/server.c src/cpus.c)
 set_target_properties(ncl_pic PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 target_include_directories(ncl_pic PUBLIC include)
 target_compile_definitions(ncl_pic PUBLIC
@@ -102,6 +102,15 @@ foreach(alg lamport tournament bakery reactive)
   set_tests_properties(ip_cached-flush_check_${alg} PROPERTIES
     PASS_REGULAR_EXPRESSION "check=on(.|\n)*-> PASS" FAIL_REGULAR_EXPRESSION "VIOLATED")
 endforeach()
+# Condition variables: ours (default) in every test above; LiTL's scheme (--cond litl).
+add_test(NAME ip_cached-flush_cond_litl
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 4 -t 2 -l 512 --nopin --cond litl"
+          $<TARGET_FILE:ncl_ip_test> 8 20000 16 20000)
+set_tests_properties(ip_cached-flush_cond_litl PROPERTIES PASS_REGULAR_EXPRESSION "cond=litl(.|\n)*PASS|PASS(.|\n)*cond=litl")
+add_test(NAME ip_cached-flush_cond_pool_exhaustion
+  COMMAND ${IP_RUN} "NCL_OPTS=-a reactive -b cached-flush -M local -n 2 -l 512 --nopin --conds 1"
+          $<TARGET_FILE:ncl_ip_test> 4 1000 16 1000)
+set_tests_properties(ip_cached-flush_cond_pool_exhaustion PROPERTIES WILL_FAIL TRUE)
 set_tests_properties(ip_cached-flush_react_g2_local ip_cached-flush_n8_many_threads ip_uc_reactive_local
   PROPERTIES PASS_REGULAR_EXPRESSION "PASS")
 set_tests_properties(ip_uc_reactive_local PROPERTIES RESOURCE_LOCK ncl_uc_device
@@ -978,3 +987,37 @@ add_test(NAME stress_tournament_hot_probe_cached-flush_local
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a tournament --hot-probe -b cached-flush -n 8 -t 2 -l 2 -i 20000 -M local -K 4 --timeout 100)
 add_test(NAME bench_cached-flush_retain_active
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a tournament --retain --retain-probe 0 -b cached-flush -n 8 -t 2 --active 0,4 -s 0.3 -W 0.1 -P -C)
+
+# Condition variables (ncl/cond.h): a token ring and a producer-consumer queue across nodes.
+foreach(m ring pc)
+  foreach(be emu cached-flush uc)
+    add_test(NAME stress_cond_${m}_${be}
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --cond ${m} -a reactive -b ${be} -M local -n 4 -t 2 -i 3000 --timeout 100)
+    if(be STREQUAL "uc")
+      set_tests_properties(stress_cond_${m}_uc PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ncl_uc_device)
+    endif()
+  endforeach()
+  add_test(NAME stress_cond_${m}_emu_split
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --cond ${m} -a tournament -b emu -U split -M local -n 4 -t 2 -i 3000 --timeout 100)
+  add_test(NAME stress_cond_${m}_emu_keep
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --cond ${m} -a reactive --keep -b emu -M local -n 4 -t 3 -i 2000 --timeout 100)
+  add_test(NAME stress_cond_${m}_emu_lamport_phase1
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --cond ${m} -a lamport -b emu -n 2 -t 2 -i 3000 --timeout 100)
+  add_test(NAME stress_cond_${m}_emu_server
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --cond ${m} -a server -b emu -n 4 -t 2 -i 2000 --timeout 100)
+  # The delay alone (snapshot before the release) must pass...
+  add_test(NAME stress_cond_${m}_emu_delay
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --cond ${m} -a tournament -b emu -M local -n 4 -t 2 -i 2000 --cond-delay 20000 --timeout 100)
+  # ...and these must FAIL (a lost wakeup hangs the run; --timeout).
+  add_test(NAME cond_detects_snapshot_after_release_${m}
+    COMMAND ${NCL_DETECT} ${NCL_RUN} $<TARGET_FILE:ncl_stress> --cond ${m} -a tournament -b emu -M local -n 4 -t 2 -i 2000 --debug-cond 1 --cond-delay 20000 --timeout 15)
+  add_test(NAME cond_detects_node_local_signal_${m}
+    COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --cond ${m} -a tournament -b emu -M local -n 4 -t 2 -i 2000 --debug-cond 2 --timeout 15)
+  foreach(k inv wb)
+    add_test(NAME emu_split_cond_detects_missing_meta_${k}_${m}
+      COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_stress> --cond ${m} -a tournament -b emu -U split -M local -n 4 -t 2 -i 2000 --skip-meta-${k} --timeout 15)
+    set_tests_properties(emu_split_cond_detects_missing_meta_${k}_${m} PROPERTIES WILL_FAIL TRUE)
+  endforeach()
+  set_tests_properties(cond_detects_snapshot_after_release_${m} cond_detects_node_local_signal_${m}
+    PROPERTIES WILL_FAIL TRUE)
+endforeach()

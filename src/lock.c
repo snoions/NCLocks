@@ -27,6 +27,8 @@ struct ncl_hdr {
     ncl_off_t user_off;   /* meta offset of user lines */
     ncl_off_t descs_off;  /* meta offset of struct ncl_lock_desc[nlocks] */
     ncl_off_t done_off;   /* meta offset of per-node "done" lines (detach barrier) */
+    ncl_off_t conds_off;  /* scan offset of the condition variables' blocks (cond.c) */
+    uint64_t cond_stride; /* scan-region lines per condition variable */
     struct ncl_srv_layout srv; /* SERVER/FASTSRV queues and grant slots */
 };
 
@@ -389,13 +391,23 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
     size_t srv_sz = 0;
     size_t slocks_sz = scan_per_lock * NCL_CACHELINE * (size_t)c->nlocks;
     size_t srv_scan_sz = 0;
-    if (server && !(srv_sz = ncl_srv_layout(c, &srv, srv_off, slocks_sz, &srv_scan_sz)))
+    /* Condition variables (cond.c): one line per node each, single writer, in the scan
+     * region (read in batches); same stride rule as the lock blocks. */
+    size_t cond_stride = (size_t)c->nnodes;
+    if (!c->raw_layout && cond_stride % 8 == 0)
+        cond_stride += 2;
+    if (c->nconds < 0) {
+        fprintf(stderr, "ncl: nconds must be >= 0\n");
+        return -1;
+    }
+    size_t conds_sz = cond_stride * NCL_CACHELINE * (size_t)c->nconds;
+    if (server && !(srv_sz = ncl_srv_layout(c, &srv, srv_off, slocks_sz + conds_sz, &srv_scan_sz)))
         return -1;
 
     struct ncl_mem_cfg mc = {
         .backend = c->backend,
         .meta_size = srv_off + srv_sz,
-        .scan_size = slocks_sz + srv_scan_sz,
+        .scan_size = slocks_sz + conds_sz + srv_scan_sz,
         .meta_split = c->meta_split,
         .data_size = c->data_size,
         .base_addr = c->base_addr,
@@ -420,7 +432,8 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
             hdr->lines_per_lock != lines_per_lock || hdr->scan_per_lock != scan_per_lock ||
             hdr->cfg.nnodes != c->nnodes || hdr->cfg.nlocks != c->nlocks ||
             hdr->cfg.alg != c->alg || hdr->cfg.mode != c->mode ||
-            hdr->cfg.backend != c->backend || hdr->srv.grant_off != srv.grant_off) {
+            hdr->cfg.backend != c->backend || hdr->srv.grant_off != srv.grant_off ||
+            hdr->cfg.nconds != c->nconds || hdr->cond_stride != cond_stride) {
             fprintf(stderr, "ncl: %s was created with a different configuration (command "
                             "line); every node must be started with the creator's\n", path);
             goto bad;
@@ -446,6 +459,8 @@ static int sys_open(const struct ncl_sys_cfg *c, const char *path, int attach)
     hdr->locks_off = hdr_sz + descs_sz;
     hdr->user_off = hdr_sz + descs_sz + locks_sz;
     hdr->done_off = hdr->user_off + user_sz;
+    hdr->conds_off = slocks_sz;
+    hdr->cond_stride = cond_stride;
     hdr->srv = srv;
     {
         struct ncl_lock_desc *d = (struct ncl_lock_desc *)ncl_meta_ptr(hdr->descs_off);
@@ -1776,6 +1791,13 @@ int ncl_chain_window(void)
 }
 int ncl_participants(void) { return hdr ? hdr->participants : 0; }
 size_t ncl_lines_per_lock(void) { return hdr ? (size_t)hdr->lines_per_lock : 0; }
+
+ncl_line_t *ncl_cond_line(int cond, int node)
+{
+    if (cond < 0 || cond >= cfg.nconds || node < 0 || node >= cfg.nnodes)
+        abort();
+    return (ncl_line_t *)ncl_scan_ptr(hdr->conds_off) + (size_t)cond * hdr->cond_stride + node;
+}
 
 ncl_line_t *ncl_user_line(size_t i)
 {

@@ -19,10 +19,15 @@
  * What is measured: lock cost only. The lock's own state follows the
  * non-coherent rules (backend -b: uc, cached-flush); the program's data, which
  * an interposer cannot scope, is ordinary coherent memory and is not written
- * back or invalidated. Condition variables (LiTL's scheme): each of our locks
- * has a real "aux" mutex used only around cond wait/signal; a waiter takes it
- * before releasing our lock, a signaler takes it before signaling, so no wakeup
- * is lost; sleeping and waking go through the kernel (futex, coherent memory).
+ * back or invalidated. Condition variables waited on with one of our locks become
+ * ours (ncl/cond.h, --cond ncl, the default): per-node signal counts in the shared
+ * region, mapped by address at the first wait (pool --conds, default 1024); a signal
+ * wakes every waiter. --cond litl: LiTL's scheme, the real condition variable (futex,
+ * coherent memory: correct only within one host): each of our locks has a real "aux"
+ * mutex used only around cond wait/signal; a waiter takes it before releasing our
+ * lock, a signaler takes it before signaling, so no wakeup is lost. The address
+ * maps (mutexes, condition variables) are process memory, as all nodes share the
+ * process.
  * pthread_mutex_trylock fails only if the calling node's submutex is taken; it
  * then waits for other nodes like a lock (the base algorithms have no try path;
  * counted). pthread_mutex_timedlock ignores the timeout (counted). Barriers,
@@ -32,7 +37,7 @@
  * -K CAP, -n NODES, -t THREADS_PER_NODE (mapping), -l POOL (max mutexes, default
  * 16384), -B BACKOFF, -L DEV_LAT_NS, -U uniform|split, --react S, --retain,
  * --retain-check|poll|lease|max|probe ARG, --keep [--keep-poll|lease US, --keep-holder on|off,
- * --keep-pin sibling|none|cpus:LIST], --hot K, --hot-window|lease|admit ARG
+ * --keep-pin sibling|none|cpus:LIST], --cond ncl|litl, --conds C, --cond-poll US, --hot K, --hot-window|lease|admit ARG
  * (as in ncl_bench), --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
  * --nopin, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
  * --stats FILE (append the report there instead of stderr), --real
@@ -63,6 +68,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ncl/cond.h"
 #include "ncl/cpus.h"
 #include "ncl/lock.h"
 
@@ -122,6 +128,7 @@ static void fatal(const char *msg)
 static struct ncl_sys_cfg cfg;
 static int pool = 16384, map_T = 1, map_rr = 0, pin = 1, real_mode = 0, check = 0;
 static int reuse; /* --reuse-stats */
+static int cond_litl = 0, cond_pool = 1024; /* --cond ncl|litl, --conds C */
 static const char *stats_path;
 static _Atomic int ready;
 static double t_start, t_ready; /* constructor entry, end of setup (CLOCK_MONOTONIC s) */
@@ -194,6 +201,14 @@ static int parse_opts(const char *s)
         else if (!strcmp(o, "--reuse-stats")) reuse = 1;
         else if (!strcmp(o, "--check-plain")) check = 2;
         else if (!strcmp(o, "--stats")) { ARG(); stats_path = strdup(a); }
+        else if (!strcmp(o, "--cond")) {
+            ARG();
+            if (!strcmp(a, "litl")) cond_litl = 1;
+            else if (!strcmp(a, "ncl")) cond_litl = 0;
+            else return -1;
+        }
+        else if (!strcmp(o, "--conds")) { ARG(); cond_pool = atoi(a); }
+        else if (!strcmp(o, "--cond-poll")) { ARG(); if (ncl_cond_opt("poll", a) < 0) return -1; }
         else {
             fprintf(stderr, "ncl_interpose: unknown option %s\n", o);
             return -1;
@@ -201,8 +216,8 @@ static int parse_opts(const char *s)
 #undef ARG
     }
     free(buf);
-    if (cfg.nnodes < 1 || cfg.nnodes > NCL_MAX_NODES || map_T < 1 || pool < 1) {
-        fprintf(stderr, "ncl_interpose: -n 1..%d, -t >= 1, -l >= 1\n", NCL_MAX_NODES);
+    if (cfg.nnodes < 1 || cfg.nnodes > NCL_MAX_NODES || map_T < 1 || pool < 1 || cond_pool < 1) {
+        fprintf(stderr, "ncl_interpose: -n 1..%d, -t >= 1, -l >= 1, --conds >= 1\n", NCL_MAX_NODES);
         return -1;
     }
     if (cfg.mode != NCL_MODE_PHASE1 && cfg.mode != NCL_MODE_LOCAL) {
@@ -594,9 +609,13 @@ static pthread_mutex_t *aux; /* [pool], real mutexes */
 #define CMAP_SIZE (1u << CMAP_BITS)
 struct cent {
     _Atomic uintptr_t key;
-    _Atomic int idx; /* our lock + 1 last waited with, 0 = none */
+    _Atomic int idx;  /* litl: our lock + 1 last waited with, 0 = none */
+    _Atomic int ci;   /* ncl: our condition variable + 1 (0 = not yet), -1 = being assigned */
+    _Atomic int real; /* also waited on with a real mutex (signals go to both) */
 };
 static struct cent cmap[CMAP_SIZE];
+static _Atomic int ncond;
+static _Atomic uint64_t n_cond_timeouts;
 
 static struct cent *cond_entry(const pthread_cond_t *c, int create)
 {
@@ -618,14 +637,57 @@ static struct cent *cond_entry(const pthread_cond_t *c, int create)
     }
 }
 
+/* Our condition variable of entry e, assigned at its first wait. */
+static int cond_index(struct cent *e)
+{
+    int v = atomic_load_explicit(&e->ci, memory_order_acquire);
+    if (v > 0)
+        return v - 1;
+    int z = 0;
+    if (atomic_compare_exchange_strong(&e->ci, &z, -1)) {
+        const int i = atomic_fetch_add(&ncond, 1);
+        if (i >= cond_pool) {
+            fprintf(stderr, "ncl_interpose: more than %d condition variables: raise --conds\n", cond_pool);
+            fatal("condition variable pool exhausted");
+        }
+        atomic_store_explicit(&e->ci, i + 1, memory_order_release);
+        return i;
+    }
+    while ((v = atomic_load_explicit(&e->ci, memory_order_acquire)) <= 0)
+        ncl_cpu_relax();
+    return v - 1;
+}
+
 static int cond_wait_common(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abstime)
 {
     resolve();
     const int x = lock_of(m);
-    if (x < 0)
+    if (x < 0) {
+        struct cent *e = atomic_load(&ready) && !real_mode ? cond_entry(c, 1) : NULL;
+        if (e && !atomic_load_explicit(&e->real, memory_order_relaxed))
+            atomic_store(&e->real, 1);
         return abstime ? real_cond_timedwait(c, m, abstime) : real_cond_wait(c, m);
+    }
     atomic_fetch_add_explicit(&n_cond_waits, 1, memory_order_relaxed);
     struct tstate *s = me();
+    if (!cond_litl) {
+        /* Snapshot holding our lock, then release, wait, reacquire (ncl/cond.h). */
+        const int ci = cond_index(cond_entry(c, 1));
+        const uint64_t snap = ncl_cond_prepare(&s->t, ci);
+        check_leave(x, s->k);
+        ncl_release(x, NULL, 0);
+        q_put(s, x);
+        s->cond_lock = x;
+        int rc = ncl_cond_block(&s->t, ci, snap, abstime);
+        s->cond_lock = -1;
+        if (rc)
+            atomic_fetch_add_explicit(&n_cond_timeouts, 1, memory_order_relaxed);
+        s->wait_lock = x;
+        ncl_acquire_q(&s->t, x, q_take(s, x));
+        s->wait_lock = -1;
+        check_enter(x, s->k);
+        return rc;
+    }
     /* Before releasing our lock: a signaler that holds it after us finds the
      * association and takes aux, which we hold until we are waiting. */
     atomic_store_explicit(&cond_entry(c, 1)->idx, x + 1, memory_order_release);
@@ -655,6 +717,20 @@ static int cond_wake(pthread_cond_t *c, int all)
 {
     resolve();
     struct cent *e = cond_entry(c, 0);
+    if (!cond_litl) {
+        /* Waiters with our locks: their condition variable (assigned before their
+         * snapshot, so before they release the lock). Waiters with real mutexes: the
+         * real one. */
+        if (!e)
+            return all ? real_cond_broadcast(c) : real_cond_signal(c);
+        const int v = atomic_load_explicit(&e->ci, memory_order_acquire);
+        int rc = 0;
+        if (v > 0 || v < 0)
+            ncl_cond_signal(&me()->t, v > 0 ? v - 1 : cond_index(e));
+        if (atomic_load_explicit(&e->real, memory_order_relaxed) || v == 0)
+            rc = all ? real_cond_broadcast(c) : real_cond_signal(c);
+        return rc;
+    }
     const int x = e ? atomic_load_explicit(&e->idx, memory_order_acquire) - 1 : -1;
     if (x < 0)
         return all ? real_cond_broadcast(c) : real_cond_signal(c);
@@ -784,6 +860,7 @@ __attribute__((constructor)) static void ncl_ip_init(void)
     if ((!pin || map_rr) && ncl_keep_pin == 1)
         ncl_keep_pin = 0;
     cfg.nlocks = pool;
+    cfg.nconds = cond_litl ? 0 : cond_pool;
     cfg.data_size = NCL_CACHELINE; /* no protected data: lock cost only */
     if (ncl_sys_create(&cfg, NULL) < 0)
         fatal("cannot create the shared region");
@@ -823,11 +900,12 @@ __attribute__((constructor)) static void ncl_ip_init(void)
         ncl_react_describe(rb, sizeof rb);
     fprintf(stderr,
             "ncl_interpose: alg=%s react=%s backend=%s mode=%s nodes=%d map=%s/%d pool=%d "
-            "(%.1f MB of lock state) pin=%s%s; lock cost only (program data coherent)\n"
+            "(%.1f MB of lock state) cond=%s pin=%s%s; lock cost only (program data coherent)\n"
             "ncl_interpose: mem: %s\n",
             ncl_alg_name(cfg.alg), rb, ncl_backend_name(cfg.backend), ncl_mode_name(cfg.mode),
             cfg.nnodes, map_rr ? "rr" : "block", map_T, pool,
-            (double)ncl_lines_per_lock() * NCL_CACHELINE * pool / 1e6, pin ? ncl_cpus_describe() : "no",
+            (double)ncl_lines_per_lock() * NCL_CACHELINE * pool / 1e6, cond_litl ? "litl" : "ncl",
+            pin ? ncl_cpus_describe() : "no",
             check == 2 ? " check=plain" : check ? " check=on" : "",
             ncl_mem_describe());
     thread_register(atomic_fetch_add(&next_k, 1)); /* the main thread: k = 0 */
@@ -861,6 +939,16 @@ __attribute__((destructor)) static void ncl_ip_fini(void)
             (unsigned long long)n_try_ok, (unsigned long long)n_try_busy,
             (unsigned long long)n_timedlock, (unsigned long long)n_cond_waits,
             (unsigned long long)n_foreign_unlock);
+    if (!real_mode) {
+        struct ncl_cond_stats cs;
+        ncl_cond_stats(&cs);
+        fprintf(f, " cond=%s conds=%d cond_timeouts=%llu cond_signals=%llu cond_polls=%llu"
+                   " cond_poll_news=%llu cond_sleeps=%llu",
+                cond_litl ? "litl" : "ncl", atomic_load(&ncond),
+                (unsigned long long)n_cond_timeouts, (unsigned long long)cs.signals,
+                (unsigned long long)cs.polls, (unsigned long long)cs.poll_news,
+                (unsigned long long)cs.sleeps);
+    }
     if (cfg.alg == NCL_ALG_REACTIVE) {
         const uint64_t *m = st.base.react_mode_acqs, ra = m[0] + m[1] + m[2];
         if (ra)

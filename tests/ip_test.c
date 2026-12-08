@@ -10,6 +10,8 @@
  *   - condition variables: producers and consumers on a bounded queue (two
  *     conds, one mutex); every item must be consumed exactly once.
  *   - a recursive mutex (stays a real pthread mutex under the library).
+ *   - a timed wait nobody signals must time out (ETIMEDOUT, after the deadline), and
+ *     one broadcast must release every thread waiting at a gate.
  * Usage: ncl_ip_test [threads] [iters] [mutexes] [items]. Exit 0 = pass.
  */
 #define _GNU_SOURCE
@@ -18,6 +20,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sched.h>
+#include <time.h>
 
 #define MAXL 256
 #define W 8
@@ -150,6 +154,45 @@ static void *consumer(void *arg)
     return NULL;
 }
 
+/* Gate: threads wait until open, one broadcast opens it. */
+static pthread_mutex_t gm = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gc = PTHREAD_COND_INITIALIZER;
+static int gate_open, gate_waiting, gate_passed;
+
+static void *gate_waiter(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&gm);
+    gate_waiting++;
+    while (!gate_open)
+        pthread_cond_wait(&gc, &gm);
+    gate_passed++;
+    pthread_mutex_unlock(&gm);
+    return NULL;
+}
+
+/* 1 if a 20 ms timed wait without a signal returns ETIMEDOUT no earlier than the deadline. */
+static int timedwait_ok(void)
+{
+    static pthread_cond_t tc = PTHREAD_COND_INITIALIZER;
+    struct timespec dl, now;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_nsec += 20000000;
+    if (dl.tv_nsec >= 1000000000) {
+        dl.tv_sec++;
+        dl.tv_nsec -= 1000000000;
+    }
+    pthread_mutex_lock(&gm);
+    int rc;
+    do
+        rc = pthread_cond_timedwait(&tc, &gm, &dl);
+    while (rc == 0); /* spurious */
+    pthread_mutex_unlock(&gm);
+    clock_gettime(CLOCK_REALTIME, &now);
+    int late = now.tv_sec > dl.tv_sec || (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec);
+    return rc == ETIMEDOUT && late;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) nthreads = atoi(argv[1]);
@@ -187,6 +230,25 @@ int main(int argc, char **argv)
     for (int i = 0; i < nthreads; i++)
         pthread_join(th[i], NULL);
 
+    /* Broadcast: every gate waiter must pass after one broadcast. */
+    for (int i = 0; i < nthreads; i++)
+        pthread_create(&th[i], NULL, gate_waiter, NULL);
+    for (;;) {
+        pthread_mutex_lock(&gm);
+        int w = gate_waiting;
+        pthread_mutex_unlock(&gm);
+        if (w == nthreads)
+            break;
+        sched_yield();
+    }
+    pthread_mutex_lock(&gm);
+    gate_open = 1;
+    pthread_cond_broadcast(&gc);
+    pthread_mutex_unlock(&gm);
+    for (int i = 0; i < nthreads; i++)
+        pthread_join(th[i], NULL);
+    const int timed_ok = timedwait_ok();
+
     uint64_t counters = 0, bad = 0;
     for (int l = 0; l < nlocks; l++) {
         counters += g[l].counter;
@@ -194,11 +256,11 @@ int main(int argc, char **argv)
     }
     const long expect_sum = total * (total + 1) / 2; /* items 1..total */
     int ok = violations == 0 && bad == 0 && counters == enters_total && consumed_n == total &&
-             consumed_sum == expect_sum;
+             consumed_sum == expect_sum && gate_passed == nthreads && timed_ok;
     printf("ip_test: threads=%d iters=%ld mutexes=%d enters=%llu/%llu violations=%ld bad_checksums=%llu "
-           "consumed=%ld/%ld sum_ok=%d recursive=%llu -> %s\n",
+           "consumed=%ld/%ld sum_ok=%d recursive=%llu gate=%d/%d timedwait_ok=%d -> %s\n",
            nthreads, iters, nlocks, (unsigned long long)counters, (unsigned long long)enters_total, violations,
            (unsigned long long)bad, consumed_n, total, consumed_sum == expect_sum,
-           (unsigned long long)rcount, ok ? "PASS" : "FAIL");
+           (unsigned long long)rcount, gate_passed, nthreads, timed_ok, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

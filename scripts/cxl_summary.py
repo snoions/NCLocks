@@ -705,6 +705,8 @@ def app_variant(opts):
         alg += "+g1"
     if "--keep" in o:
         alg += "+keep"
+    if "--cond" in o and o[o.index("--cond") + 1] == "litl":
+        alg += "+litl"
     return alg
 
 

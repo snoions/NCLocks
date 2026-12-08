@@ -184,6 +184,8 @@ struct ncl_sys_cfg {
                                2 more lines */
     size_t data_size;       /* bytes of protected-data region */
     size_t user_meta_lines; /* extra uncached lines for applications/tests */
+    int nconds;             /* condition variables (ncl/cond.h): one scan-region line per
+                               node each */
     uint32_t dev_lat_ns;
     int mem_node;           /* NUMA node + 1 for the shared regions (meta, scan, data);
                                0 = default placement (or env NCL_MEM_NODE). uc: the
@@ -402,6 +404,9 @@ int ncl_participants(void);
 size_t ncl_lines_per_lock(void);
 /* SERVER in MODE_HANDOFF: effective chain window (succ[] lines per lock), else 0. */
 int ncl_chain_window(void);
+
+/* Condition variable cond's line of node (ncl/cond.h; written only by node). */
+ncl_line_t *ncl_cond_line(int cond, int node);
 
 /* Uncached lines reserved for the application (cfg.user_meta_lines). */
 ncl_line_t *ncl_user_line(size_t i);
