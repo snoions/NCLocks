@@ -177,7 +177,9 @@
 #              with APPS_MODES including phase1 their phase1 rows are skipped; react+litl:
 #              reactive with LiTL's condition variables, the kernel's, instead of ours;
 #              react+realbar: reactive with the real pthread barriers, for bodytrack and
-#              canneal) in APPS_MODES (default Phase 1 and 2a).
+#              canneal; react+maplock: reactive with mutexes mapped at their first lock,
+#              the mapping before 2026-12-08, instead of at pthread_mutex_init) in
+#              APPS_MODES (default Phase 1 and 2a).
 #              Lock cost only: the
 #              programs' data stays in coherent memory on the CPU node; lock state on
 #              MEMNODE. Needs PARSEC (default ../parsec/parsec-3.0 next to the repo) with the
@@ -197,6 +199,13 @@
 #              keep and kvkeep also run reactive + keep with each option set in KEEP_EXT
 #              (@ = space), e.g. "--keep-pin@none --keep-holder@on" (summary label
 #              react+keep[nopin], react+keep[holder])
+#   regress    the same microbenchmark and KV cells with the binaries under test (BENCH, KV;
+#              config suffix :new) and reference binaries (BENCH_REF, KV_REF, required, e.g.
+#              a worktree of the previous commit; suffix :ref), alternating per cell (order
+#              swapped every rep): robust's locks part at REG_NT ("8x3 16x3 32x2") x
+#              REG_LOCKS ("1 16 256") x Phase 1 / 2a x Lamport, tournament, reactive, flat
+#              bakery; KV 2a at REG_KV_NT ("16x3"), workload A, uniform and zipf 0.99, L = 64
+#              and 1024, --algmap top:16 and reactive.
 #   kvrobust   KV store, 2a, at ROB_KV_NT: workloads A and B x ROB_KV_KEYS x L = 64, 1024,
 #              for the Lamport map, the 16-hottest map, reactive (the default), the bakery,
 #              the 16-hottest map on g1+g2 and react+g2; open loop at KV_NT (Zipf 0.99, L=1024, KV_RATES)
@@ -1302,6 +1311,7 @@ apps() {
     react+keep) A+=("-a reactive --react $REACT_BEST --keep") ;;
     react+litl) A+=("-a reactive --react $REACT_BEST --cond litl") ;;
     react+realbar) A+=("-a reactive --react $REACT_BEST --barrier real") ;;
+    react+maplock) A+=("-a reactive --react $REACT_BEST --map-at lock") ;;
     tour+keep) A+=("-a tournament --keep") ;;
     bakery+keep) A+=("-a bakery --keep") ;;
     react+g2) A+=("-a reactive --react $REACT_BEST --retain --hot $ROB_K") ;;
@@ -1316,9 +1326,38 @@ apps() {
         app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) --real -n "$N" -t "$T"
         for m in $APPS_MODES; do for a in "${A[@]}"; do
           [ "$m" = phase1 ] && [[ "$a" == *--keep* ]] && continue
-          app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" $mapat ${CFG[$c]} $APPS_OPTS
+          local am=$mapat; [[ "$a" == *--map-at* ]] && am=
+          app_run "$csv" "$rep" "$c:$nt" "$app" $((N * T)) $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" $am ${CFG[$c]} $APPS_OPTS
         done; done
       done
+    done
+  done; done
+}
+
+regress() {
+  [ -x "${BENCH_REF:-}" ] || die "regress: set BENCH_REF to the reference ncl_bench"
+  [ -x "${KV_REF:-}" ] || die "regress: set KV_REF to the reference ncl_kv"
+  local csv=$OUT/regress.csv kcsv=$OUT/regress_kv.csv
+  header "$csv"
+  [ -s "$kcsv" ] || echo "rep,config,$("$KV" -H)" >"$kcsv"
+  local V=("-a lamport" "-a tournament" "-a reactive --react $REACT_BEST" "-a bakery")
+  local MODES=("-M phase1" "-M local -K 64")
+  local order m v l k w nt RUNBIN
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    order="new ref"; [ $((rep % 2)) = 0 ] && order="ref new"
+    for nt in ${REG_NT:-8x3 16x3 32x2}; do nt_split "$nt"; for l in ${REG_LOCKS:-1 16 256}; do
+      for m in "${MODES[@]}"; do for v in "${V[@]}"; do for w in $order; do
+        RUNBIN=$BENCH; [ "$w" = ref ] && RUNBIN=$BENCH_REF
+        run "$csv" "$rep" "$c:locks:$w" $v $m -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
+      done; done; done
+    done; done
+    for nt in ${REG_KV_NT:-16x3}; do N=${nt%x*}; T=${nt#*x}
+      for k in "-d uniform" "-z 0.99"; do for l in 64 1024; do
+        for v in "--algmap top:16" "-a reactive --react $REACT_BEST"; do for w in $order; do
+          RUNBIN=$KV; [ "$w" = ref ] && RUNBIN=$KV_REF
+          run "$kcsv" "$rep" "$c:$nt:$w" -w A $k -l "$l" $v ${CFG[$c]} -n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local
+        done; done
+      done; done
     done
   done; done
 }
@@ -1518,6 +1557,7 @@ for ph in $PHASES; do
     kvkeep) kvkeep ;;
     skew) skew ;;
     apps) apps ;;
+    regress) regress ;;
     domp1) domp1 ;;
     kvprobe) kvprobe ;;
     g2) g2 ;;
