@@ -2961,3 +2961,72 @@ fail as they must on real non-coherent memory: `--skip-inv` and `--skip-wb` (200
 end with counter_sum 1.6M of 6.4M and 2.0M / 3.7M checksum errors. The counter sum is exactly a
 quarter: each host saw only its own increments (coherent within a host, nothing across hosts
 without explicit maintenance).
+
+## The microbenchmark on four hosts against one (`robust`, 2026-12-09 04:56 and 05:31)
+
+`results/cxl_20261209_0456` (4 hosts, `NCL_HOSTS`, nodes split in blocks) and
+`results/cxl_20261209_0531` (the same cells with every node on g1), both on g1-g4's `/dev/dax0.0`
+(first 6 GB), cf + clwb, socket 0, 2 reps, build f1dae8c; compared with the single-host CXL server's
+`results/cxl_20261205_1856` (direct-attached expander, node 2). Throughput medians.
+
+**The pooled device is slower; crossing hosts adds little.** One host on the pool against the old
+server: 0.52-0.54 with one active node, 0.56-0.60 with 2-4 contenders, 0.54-0.75 with every node
+busy: about 1.9x the cost per lock access, from the device path alone (switch, pooled modules).
+Four hosts against one host on the same device: 1.00 for one active node and near2 / near4, 1.04-1.10
+for far2 / far4.
+
+**With every node busy, the algorithms split** (4 hosts / 1 host, 16-32 nodes):
+
+- The tournament (and tour+g2, react in tournament mode): 0.79-0.85 at 16x3 / 32x2 with 4-256 locks:
+  crossing hosts costs ~20% for the serial round trips; at 4x3 / 8x3 1.00-1.09.
+- The flat bakery and Lamport gain: bakery 1.05-1.41, Lamport 1.3-3.1 at 16-32 nodes. Both read
+  O(N) lines per acquisition (the bakery's batch, Lamport's slow-path scan). Not the module's
+  bandwidth: the region (first 6 GB) sits in one 128 GB module, whose bandwidth the SC26 study
+  measured as the same from one host or several. Possibly a per-host limit on misses in flight to
+  CXL memory; not measured.
+- Unexplained: with 4-8 nodes and one lock, Phase 1 is 1.1-1.6x faster across hosts for every variant.
+
+**Reactive's policy was tuned on the other device.** On the pool (one host or four) the flat bakery
+is the best fixed lock in more cells: 32x2 with 16-64 locks (one host: 5.8M against reactive's 4.1M;
+four hosts: 5.9M against 3.3M), 16x3 with 256 locks (8.1M / 8.5M against 6.9M / 5.7M for Lamport and
+reactive). The default uses the bakery mode only up to 16 nodes and leaves 16x3 L=256 in Lamport mode.
+Reactive against the best other variant (4 hosts): median 0.96-0.97 with every node busy, minimum
+0.56 (32x2, 64 locks); few contenders at 32x2 0.35-0.55 against react+g2, as on the old server
+(0.41-0.56).
+
+## The pooled device's access costs (`ncl_memconc --dev /dev/dax0.0`, g1, 2026-12-09)
+
+g1 alone, cached-flush + clwb, socket 0, region in `dax0.0`'s first 6 GB (one 128 GB CZ120 module
+behind the XConn switch). Aggregate Mops/s, against the old single-host server's expander
+("Device concurrency" above):
+
+| op | T=1 | T=8 | T=16 | T=32 | T=60 | old server |
+|---|---|---|---|---|---|---|
+| cf `load` (clflushopt, mfence, load) | 1.29 | 11.0 | 21.9 | 43.5 | 86.8 | (uc load 2.6 at T=1, 384 ns) |
+| `wb64` / cf `store` (full line + clwb) | 1.19 / 1.23 | 9.4 / 10.5 | 18.8 / 21.1 | 37.7 / 41.8 | 91 / 101 | 2.4 at T=1, 153-174 at T=60 |
+| cf `dekker` (store, fence, load other line) | 0.58 | 4.3 | 8.6 | 16.8 | 41.0 | |
+| cf `shload` (one line, every thread) | 1.46 | 2.96 | 2.84 | 3.93 | 4.22 | cf 2.0 / 2.8 |
+| `rdbatch` (64 lines in flight) | 28 | 215 | 313 | 401 | **411** (26 GB/s) | 40 / 307 / **374** / 275 / 263 |
+| `wbbatch` | 34 | 305 | 368 | 369 | **370** (24 GB/s) | 69 / **411** / 252 / 176 / 200 |
+
+- **One access costs about twice as much:** a cf load 776 ns and a full-line store + clwb
+  813-840 ns at T=1, against about 400 ns on the old expander; a Dekker step (store, fence, load
+  another line) 1.7 us. This is the ~0.52-0.6 throughput ratio of the `robust` comparison.
+- **Peak bandwidth is the same, but it holds under many threads:** reads 26 GB/s and writes 24 GB/s
+  (one module on a x8 link), flat from T=32 to 60, where the old expander fell by a third
+  (263M lines/s read, 176-200M write). At 32 nodes the flat bakery (one batch of N line reads per
+  acquisition) was limited by that drop on the old server; here it is not, which fits the
+  bakery winning more cells on the pool.
+- Same-line loads are still served one at a time (1.5-4.2M/s), so waiters keep polling their own
+  lines.
+
+## Keep on four hosts (`keep`, 2026-12-09 06:06)
+
+`results/cxl_20261209_0606`: four hosts, `dax0.0`, cf + clwb, 2a, 2 reps, build f1dae8c. Reactive +
+keep against reactive: **one active node with 2 us think 2.2-3.2x** (52-97% kept hits; single host
+1.9-2.1x), every node busy 0.85-1.04 (median 0.95: nothing kept, as on one host). **But with 2-4
+active nodes and 2 us think keep does not engage: 0-3% kept hits (single host 65-70%), 0.83-1.00**,
+also in near2, whose two nodes are on the same host. Want and lease revokes are ~0, so runs are not
+ended by requests; the backoff, a full kept set or idle runs are the remaining causes, which the
+CSV did not report. `ncl_bench` now reports `keep_keeps`, `keep_skips`, `keep_full`, `keep_forced`
+and `keep_idle` per acquisition; cause open.

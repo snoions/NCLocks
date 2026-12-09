@@ -100,6 +100,14 @@ the pairs only 8 GB blocks every 16 GB (GB 38-45, 54-61, ..., 502-509) line up; 
 ranges are shifted by +-120 / 128 / 240 ... GB, and on g3/g4 pairs of 8 GB blocks are the
 same memory (their GB 46-53 = their GB 54-61; g1/g2's GB 46-53 is not reachable from
 g3/g4): a different decoder / interleave setup on g3/g4, not something software fixes.
+The hosts are the SC26 study's machine (Du et al., H3 Falcon C5022, XConn XC50256, eight 128 GB
+CZ120 modules); its artifact (github.com/dupeiran001/cxl-shm-bench, `scripts/poolmap/Poolmap_sc_ae.sh`)
+programs the switch's pool map so that each host's 512 GB window is the same four modules,
+concatenated (not interleaved), identically on all four hosts. The CEDT and `dax0.0`'s physical
+range (`0x20_8000_0000-0xA0_7FFF_FFFF`) are identical on g2 and g3, so the switch is presumably
+running a different pool map now; re-applying the artifact's pool map (switch admin) should make
+all 512 GB shared. Their software interleave (`interleave_dax`) spreads pages over the modules; our
+region, in the first 6 GB, is in one module.
 Run with `NCL_DEVICE_LIMIT=0x180000000` (the library refuses a region past it) and the
 checks with `--len 0x180000000`.
 

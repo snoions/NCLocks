@@ -9,7 +9,9 @@
  * upper bound for the 8-byte uc ops, exact for the line ops).
  *
  * Usage: ncl_memconc -b uc|cached-flush|coherent [-T 1,2,4,...] [-o op,op,...]
- *                    [-s SECS] [-W WARMUP] [--mem-node N] [--wb clwb] [-C] [-H]
+ *                    [-s SECS] [-W WARMUP] [--mem-node N] [--wb clwb] [--dev PATH] [-C] [-H]
+ * --dev PATH: the region in PATH, e.g. a devdax device (/dev/daxX.Y; cached-flush or
+ * coherent, not uc; --mem-node must then be left out or equal the device's node).
  * One row per (op, T). Threads are pinned to the process's CPUs in order
  * (numactl --cpunodebind works; more threads than CPUs is refused).
  *
@@ -175,6 +177,7 @@ int main(int argc, char **argv)
     static struct option lo[] = {{"mem-node", required_argument, 0, 1001},
                                  {"cpus", required_argument, 0, 1002},
                                  {"wb", required_argument, 0, 1003},
+                                 {"dev", required_argument, 0, 1004},
                                  {0, 0, 0, 0}};
     int c;
     while ((c = getopt_long(argc, argv, "b:T:o:s:W:CH", lo, NULL)) != -1) {
@@ -195,6 +198,7 @@ int main(int argc, char **argv)
         case 'H': puts(HEADER); return 0;
         case 1001: mc.mem_node = atoi(optarg) + 1; break;
         case 1002: if (ncl_cpus_set(optarg) < 0) return 2; break;
+        case 1004: mc.path = optarg; break; /* e.g. a devdax device (cached-flush only) */
         case 1003:
             if (!strcmp(optarg, "clwb")) { if (ncl_wb_mode_set(NCL_WB_CLWB) < 0) return 2; }
             else if (strcmp(optarg, "clflushopt")) { fprintf(stderr, "--wb: clflushopt|clwb\n"); return 2; }
