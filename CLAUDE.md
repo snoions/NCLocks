@@ -116,7 +116,17 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   target node), not with uc. A shared range onlined as system RAM (NUMA node) on several
   hosts is not shared (each kernel allocates its own pages) and is unsafe. `NCL_RUN_ID`
   (fresh per launch) is in the fingerprint, so nodes never attach to a previous run's state
-  left in the device. Untested on a dax device so far.
+  left in the device. Several hosts (target: g1-g4 sharing `/dev/dax0.0`): `NCL_HOSTS` = the
+  other hosts' ssh destinations; `scripts/ncl_hosts.sh connect|sync|run|xhost|check`
+  (one ssh connection per host, password once); `ncl_run.sh` with `NCL_HOSTS` splits the
+  nodes into blocks per host (host 0 creates and runs node 0; the others via ssh,
+  `NCL_NODE_RANGE`; a failure anywhere stops all). `ncl_xhost` (`bench/xhost.c`): device
+  shared at the same offsets (`share`), cross-host store buffering (`sb`, `--weak` =
+  positive control), round trip (`pingpong`); run `check` before any lock result. ctests
+  `multihost_fake_*` fake the hosts on one (`scripts/fake_ssh.sh`). Untested on a dax
+  device and across hosts so far; the interposer still runs all nodes in one process.
+  On g1-g4 only `dax0.0`'s first 6 GB is the same memory on all four (`ncl_hosts.sh map`,
+  `ncl_xhost mark|find`): run with `NCL_DEVICE_LIMIT=0x180000000`, checks with `--len`.
 - `src/server.c`: lock servers (c) and fast-path server (e), Phase 1 (fixed home =
   hash % N). Message and reply bit layouts are in `src/server.h`. Nodes must call
   `ncl_node_detach()` (an all-nodes barrier) before servers stop. (d) and (e) are **not

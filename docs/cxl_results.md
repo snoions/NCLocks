@@ -2931,3 +2931,33 @@ without the first rep, which was disturbed for every variant (init 4.71 s, real 
 s against 1.82-1.93). The one consistent effect is fluidanimate (wrap), whose reps agree
 within 0.1%: 1.04 at 8x4 and 1.05 at 16x2 (+0.15-0.19 s), the cost of mapping its 6.9M
 `pthread_mutex_init` calls inside its run (~25 ns each; dev box ~40 ns).
+
+## Four hosts sharing one device: device checks (`ncl_hosts.sh map`, `check`, 2026-12-09)
+
+g1-g4 (2 x 86-core Xeon 6787P each, no SMT), `/dev/dax0.0` (512 GB devdax), clwb, on the first
+6 GB only (`--len 0x180000000`): beyond that the hosts do not see the same memory at the same
+offsets (`docs/cxl_host.md` "Several hosts"). `ncl_xhost` (`bench/xhost.c`), one process per host.
+
+- **share:** 16 spots x 4 hosts, every host sees every other host's 4 KB pattern: PASS.
+- **Store buffering across hosts (store, clwb, mfence, clflushopt, mfence, load, as cached-flush
+  does): no forbidden outcome in 1M rounds** (8.7 us per round), on all six pairs. Without the
+  fences (`--weak`, 200k rounds) every pair shows it: 1.9k-35k rounds where both hosts missed
+  each other's store, so the test races enough to catch it. The overlap is uneven: in 1M fenced
+  rounds the two hosts saw each other's store in 58% (0-2) and 49% (1-3) of rounds, but only
+  3-8% for the other pairs, where one host is mostly later. So x86's mfence after clwb waits until the
+  write is visible to the other hosts, as design.md §1 assumes (Open until now). This is a test
+  on this platform, not a proof.
+- **Round trip of a cross-host write (pingpong, 100k):** host 0 to host 1 median 2.57 us (p99
+  4.08), to hosts 2 and 3 3.87-3.90 us (p99 3.94-4.12); one-way about 1.3-1.9 us. Each poll is
+  clflushopt + mfence + load and each write clwb + mfence. The SC26 study on a similar 4-host
+  C5022 platform (Du et al., "Quantifying the Cost of Software-Managed Synchronization on
+  Multi-Host CXL Memory") measured 0.94 us one-way with clwb; not
+  yet known why g1-g2 is faster than g1 to g3/g4.
+
+**First lock run across the hosts (`ncl_stress`, 2026-12-09):** reactive, cached-flush + clwb,
+8 nodes x 4 threads (2 nodes per host), 4 locks, 1M iterations per thread: 32M acquisitions,
+no mutex violation, no checksum error (PASS; 99.9% in tournament mode). The negative controls
+fail as they must on real non-coherent memory: `--skip-inv` and `--skip-wb` (200k iterations)
+end with counter_sum 1.6M of 6.4M and 2.0M / 3.7M checksum errors. The counter sum is exactly a
+quarter: each host saw only its own increments (coherent within a host, nothing across hosts
+without explicit maintenance).

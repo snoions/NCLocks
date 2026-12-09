@@ -441,9 +441,15 @@ int ncl_mem_init(const struct ncl_mem_cfg *cfg)
     size_t meta_all = ncl_mem.meta_size + ncl_mem.scan_size;
     size_t dev_size = meta_all + ncl_mem.data_size;
     if (ncl_mem.dax) {
+        /* NCL_DEVICE_LIMIT: use at most the device's first BYTES (on a pool where only
+         * part of the device is the same memory on every host; docs/cxl_host.md). */
+        const char *lim_s = getenv("NCL_DEVICE_LIMIT");
+        long long lim = lim_s ? strtoll(lim_s, NULL, 0) : 0;
+        if (lim > 0 && lim < dax_size)
+            dax_size = lim;
         if ((long long)dev_size > dax_size) {
-            fprintf(stderr, "ncl: %s holds %lld bytes, the layout needs %zu\n", cfg->path,
-                    dax_size, dev_size);
+            fprintf(stderr, "ncl: %s: the layout needs %zu bytes, %s %lld\n", cfg->path,
+                    dev_size, lim > 0 ? "NCL_DEVICE_LIMIT allows" : "the device holds", dax_size);
             goto fail_fd;
         }
     } else if (attaching) {

@@ -229,6 +229,9 @@
 # env: OUT, BENCH, REPS (2), SECS (1), WARMUP (0.2), CS (200), BACKOFF (16),
 #      ALGS ("tournament lamport server"), GATE_ALGS ("server"; -M handoff),
 #      OPEN_ALGS (= ALGS),
+#      NCL_HOSTS, NCL_DEVICE (and NCL_DEVICE_LIMIT): run every cell over several hosts
+#      sharing a devdax device (scripts/ncl_run.sh; MEMNODE = the device's target node;
+#      only cached-flush configurations: uc is refused on a dax device),
 #      MEMNODE (2: CXL), CPUNODE (0: the socket the device hangs off),
 #      NT ("4x1 8x1 16x1 32x1 4x3 8x3 16x3"), OWN_NT ("4x1 8x1 16x1 32x1 16x3"),
 #      CFGS ("cf_clwb"; add uc_split_clwb for uc),
@@ -423,6 +426,18 @@ preflight() {
   [ -x "$BENCH" ] || die "$BENCH not built"
   local want o
   want=$(cat /sys/devices/system/node/node"$CPUNODE"/cpulist)
+  if [ -n "${NCL_HOSTS:-}" ]; then
+    # Several hosts on a shared devdax device (ncl_run.sh NCL_HOSTS, NCL_DEVICE): no uc
+    # there; check the region is the device and the hosts take part.
+    [ -n "${NCL_DEVICE:-}" ] || die "NCL_HOSTS needs NCL_DEVICE"
+    local nh=$(($(wc -w <<<"$NCL_HOSTS") + 1))
+    o=$("${NUMA[@]}" "$LAUNCH" "$BENCH" -a tournament -b cached-flush --wb "$WB" --mem-node "$MEMNODE" \
+        -n "$nh" -s 0.5 -W 0.1 2>&1) || die "multi-host preflight run failed: $o"
+    echo "$o" | grep -E '^(mem|cpus):'
+    echo "$o" | grep -q "mem_node=$MEMNODE(devdax)" || die "region is not on the dax device (node $MEMNODE)"
+    echo "preflight OK ($nh hosts, $NCL_DEVICE) -> $OUT"
+    return
+  fi
   o=$("${NUMA[@]}" "$LAUNCH" "$BENCH" -a tournament -b uc --mem-node "$MEMNODE" -n 2 -s 0.5 -W 0.1 2>&1) ||
     die "uc preflight run failed: $o"
   echo "$o" | grep -E '^(mem|cpus):'

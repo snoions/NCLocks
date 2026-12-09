@@ -86,33 +86,69 @@ correctness is still checked by `emu`.
 
 ## Several hosts sharing a CXL device
 
-Not run yet. The nodes are separate processes that share only the region, so they can
-run on different hosts; what changes is where the region lives and how the nodes start.
+The nodes are separate processes that share only the region, so they can run on
+different hosts; what changes is where the region lives and how the nodes start.
+Target so far: four hosts (g1-g4: 2 x 86-core Xeon 6787P, no SMT, clwb; Debian 13,
+kernel 7.0) sharing `/dev/dax0.0` (512 GB devdax, align 2 MB, attached to socket 0,
+`target_node` 2); no compiler there, so binaries are built elsewhere (glibc 2.31 build,
+runs on newer) and copied.
+
+**Only the first 6 GB of `dax0.0` is the same memory on all four hosts** (2026-12-09,
+`scripts/ncl_hosts.sh map`): every 2 MB of GB 0-5 holds every host's mark at the same
+offset. Beyond it, g1/g2 agree with each other everywhere and so do g3/g4, but between
+the pairs only 8 GB blocks every 16 GB (GB 38-45, 54-61, ..., 502-509) line up; other
+ranges are shifted by +-120 / 128 / 240 ... GB, and on g3/g4 pairs of 8 GB blocks are the
+same memory (their GB 46-53 = their GB 54-61; g1/g2's GB 46-53 is not reachable from
+g3/g4): a different decoder / interleave setup on g3/g4, not something software fixes.
+Run with `NCL_DEVICE_LIMIT=0x180000000` (the library refuses a region past it) and the
+checks with `--len 0x180000000`.
 
 - **The region must be devdax.** A shared range onlined as system RAM (a NUMA node) on
   each host is not shared memory: `mbind` on each host gets pages its own kernel chose,
   and both kernels hand out the same physical memory to their own users, corrupting each
-  other. Put the shared range in devdax mode (`daxctl reconfigure-device --mode=devdax
-  daxX.Y`, or online it on at most one host) and check that offset 0 is the same device
-  address on every host: write a pattern with clwb on one host, read it after clflush on
-  the other.
+  other.
 - **Library:** a character device as the region file is treated as devdax
   (`src/mem.c`): every region is rounded up to the device's `align` (sysfs; 2 MB by
   default: the mappings then use 2 MB pages, unlike the memfd's 4 KB), the creator zeroes
   and writes back the used part (the device keeps the last run's contents), there is no
   NUMA binding or page check (`--mem-node`, if given, must equal the device's
-  `target_node`), and the uc backend is refused (the kmod maps its own pool).
-- **Launch:** `NCL_DEVICE=/dev/daxX.Y scripts/ncl_run.sh ...` uses the device instead of
-  a /dev/shm file (flock'ed against overlapping experiments on this host only). Each
-  launch sets a fresh `NCL_RUN_ID`, which is part of the nodes' command-line fingerprint:
-  without it a node could attach to an identical previous run's header and start lines.
-  A two-host launcher (init on one host, then nodes `0..k-1` here and `k..N-1` over ssh
-  with the same `NCL_RUN_ID` and command line, killing the remote nodes on failure) is
-  not written yet. Node 0 reports; there is no shared clock (each node times from "go").
-- **Interposer:** `--dev PATH` puts its region on the device; all of its nodes are still
-  in one process (one host).
-- **Check first** (design.md §1, Open): the cross-host store-buffering litmus test (the
-  Dekker-style locks need a fence to wait until the other host can see the write), the
-  "No Clean Writebacks" bit, and the writeback granularity. `ncl_stress` across the hosts
-  then tests real non-coherence.
-
+  `target_node`; leave it out), `NCL_DEVICE_LIMIT=BYTES` caps the part of the device
+  the region may use, and the uc backend is refused (the kmod maps its own
+  pool). Attaching nodes invalidate the whole region before reading its header, so a
+  host's cached lines from an earlier run are never read.
+- **Connections:** `NCL_HOSTS="root@host2 root@host3 ..."` (the *other* hosts, in host
+  order; this one is host 0), then `scripts/ncl_hosts.sh connect` opens one ssh
+  connection per host (password once per host, kept 24 h); everything below reuses it.
+  `scripts/ncl_hosts.sh sync [DIR]` copies a directory (default: the current one) to the
+  same path on the others; `scripts/ncl_hosts.sh run CMD` runs a command on all;
+  `scripts/host_probe.sh` lists what a host has.
+- **Check the device first** (design.md §1, Open): `NCL_DEVICE=/dev/dax0.0
+  scripts/ncl_hosts.sh check` runs `ncl_xhost` (`bench/xhost.c`) on every host at once:
+  `share` (each host writes a 4 KB pattern at 16 offsets over the device, the others read
+  it: the same device address everywhere; overwrites those blocks), `sb` (store
+  buffering across hosts: store, clwb, mfence, invalidate, mfence, load, as cached-flush
+  does; both hosts of a pair missing each other's store is forbidden and FAILs),
+  `sb --weak` (no fences: 00 outcomes are expected, showing the test races), and
+  `pingpong` from host 0 to each other host (round-trip time of a cross-host write).
+  `scripts/ncl_hosts.sh map [--step B] [--len B]` finds which offsets each host shares
+  with which, ordered over ssh (no barrier through the device): each host marks every
+  step, then each reads all marks. `--len B` keeps the tests in the first B bytes.
+  The hosts meet through the device's last 64 MB (no network, no shared clock). Not
+  checked by anything here: the "No Clean Writebacks" bit and the writeback
+  granularity (no `cxl` device is visible on the hosts).
+- **Launch:** `NCL_DEVICE=/dev/dax0.0 NCL_HOSTS=... scripts/ncl_run.sh numactl
+  --cpunodebind=0 --membind=0 build/ncl_stress -b cached-flush --wb clwb -n 8 -t 4 ...`
+  splits the nodes into contiguous blocks, one per host. Host 0 creates the region and
+  runs the first block (node 0 reports); each other host runs its block through ssh with
+  `ncl_run.sh` (`NCL_NODE_RANGE`), the same command line and working directory, and the
+  same `NCL_RUN_ID` (part of the nodes' fingerprint: a node never attaches to an earlier
+  run's state). A node failing anywhere stops every node; a host whose connection drops
+  stops its own. Each host flocks the device against overlapping experiments started
+  there. Threads are pinned by node number, so on host k the first CPUs of the list stay
+  idle: N x T must fit the CPU list (86 cores on socket 0). Without SMT, keep's sweepers
+  go to CPUs no worker uses. `ncl_stress` across hosts is the first test against real
+  non-coherence. One-host stand-in: `NCL_SSH=scripts/fake_ssh.sh` (ctests
+  `multihost_fake_*`).
+- **Interposer:** `--dev PATH` puts its region on the device, but all of its nodes are
+  still in one process (one host): SPLASH-2x / PARSEC across hosts needs each host's
+  process to attach only its own nodes (not written yet).

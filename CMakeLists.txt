@@ -61,6 +61,7 @@ add_executable(ncl_memlat bench/memlat.c)
 target_link_libraries(ncl_memlat ncl)
 add_executable(ncl_memconc bench/memconc.c)
 target_link_libraries(ncl_memconc ncl)
+add_executable(ncl_xhost bench/xhost.c)
 add_executable(ncl_kv bench/kv.c bench/harness.c)
 target_link_libraries(ncl_kv ncl m)
 
@@ -138,6 +139,19 @@ set_tests_properties(ip_cached-flush_map_at_wrap_detects_nesting PROPERTIES
   PASS_REGULAR_EXPRESSION "which it already holds" TIMEOUT 60)
 set_tests_properties(ip_cached-flush_react_g2_local ip_cached-flush_n8_many_threads ip_uc_reactive_local
   PROPERTIES PASS_REGULAR_EXPRESSION "PASS")
+
+# Several hosts, faked on this one (scripts/fake_ssh.sh stands in for ssh): the launcher
+# splits the nodes over host 0 and three "hosts" sharing one device file; ncl_xhost's
+# cross-host checks run as four processes.
+set(FAKE_HOSTS env NCL_SSH=${CMAKE_SOURCE_DIR}/scripts/fake_ssh.sh "NCL_HOSTS=hA hB hC")
+add_test(NAME multihost_fake_emu_stress
+  COMMAND sh -c "f=$(mktemp /dev/shm/ncl.mh.XXXXXX) && NCL_DEVICE=$f NCL_DEVICE_NOLOCK=1 \"$@\"; s=$?; rm -f $f; exit $s"
+          sh ${FAKE_HOSTS} ${NCL_RUN} $<TARGET_FILE:ncl_stress> -a reactive -b emu -n 8 -t 2 -i 20000 --timeout 60)
+add_test(NAME multihost_fake_xhost_share_sb
+  COMMAND sh -c "f=$(mktemp /dev/shm/ncl.xh.XXXXXX) && truncate -s 256M $f && NCL_DEVICE=$f NCL_XHOST=$<TARGET_FILE:ncl_xhost> \"$@\" share --wb clflushopt && NCL_DEVICE=$f NCL_XHOST=$<TARGET_FILE:ncl_xhost> \"$@\" sb -i 20000 --wb clflushopt; s=$?; rm -f $f; exit $s"
+          sh ${FAKE_HOSTS} ${CMAKE_SOURCE_DIR}/scripts/ncl_hosts.sh xhost)
+set_tests_properties(multihost_fake_emu_stress multihost_fake_xhost_share_sb PROPERTIES
+  PASS_REGULAR_EXPRESSION "PASS" TIMEOUT 120)
 set_tests_properties(ip_uc_reactive_local PROPERTIES RESOURCE_LOCK ncl_uc_device
   SKIP_REGULAR_EXPRESSION "cannot open /dev/ncl_uc")
 # Block map: 17 threads (main, 8 workers, then 8 producers/consumers) with -t 2 on 4
