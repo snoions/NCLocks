@@ -412,7 +412,8 @@ run() {
     die "placement warning in: $* (see $ERR)"
   fi
   if [ $rc -ne 0 ] || [ -z "$o" ]; then
-    { echo "FAILED rc=$rc: $*"; cat "$e"; } >>"$ERR"
+    # stdout too: a KV check failure is only in its CSV row (errors column)
+    { echo "FAILED rc=$rc: $*"; cat "$e"; [ -z "$o" ] || echo "stdout: $o"; } >>"$ERR"
   else
     echo "$rep,$cfg,$o" >>"$csv"
   fi

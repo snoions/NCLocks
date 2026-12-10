@@ -782,6 +782,10 @@ static void *sweeper_main(void *arg)
 /* Poll 1 us (CXL apps 2026-12-06 09:41: at 5 us raytrace ran 1.5x slower with keep; local
  * acquisitions piled up while a requester waited, so the backoff never engaged). */
 int ncl_keep_poll_us = 1, ncl_keep_lease_us = 200, ncl_debug_keep = 0;
+/* --keep-min-hits: a run ended by a request with fewer hits doubles the lock's backoff
+ * (8; 0 = never back off). Pooled C5022 device, 2026-12-09: two busy nodes at 16x3 end
+ * their runs after ~7 hits, so the backoff keeps keep off (on one host and on four). */
+int ncl_keep_min_hits = 8;
 /* Sweeper pinning (CXL 2026-12-07 09:57: with unpinned sweepers a run ended when its
  * node's sweeper happened to run; node fairness 0.21 at 32x2, one lock; dev box 8x1, one
  * lock, sweeper never sleeping: 0.45 unpinned, 0.98 pinned). The holder check is off by
@@ -856,6 +860,7 @@ int ncl_keep_opt(const char *opt, const char *arg)
     if (!strcmp(opt, "poll")) ncl_keep_poll_us = (int)v;
     else if (!strcmp(opt, "lease")) ncl_keep_lease_us = (int)v;
     else if (!strcmp(opt, "debug")) ncl_debug_keep = (int)v;
+    else if (!strcmp(opt, "min-hits")) ncl_keep_min_hits = (int)v;
     else return -1;
     return 0;
 }
@@ -871,10 +876,13 @@ const char *ncl_keep_describe(char *buf, size_t n)
         snprintf(poll, sizeof poll, "off");
     else
         snprintf(poll, sizeof poll, "%d", ncl_keep_poll_us);
-    snprintf(buf, n, "poll%s/lease%d/%s/%s%s", poll, ncl_keep_lease_us,
+    char minhits[24] = ""; /* only when not the default, so older CSVs still match */
+    if (ncl_keep_min_hits != 8)
+        snprintf(minhits, sizeof minhits, "/minhits%d", ncl_keep_min_hits);
+    snprintf(buf, n, "poll%s/lease%d/%s/%s%s%s", poll, ncl_keep_lease_us,
              ncl_keep_holder ? "holder" : "noholder",
              ncl_keep_pin == 2 ? "cpus" : ncl_keep_pin ? "sibling" : "nopin",
-             ncl_keep_spin ? "/pause" : "");
+             ncl_keep_spin ? "/pause" : "", minhits);
     return buf;
 }
 
@@ -957,12 +965,11 @@ static int keep_insert(struct ncl_node_ctx *C, struct ncl_local_lock *L, int loc
 }
 
 /* How a run that kept ended. Backoff (the lock's releases not kept at this node): a run
- * ended by another node's request with fewer than KEEP_MIN_HITS acquisitions served
+ * ended by another node's request with fewer than ncl_keep_min_hits acquisitions served
  * doubles it (that node waited for our sweeper: dev box 2026-12-06, streamcluster 4x4
  * ran 4x slower with ~3 hits per run); a run with that many resets it; a lease end
  * leaves it (nobody waited). */
 enum { KEEP_END_OTHER, KEEP_END_WANT, KEEP_END_LEASE };
-#define KEEP_MIN_HITS 8
 #define KEEP_MAX_BO 14 /* backoff up to 16384 releases (1024: streamcluster 16x1 still
                           ~750 waited-for requests per run, one per pair per 1024) */
 
@@ -984,7 +991,7 @@ static void keep_end(struct ncl_node_ctx *C, struct ncl_local_lock *L, int why,
     L->kslot = -1;
     if (L->keep_hits == 0)
         NCL_STAT(st->keep_idle++);
-    if (L->keep_hits >= KEEP_MIN_HITS) {
+    if (L->keep_hits >= ncl_keep_min_hits) {
         L->keep_bo = 0;
     } else if (why == KEEP_END_WANT) {
         if (L->keep_bo < KEEP_MAX_BO)

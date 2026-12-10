@@ -123,10 +123,11 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   `NCL_NODE_RANGE`; a failure anywhere stops all). `ncl_xhost` (`bench/xhost.c`): device
   shared at the same offsets (`share`), cross-host store buffering (`sb`, `--weak` =
   positive control), round trip (`pingpong`); run `check` before any lock result. ctests
-  `multihost_fake_*` fake the hosts on one (`scripts/fake_ssh.sh`). Untested on a dax
-  device and across hosts so far; the interposer still runs all nodes in one process.
-  On g1-g4 only `dax0.0`'s first 6 GB is the same memory on all four (`ncl_hosts.sh map`,
-  `ncl_xhost mark|find`): run with `NCL_DEVICE_LIMIT=0x180000000`, checks with `--len`.
+  `multihost_fake_*` fake the hosts on one (`scripts/fake_ssh.sh`). Run on g1-g4
+  (stress, microbenchmark; `docs/cxl_results.md`); the interposer still runs all nodes in one
+  process, so applications do not span hosts.
+  On g1-g4 all 512 GB of `dax0.0` is the same memory on all four since 2026-12-10 (`ncl_hosts.sh
+  map`, `ncl_xhost mark|find`; before, only the first 6 GB: `NCL_DEVICE_LIMIT=0x180000000`).
 - `src/server.c`: lock servers (c) and fast-path server (e), Phase 1 (fixed home =
   hash % N). Message and reply bit layouts are in `src/server.h`. Nodes must call
   `ncl_node_detach()` (an all-nodes barrier) before servers stop. (d) and (e) are **not
@@ -194,7 +195,7 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   the workers fill socket 0's cores, so some sweepers share other nodes' cores);
   `--keep-holder on` (off by default) also ends a run when the releasing holder sees a request
   (removes keep's batching under contention); backoff per lock and node after runs ended by a
-  request with < 8 hits. `--debug-keep 1|2` must FAIL (ctests `keep_detects_*`). Interposer
+  request with < 8 hits (`--keep-min-hits K`, 0 = never; the `keep` CSV column adds `/minhitsK` when not 8). `--debug-keep 1|2` must FAIL (ctests `keep_detects_*`). Interposer
   report `keep_*`; `--reuse-stats` (interposer, measurement only) reports how often the
   previous holder was the same node. CSV columns (`ncl_bench`, `ncl_kv`) `keep`, `keep_hit_frac`,
   `keep_want_revokes_per_acq`, `keep_lease_revokes_per_acq`; sweep phases `keep` (robust's

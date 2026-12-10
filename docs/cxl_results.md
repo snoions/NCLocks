@@ -3030,3 +3030,83 @@ also in near2, whose two nodes are on the same host. Want and lease revokes are 
 ended by requests; the backoff, a full kept set or idle runs are the remaining causes, which the
 CSV did not report. `ncl_bench` now reports `keep_keeps`, `keep_skips`, `keep_full`, `keep_forced`
 and `keep_idle` per acquisition; cause open.
+
+**Cause: keep's backoff** (`keepdiag`, 2026-12-09, reactive 2a, 16x3, one lock, think 2 us, each
+cell on four hosts and on g1 alone, both on the pool). With two active nodes (near2 0,1; far2
+0,8) kept hits are 3-10% and backoff skips 0.28-0.32 per acquisition, i.e. nearly every global
+release; the kept set never fills (`keep_full` 0) and no run is idle. Runs end on the other
+node's request after 6.9-7.3 hits, just under the threshold of 8, so the backoff keeps doubling.
+Four hosts and g1 alone look the same: the cause is the device's cost per access, not crossing
+hosts. One active node: 90-92% hits, runs of 108-132 hits ended by the lease. `--keep-min-hits K`
+(default 8, 0 = never back off) makes the threshold a parameter; not measured yet.
+
+## Pool map changed: all 512 GB shared (2026-12-10)
+
+After the switch's pool map was changed, `scripts/ncl_hosts.sh map` finds every 2 MB of
+`dax0.0` at the same offset on all four hosts, and `check` passes over the whole device (sb: no
+forbidden outcome in 1M rounds on any of the 6 pairs; `--weak` 1.1k-46k per 200k);
+`ncl_stress` across the hosts (reactive 2a, 8x4, 6.4M acquisitions) passes without
+`NCL_DEVICE_LIMIT`. Round trips with the lines in the device's last 64 MB (module 20): g1-g2
+3.88 us, g1-g3 / g1-g4 2.36 us (in GB 0-5, module 5, 2026-12-09: 2.57 / ~3.9 us; cause not
+measured). Earlier results ran in GB 0-5, which was shared then too.
+
+## The KV store across four hosts: correctness (2026-12-10)
+
+`ncl_kv` (YCSB A, 2a, `-K 64`, 16x3 over g1-g4: 4 nodes per host, 64 locks, reactive, cf +
+clwb, 3 s): every read and the final state are verified against the updates.
+
+| run | read errors | bad final records | versions / updates | result |
+|---|---|---|---|---|
+| precise ranges (default) | 0 | 0 | 5.75M / 5.75M | PASS |
+| `--keep` | 0 | 0 | 5.53M / 5.53M | PASS |
+| `--full` | 0 | 0 | 1.33M / 1.33M | PASS |
+| `-F 0.9` (key affinity) | 0 | 0 | 9.33M / 9.33M | PASS |
+| `--debug skip-inv` | 42.6k | 0 | 1.76M / 6.59M | FAIL (expected) |
+| `--debug skip-wb` | 29.1k | 2159 | 2.34M / 5.86M | FAIL (expected) |
+
+The data layer's writeback and invalidate are what keep the records consistent across hosts on
+real non-coherent memory: without either, the hosts read stale records and lose updates. Not
+model-checked.
+
+## The KV store on four hosts against one (`kvkeep`, 2026-12-10 22:06 / 22:45)
+
+`results/cxl_20261210_2206_4h` (g1-g4, `NCL_HOSTS`: 4 / 8 nodes per host at 16x3 / 32x2) and
+`results/cxl_20261210_2245_g1` (every node on g1); both with the region on the pool (`dax0.0`,
+module 5), cf + clwb, 2a (`-K 64`), 2 reps, medians; kvrobust's cells (workloads A, B; uniform,
+Zipf 0.99, Zipf + affinity 0.9, the same with pairs of adjacent nodes sharing a partition; L =
+64, 1024; 16x3, 32x2) and open loop at 16x3. (A first g1 sweep, 22:16, inherited `NCL_HOSTS`
+and ran on four hosts: discarded.) One four-host run failed (exit 1, no message; the sweep's
+first cell; 10 reruns of the cell pass the KV check), most likely a launch failure; the sweep
+now logs a failed run's stdout.
+
+**Four hosts / g1 alone, closed loop (192 cells): geomean 0.95, median 0.86.**
+
+| variant | geomean | range |
+|---|---|---|
+| flat bakery | 1.00 | 0.88-1.09 |
+| bakery + keep | 1.02 | 0.81-1.21 |
+| reactive | 0.81 | 0.77-1.09 |
+| 16-hottest map | 0.81 | 0.77-1.29 |
+| reactive + keep | 0.91 | 0.75-2.82 |
+| Lamport map | 1.18 | 0.77-2.38 |
+
+- **The bakery does not care where its nodes are; the tournament loses ~19% across hosts**
+  (reactive and the 16-hottest map run mostly on it), as in the microbenchmark (0.79-0.85).
+- **Lamport gains under Zipf across hosts (2.2-2.4x at 32x2, 1.9x at 16x3 Zipf 1024)**: it
+  collapses on one host (0.41-0.47M at 32x2) more than on four (0.96-1.05M), as in the
+  microbenchmark (1.3-3.1x); cause not measured.
+- **Fairness (node min/max) drops across hosts:** median 0.85 against 0.95.
+- **Open loop (16x3, Zipf 1024):** four hosts saturate lower (reactive 4.5M against 5.6M;
+  16-hottest map 4.3M / 5.4M); at 4M the four-host p99 is already 3 ms (reactive; g1 92 us).
+- **Keep with key affinity:** reactive+keep / reactive 1.09-1.36 on four hosts, 1.19-1.25 on
+  g1 at 1024 locks but 0.31-0.93 at 64 locks (32x2 B: 2.89M against 8.14M on four hosts).
+  Hypothesis for 32x2: g1 has no SMT, so 64 workers leave 22 free CPUs for 32 sweepers and 10
+  run unpinned among spinning workers (`keep_sweeper_cpu`); 16x3 has CPUs enough (0.92-0.93),
+  so not the whole story. Not measured.
+
+**Best variant on four hosts (M ops/s):** the flat bakery at 16x3 for uniform keys and
+affinity (9.2-9.8M at L=1024, reactive 6.3-6.6M) and at 32x2 with 64 locks; reactive under
+Zipf without affinity (the bakery 0.65 of it); at 32x2 L=1024 the Lamport map with uniform keys
+or pairs (8.4-8.8M); bakery+keep with affinity at L=1024 (13.4-14.6M at 16x3, 11.0-11.5M at
+32x2). Reactive is 0.50-0.57 of the best at 32x2 L=64 (uniform, pairs) and 0.68 at 16x3 L=1024
+uniform: its policy (tuned on the single-host device) does not fit the pool.

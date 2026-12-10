@@ -93,23 +93,27 @@ kernel 7.0) sharing `/dev/dax0.0` (512 GB devdax, align 2 MB, attached to socket
 `target_node` 2); no compiler there, so binaries are built elsewhere (glibc 2.31 build,
 runs on newer) and copied.
 
-**Only the first 6 GB of `dax0.0` is the same memory on all four hosts** (2026-12-09,
-`scripts/ncl_hosts.sh map`): every 2 MB of GB 0-5 holds every host's mark at the same
-offset. Beyond it, g1/g2 agree with each other everywhere and so do g3/g4, but between
-the pairs only 8 GB blocks every 16 GB (GB 38-45, 54-61, ..., 502-509) line up; other
-ranges are shifted by +-120 / 128 / 240 ... GB, and on g3/g4 pairs of 8 GB blocks are the
-same memory (their GB 46-53 = their GB 54-61; g1/g2's GB 46-53 is not reachable from
-g3/g4): a different decoder / interleave setup on g3/g4, not something software fixes.
+**All 512 GB of `dax0.0` is the same memory on all four hosts** since the switch's pool map
+was changed (2026-12-10; `scripts/ncl_hosts.sh map` at 1 GB and at 2 MB steps over the whole
+device: every host's mark at the same offset everywhere; `check` over the whole device: PASS).
 The hosts are the SC26 study's machine (Du et al., H3 Falcon C5022, XConn XC50256, eight 128 GB
-CZ120 modules); its artifact (github.com/dupeiran001/cxl-shm-bench, `scripts/poolmap/Poolmap_sc_ae.sh`)
-programs the switch's pool map so that each host's 512 GB window is the same four modules,
-concatenated (not interleaved), identically on all four hosts. The CEDT and `dax0.0`'s physical
-range (`0x20_8000_0000-0xA0_7FFF_FFFF`) are identical on g2 and g3, so the switch is presumably
-running a different pool map now; re-applying the artifact's pool map (switch admin) should make
-all 512 GB shared. Their software interleave (`interleave_dax`) spreads pages over the modules; our
-region, in the first 6 GB, is in one module.
-Run with `NCL_DEVICE_LIMIT=0x180000000` (the library refuses a region past it) and the
-checks with `--len 0x180000000`.
+CZ120 modules). The switch's pool map (`xconn-control poolmap DSPORT SIZE_GB MODULE_OFFSET
+EPPORT HPA ENTRY`) now gives every host (endpoint ports 8-11) the same four modules, 5, 21, 4,
+20, concatenated at 0/128/256/384 GB of the window (HPA `0x20_8000_0000`, = `dax0.0` offset 0;
+the CEDT is the same on all hosts), as the study's artifact does
+(github.com/dupeiran001/cxl-shm-bench, `scripts/poolmap/Poolmap_sc_ae.sh`). Not interleaved:
+a region in one 128 GB range is in one module (ours, at the device's start: module 5); the
+study spreads pages over the modules in software (`interleave_dax`).
+
+Before (2026-12-09), g3/g4 had another map (each module's first 8 GB at 0/8/16/24 GB, the
+remaining 120 GB at 32/152/272/392 GB, and in practice 16 GB-periodic gaps and aliasing), so
+only GB 0-5 was the same memory on all four hosts. Every result up to then ran in GB 0-5
+(`NCL_DEVICE_LIMIT=0x180000000`, checks with `--len 0x180000000`), so it stands.
+
+**Round trip depends on where the line is** (`pingpong`, 2026-12-10): with the control window
+at the device's last 64 MB (module 20), g1-g2 3.88 us and g1-g3 / g1-g4 2.36 us; in GB 0-5
+(module 5, 2026-12-09) g1-g2 2.57 us and g1-g3 / g1-g4 ~3.9 us. Cause not measured (switch
+port and module placement); compare with `--len` (window at the end of the first BYTES).
 
 - **The region must be devdax.** A shared range onlined as system RAM (a NUMA node) on
   each host is not shared memory: `mbind` on each host gets pages its own kernel chose,

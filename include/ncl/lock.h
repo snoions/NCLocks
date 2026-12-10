@@ -308,7 +308,7 @@ int ncl_retain_opt(const char *opt, const char *arg);
  * sweeper releases a kept lock then). Defaults 1 and 200. ncl_debug_keep, UNSAFE: 1 = the
  * sweeper releases without the submutex, 2 = without the data writeback; both must FAIL
  * the stress test. */
-extern int ncl_keep_poll_us, ncl_keep_lease_us, ncl_debug_keep;
+extern int ncl_keep_poll_us, ncl_keep_lease_us, ncl_debug_keep, ncl_keep_min_hits;
 /* ncl_keep_holder (default 0): a release about to keep reads the lock's want line and
  * departs if another node asked, so a run ends at the first release after a request,
  * not when the sweeper sees it. ncl_keep_pin (default 1 = sibling): each node's sweeper
@@ -322,7 +322,8 @@ extern int ncl_keep_poll_us, ncl_keep_lease_us, ncl_debug_keep;
  * by spinning on pause instead of nanosleep. */
 extern int ncl_keep_holder, ncl_keep_pin, ncl_keep_pin_tpn, ncl_keep_spin;
 /* --keep-poll US|off, --keep-lease US, --keep-holder on|off, --keep-pin sibling|none|cpus:LIST, --keep-wait sleep|pause,
- * --debug-keep BITS. opt: "poll", "lease", "holder", "pin", "debug". 0 or -1 (message
+ * --keep-min-hits K, --debug-keep BITS. opt: "poll", "lease", "holder", "pin", "wait",
+ * "min-hits", "debug". 0 or -1 (message
  * printed). */
 int ncl_keep_opt(const char *opt, const char *arg);
 /* "poll1/lease200/holder/sibling" ("-" if !cfg.keep). */

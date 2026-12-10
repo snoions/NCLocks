@@ -508,6 +508,8 @@ static void usage(const char *argv0)
             "  --keep-holder on|off  the holder ends a run on another node's request (off)\n"
             "  --keep-pin sibling|none|cpus:LIST  sweeper next to a worker CPU (sibling; only with -p)\n"
             "  --keep-wait sleep|pause  sweeper between polls: nanosleep or pause spin (sleep)\n"
+            "  --keep-min-hits K  a run ended by a request with < K hits doubles the lock's\n"
+            "                     keep backoff (8; 0 = never back off)\n"
             "  --debug-keep BITS  keep, UNSAFE: 1 = sweeper releases without the submutex,\n"
             "                2 = without the data writeback\n"
             "  --hot-probe   -a tournament: also read hot_mode (never set) in the root's entry check\n"
@@ -605,6 +607,7 @@ int main(int argc, char **argv)
         {"keep-holder", required_argument, 0, 54},
         {"keep-pin", required_argument, 0, 55},
         {"keep-wait", required_argument, 0, 56},
+        {"keep-min-hits", required_argument, 0, 57},
         {"cond", required_argument, 0, 60},
         {"cond-poll", required_argument, 0, 61},
         {"debug-cond", required_argument, 0, 62},
@@ -718,6 +721,7 @@ int main(int argc, char **argv)
         case 54: if (ncl_keep_opt("holder", optarg) < 0) return 2; break;
         case 55: if (ncl_keep_opt("pin", optarg) < 0) return 2; break;
         case 56: if (ncl_keep_opt("wait", optarg) < 0) return 2; break;
+        case 57: if (ncl_keep_opt("min-hits", optarg) < 0) return 2; break;
         case 60:
             if (!strcmp(optarg, "ring")) cond_mode = COND_RING;
             else if (!strcmp(optarg, "pc")) cond_mode = COND_PC;

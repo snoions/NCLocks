@@ -573,6 +573,8 @@ static void usage(const char *argv0)
             "  --keep-pin sibling|none|cpus:LIST  sweeper on an SMT sibling of a worker CPU (sibling),\n"
             "                    unpinned, or node n's on LIST[n mod len]\n"
             "  --keep-wait sleep|pause  sweeper between polls: nanosleep or pause spin (sleep)\n"
+            "  --keep-min-hits K  a run ended by a request with < K hits doubles the lock's\n"
+            "                     keep backoff (8; 0 = never back off)\n"
             "  --hot K       -a tournament --retain: hot-slot subtree with K slots (design.md\n"
             "                §4g g2): nodes whose g1 cap shows contenders meeting low claim a\n"
             "                slot and acquire through a K-leaf subtree under a new root R\n"
@@ -664,6 +666,7 @@ int main(int argc, char **argv)
         {"keep-holder", required_argument, 0, 1104},
         {"keep-pin", required_argument, 0, 1105},
         {"keep-wait", required_argument, 0, 1106},
+        {"keep-min-hits", required_argument, 0, 1107},
         {"wait", required_argument, 0, 1004},
         {"ho", required_argument, 0, 1005},
         {"help", no_argument, 0, 'h'},
@@ -763,6 +766,7 @@ int main(int argc, char **argv)
         case 1104: if (ncl_keep_opt("holder", optarg) < 0) return 2; break;
         case 1105: if (ncl_keep_opt("pin", optarg) < 0) return 2; break;
         case 1106: if (ncl_keep_opt("wait", optarg) < 0) return 2; break;
+        case 1107: if (ncl_keep_opt("min-hits", optarg) < 0) return 2; break;
         case 1023:
             skew = atof(optarg);
             if (!(skew > 0 && skew <= 1)) {

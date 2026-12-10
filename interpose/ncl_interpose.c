@@ -49,7 +49,7 @@
  * -K CAP, -n NODES, -t THREADS_PER_NODE (mapping), -l POOL (max mutexes, default
  * 16384), -B BACKOFF, -L DEV_LAT_NS, -U uniform|split, --react S, --retain,
  * --retain-check|poll|lease|max|probe ARG, --keep [--keep-poll|lease US, --keep-holder on|off,
- * --keep-pin sibling|none|cpus:LIST], --cond ncl|litl, --conds C, --cond-poll US,
+ * --keep-pin sibling|none|cpus:LIST, --keep-min-hits K], --cond ncl|litl, --conds C, --cond-poll US,
  * --barrier ncl|real, --barriers B, --map-at init|lock|wrap, --dev PATH (the shared region in
  * PATH, e.g. a devdax device, instead of an anonymous memfd), --map-dump FILE (measurement:
  * write "address lock" per locked mutex at exit; compare runs under setarch -R), --hot K, --hot-window|lease|admit ARG
