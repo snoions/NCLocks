@@ -83,6 +83,15 @@
 #   kvreact3   the same in the KV store (2a, REACT3_KV_NT, ROB_KV_KEYS, L = 64 and 1024,
 #              workload A) against the Lamport map, the 16-hottest map and the flat bakery;
 #              CSV column bakery_acq_frac
+#   poolreact  reactive's rule on the pooled multi-host device (g1-g4; run with NCL_HOSTS): the
+#              default (REACT_BEST) against the suffixes in POOL_RX on POOL_RX_BASE, with
+#              Lamport, the tournament and the flat bakery as references. Parts: locks
+#              (POOL_RX_NT x ROB_LOCKS, Phase 1 and 2a) and sub (one / near2 / far4 at
+#              POOL_RX_SUB_NT, think 0 and 2 us, 2a, one lock). CSV column react names the rule.
+#   kvpoolreact  the same in the KV store (2a, POOL_RX_KV_NT, ROB_KV_KEYS, L = 64 and 1024,
+#              workload A) against the Lamport map, the 16-hottest map, the flat bakery and
+#              bakery + keep; reactive + keep for each suffix in POOL_RX_KEEP; open loop at
+#              KV_NT, Zipf 0.99, L = 1024, POOL_RX_RATES
 #   bkhost     flat bakery vs bakery trees for multi-host targets (2a, -K 64), with the
 #              tournament and Lamport (and reactive in part open) as references. Part open
 #              (BKH_OPEN_NT x BKH_OPEN_LOCKS, Poisson at BKH_RATES, below the flat bakery's
@@ -243,7 +252,7 @@
 #      CONC_T ("1 2 4 8 16 24 32 48 60"), CONC_SECS (1), MEMCONC (build/ncl_memconc),
 #      RATES1 / RATES256 (open2b offered loads at L=1 / L=256), OPEN2B_N (16),
 #      BAKERY_NT ("4x3 8x3 16x2 16x3 32x2"), BAKERY_T1_NT ("16x1 32x1"),
-#      BAKERY_POLL_NT ("16x3 32x2"), REACT_BEST ("12:4:64+t128:75+b16+k16+l110+f8"), REACT3_BASE ("12:4:64+t128:75+b16"), BKTREE_K ("0 2 4 8"),
+#      BAKERY_POLL_NT ("16x3 32x2"), REACT_BEST ("12:4:64+t128:75+b16+k32+l110+f16"), REACT3_BASE ("12:4:64+t128:75+b16"), BKTREE_K ("0 2 4 8"),
 #      BKWAIT_K ("0 2 4"), BKH_OPEN_NT ("16x3 32x2"), BKH_OPEN_LOCKS ("64 256"),
 #      BKH_RATES ("500k 1000k 2000k 3000k"), BKH_OPEN_K ("0 4 8"), BKH_LAT_NT ("4x3 4x8 16x3"),
 #      BKH_LAT_LOCKS ("1 16 256"), BKH_LAT ("0 250 500 1000"), BKH_LAT_K ("0 2 4"), REACT3_KS ("+k +k+l +k+f +k+l+f"),
@@ -283,11 +292,22 @@ OPEN_T=${OPEN_T:-3}       # phase open: threads per node
 BAKERY_NT=${BAKERY_NT:-"4x3 8x3 16x2 16x3 32x2"} # phase bakery, part nt
 BAKERY_T1_NT=${BAKERY_T1_NT:-"16x1 32x1"}       # phase bakery, part t1
 BAKERY_POLL_NT=${BAKERY_POLL_NT:-"16x3 32x2"}   # phase bakery, parts poll_pred / poll_all
-REACT_BEST=${REACT_BEST:-12:4:64+t128:75+b16+k16+l110+f8}                # reactive threshold in bakery / kvbakery
+REACT_BEST=${REACT_BEST:-12:4:64+t128:75+b16+k32+l110+f16}                # reactive threshold in bakery / kvbakery
 BKTREE_K=${BKTREE_K:-"0 2 4 8"}                  # phases bktree / kvbktree: bakery arities (0 = flat)
 REACT3_BASE=${REACT3_BASE:-12:4:64+t128:75+b16}   # phases react3 / kvreact3: reactive without the bakery mode
 REACT3_KS=${REACT3_KS:-"+k +k+l +k+f +k+l+f"}    # phases react3 / kvreact3: bakery-mode suffixes
 REACT3_G2_KS=${REACT3_G2_KS:-"+k+l+f"}           # the same, with g2
+# Phases poolreact / kvpoolreact (pooled device, 2026-12-10 kvkeep: the bakery is best at
+# 16 nodes even at L=1024 and at 32 nodes with 64 locks, where +k16 keeps it out):
+# +k32 lets 32 nodes use the bakery mode, +f16 makes it the bottom mode up to 16 nodes,
+# +e8 re-probes the other mode. The first entry is the default's suffix.
+POOL_RX_BASE=${POOL_RX_BASE:-12:4:64+t128:75+b16}
+POOL_RX=${POOL_RX:-"+k16+l110+f8 +k32+l110+f8 +k16+l110+f16 +k32+l110+f16 +k32+l110+f16+e8"}
+POOL_RX_KEEP=${POOL_RX_KEEP:-"+k16+l110+f8 +k32+l110+f16"}
+POOL_RX_NT=${POOL_RX_NT:-"8x3 16x3 32x2"}
+POOL_RX_SUB_NT=${POOL_RX_SUB_NT:-"16x3 32x2"}
+POOL_RX_KV_NT=${POOL_RX_KV_NT:-"16x3 32x2"}
+POOL_RX_RATES=${POOL_RX_RATES:-"1000k 2000k 4000k"}
 REACT3_NT=${REACT3_NT:-"4x3 8x3 16x3"}           # phase react3 (+k is off above 16 nodes)
 REACT3_KV_NT=${REACT3_KV_NT:-"4x3 8x3 16x3"}     # phase kvreact3
 BKH_OPEN_NT=${BKH_OPEN_NT:-"16x3 32x2"}           # phase bkhost, part open
@@ -987,6 +1007,50 @@ kvreact3() {
   done; done
 }
 
+# Reactive's rule on the pooled device: the default against candidate suffixes (POOL_RX).
+poolreact() {
+  local csv=$OUT/poolreact.csv; header "$csv"
+  local MODES=("-M phase1" "-M local -K 64")
+  local V=("-a lamport" "-a tournament" "-a bakery") m v l k th set h q
+  for k in $POOL_RX; do V+=("-a reactive --react $POOL_RX_BASE$k"); done
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $POOL_RX_NT; do nt_split "$nt"; for l in $ROB_LOCKS; do
+      for m in "${MODES[@]}"; do for v in "${V[@]}"; do
+        run "$csv" "$rep" "$c:locks" $v $m -n "$N" -t "$T" -l "$l" ${CFG[$c]} "${COMMON[@]}"
+      done; done
+    done; done
+    for nt in $POOL_RX_SUB_NT; do nt_split "$nt"; h=$((N / 2)); q=$((N / 4))
+      for th in 0 2000; do
+        for set in "one:0" "near2:0,1" "far4:0,$q,$h,$((h + q))"; do for v in "${V[@]}"; do
+          run "$csv" "$rep" "$c:${set%%:*}" $v -M local -K 64 -n "$N" -t "$T" -l 1 -T "$th" --active "${set#*:}" ${CFG[$c]} "${COMMON[@]}"
+        done; done
+      done
+    done
+  done; done
+}
+
+kvpoolreact() {
+  [ -x "$KV" ] || die "$KV not built"
+  local csv=$OUT/kvpoolreact.csv
+  [ -s "$csv" ] || echo "rep,config,$("$KV" -H)" >"$csv"
+  local RUNBIN=$KV N T c nt v m l k r
+  local VM=("--algmap@top:0" "--algmap@top:16" "-a@bakery" "-a@bakery@--keep") VO=("--algmap@top:16")
+  for k in $POOL_RX; do VM+=("-a@reactive@--react@$POOL_RX_BASE$k"); VO+=("-a@reactive@--react@$POOL_RX_BASE$k"); done
+  for k in $POOL_RX_KEEP; do VM+=("-a@reactive@--react@$POOL_RX_BASE$k@--keep"); done
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $POOL_RX_KV_NT; do N=${nt%x*}; T=${nt#*x}
+      local KC=(-n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local)
+      for v in $ROB_KV_KEYS; do for l in 64 1024; do for m in "${VM[@]}"; do
+        run "$csv" "$rep" "$c:$nt" ${v//@/ } -l "$l" ${m//@/ } ${CFG[$c]} "${KC[@]}"
+      done; done; done
+    done
+    N=${KV_NT%x*}; T=${KV_NT#*x}
+    for r in $POOL_RX_RATES; do for m in "${VO[@]}"; do
+      run "$csv" "$rep" "$c:open" -z 0.99 -l 1024 ${m//@/ } -r "$r" -n "$N" -t "$T" -s "$SECS" -W "$WARMUP" -C -M local ${CFG[$c]}
+    done; done
+  done; done
+}
+
 # Multi-host bakery questions (docs/cxl_results.md, "k-ary bakery tree"): the flat
 # bakery's losses at 16-32 nodes were the device's read-bandwidth ceiling. Part open
 # checks its latency below that ceiling; part lat how flat vs tree moves with latency.
@@ -1561,6 +1625,8 @@ for ph in $PHASES; do
     kvbktree) kvbktree ;;
     bkhost) bkhost ;;
     react3) react3 ;;
+    poolreact) poolreact ;;
+    kvpoolreact) kvpoolreact ;;
     kvreact3) kvreact3 ;;
     g1bound) g1bound ;;
     g2bound) g2bound ;;

@@ -378,7 +378,7 @@ int ncl_alg_parse(const char *s, ncl_alg_t *out);
  * this node's global acquisitions of the lock: to the tournament when at least
  * ncl_react_up of the last 16 met another node (<= 16); back to Lamport when
  * at most ncl_react_down of the last 64 did (<= 64), after at least
- * ncl_react_dwell acquisitions in tournament mode (>= 64). Default 12:4:64+t128:75+b16+k16+l110+f8
+ * ncl_react_dwell acquisitions in tournament mode (>= 64). Default 12:4:64+t128:75+b16+k32+l110+f16
  * (with the latency trigger and backoff below); a --react string sets every part,
  * so "12:4:64" alone turns both off.
  * Removed after measurement (docs/cxl_results.md, 2026-12-01 22:18 / 22:48): a

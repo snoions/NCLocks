@@ -3075,9 +3075,12 @@ model-checked.
 module 5), cf + clwb, 2a (`-K 64`), 2 reps, medians; kvrobust's cells (workloads A, B; uniform,
 Zipf 0.99, Zipf + affinity 0.9, the same with pairs of adjacent nodes sharing a partition; L =
 64, 1024; 16x3, 32x2) and open loop at 16x3. (A first g1 sweep, 22:16, inherited `NCL_HOSTS`
-and ran on four hosts: discarded.) One four-host run failed (exit 1, no message; the sweep's
-first cell; 10 reruns of the cell pass the KV check), most likely a launch failure; the sweep
-now logs a failed run's stdout.
+and ran on four hosts: discarded.) One four-host run failed (exit 1 and only the launcher's
+"node process ... exited with status 1" on stderr; the sweep's first cell: Lamport map, uniform
+keys, L=64, 16x3, no keep; 10 reruns of the cell pass the KV check). A KV check failure in CSV mode
+looks exactly like that (node 0 exits 1 while the other hosts' launchers are still running), so it
+may have been one; the sweep now logs a failed run's stdout, and `ncl_kv` reports each failed
+check on stderr.
 
 **Four hosts / g1 alone, closed loop (192 cells): geomean 0.95, median 0.86.**
 
@@ -3110,3 +3113,96 @@ Zipf without affinity (the bakery 0.65 of it); at 32x2 L=1024 the Lamport map wi
 or pairs (8.4-8.8M); bakery+keep with affinity at L=1024 (13.4-14.6M at 16x3, 11.0-11.5M at
 32x2). Reactive is 0.50-0.57 of the best at 32x2 L=64 (uniform, pairs) and 0.68 at 16x3 L=1024
 uniform: its policy (tuned on the single-host device) does not fit the pool.
+
+## Reactive's rule on the pool (`poolreact`, `kvpoolreact`, 2026-12-10 23:09)
+
+`results/cxl_20261210_2309_4h`: g1-g4 (`NCL_HOSTS`), region on the pool, cf + clwb, 2 reps,
+medians, 672 + 388 runs, no failures. Rules on `12:4:64+t128:75+b16` + suffix (`+l110`
+throughout). References: Lamport, the tournament, the flat bakery (microbenchmark: robust's locks
+cells 8x3 / 16x3 / 32x2 x L = 1-256 x Phase 1 / 2a, and one / near2 / far4 at 16x3 / 32x2, think 0
+/ 2 us, 2a, one lock); the Lamport map, the 16-hottest map, the bakery (KV: kvrobust's keys x L =
+64 / 1024, 16x3 / 32x2, workload A, 2a).
+
+| suffix | microbenchmark: / best reference, geomean (min) | cells < 0.9 | KV: / best reference | cells < 0.9 | / default (micro, KV) |
+|---|---|---|---|---|---|
+| `+k16+f8` (default) | 0.89 (0.29) | 10 / 42 | 0.83 (0.50) | 7 / 16 | 1, 1 |
+| `+k32+f8` | 0.96 (0.66) | 3 / 42 | 0.94 (0.68) | 4 / 16 | 1.07, 1.13 |
+| `+k16+f16` | 0.91 (0.29) | 6 / 42 | 0.91 (0.50) | 3 / 16 | 1.02, 1.10 |
+| **`+k32+f16`** | **0.97 (0.90)** | **0** | **1.03 (0.93)** | **0** | **1.09, 1.24** |
+| `+k32+f16+e8` | 0.97 (0.91) | 0 | 1.02 (0.95) | 0 | 1.09, 1.24 |
+
+- **Both changes are needed.** `+k32` (the bakery mode at 32 nodes) fixes 32x2: near2 at 2 us
+  think (default 0.29 of the best), 64 locks every node busy (0.55), KV 64 locks (0.50-0.57).
+  `+f16` (the bakery, not Lamport, as the bottom mode up to 16 nodes) fixes 16x3: L=256 (0.66)
+  and the KV store at uniform keys and affinity (0.68-0.70). Together no cell is below 0.90
+  (microbenchmark: far4 / one at 16x3) or 0.93 (KV); against the default 0.93-3.18 per cell.
+- Lamport stays the bottom mode at 32 nodes, where the Lamport map wins 32x2 uniform L=1024
+  (8.35M; `+k32+f16` 0.99).
+- **`+e8` adds nothing here** (within noise of `+k32+f16`).
+- Fairness (node min/max) median 0.92-0.93 for every rule (bakery 0.94, tournament 0.90).
+- KV open loop (16x3, Zipf, L=1024): at 4M ops/s p50 / p99 31 / 320 us against the default's 43 /
+  754 us; 1-2M about equal.
+- Keep with key affinity: `+k32+f16+keep` reaches 0.92-0.97 of the best (bakery + keep at L=1024,
+  13.3M at 16x3); without keep these rules stay at 0.69-0.78 there.
+
+Measured only on the pool across four hosts. The default's `+k16` came from the single-host
+expander, where the flat bakery hit the device's read bandwidth at 32 nodes; `+k32+f16` was not
+run there. Not model-checked.
+
+## Keep's backoff threshold on four hosts (`keep`, `kvkeep`, 2026-12-10 23:55)
+
+`results/cxl_20261210_2355_4h`: g1-g4, pool, cf + clwb, 2a (`-K 64`), 2 reps, medians, 616 +
+542 runs, no failures; `ROB_NT="16x3 32x2"`, `KEEP_EXT="--keep-min-hits@0 --keep-min-hits@4"`.
+Reactive ran with the earlier rule `+k16+l110+f8` (the hosts' sweep script predated the
+default change); K = 8 is the default threshold.
+
+**reactive + keep / reactive, geomean (range):**
+
+| cells | K = 8 | K = 4 | K = 0 (never back off) |
+|---|---|---|---|
+| every node busy, L = 1-256 | 0.98 (0.92-1.10) | 0.97 (0.92-1.10) | **0.29 (0.12-0.99)** |
+| subsets, think 0 | 0.98-1.05 | 0.97-1.04 | 0.94-1.04 |
+| one node, think 2 us | 3.00 (2.84-3.16) | 2.66 (2.24-3.14) | 2.89 (2.67-3.12) |
+| near2 / near4, think 2 us | 2.25 / 2.24 | 2.27 / 2.30 | 2.29 / 2.33 |
+| far2 / far4, think 2 us | 1.80 / 1.35 | 2.21 / 1.41 | 2.21 / 1.39 |
+| KV, key affinity 0.9 | 1.22 (1.08-1.37) | 1.24 (1.10-1.47) | 0.48 (0.37-0.62) |
+| KV, other keys | 0.93 (0.81-0.99) | 0.92 (0.79-0.99) | 0.23 (0.11-0.42) |
+
+- **The backoff is essential.** Without it (K = 0) keep holds locks other nodes want: every
+  node busy at L >= 4 drops to 0.12-0.31, KV to 0.11-0.62, open-loop L=256 saturates below 2M.
+- **K = 4 against 8: within noise.** It is ahead with two far nodes at 16x3 (1.56 against 1.11)
+  and in node fairness in the 2-us subsets (16x3 near2 / near4 / far4: 0.85-0.96 against
+  0.20-0.72) and KV affinity (0.66-0.80 against 0.49-0.75), but the single-node cell, which the
+  threshold cannot affect (no requests), differs by as much between runs (2.24 against 2.84).
+  The default stays 8.
+- In this run, keep engages with 2-4 active nodes at 2 us (hits 0.15-0.88 at K = 8, unlike
+  `keepdiag`'s 0.03-0.10 at 16x3, which had no critical section and 2 s runs).
+- Keep where nothing is kept: 0.81-0.99 in KV, 0.92-1.10 in the microbenchmark. KV open loop
+  (16x3, Zipf, L=1024) at 4M ops/s: op p99 60 ms with keep against 0.64 ms without.
+
+## Keep on the new rule (`keep`, `kvkeep`, 2026-12-11 00:38)
+
+`results/cxl_20261211_0038_4h`: g1-g4, pool, cf + clwb, 2a, reactive `+k32+l110+f16`, 2 reps,
+medians, `ROB_NT="16x3 32x2"`; 444 + 413 runs.
+
+- reactive + keep / reactive: microbenchmark every node busy 0.98 (0.92-1.09); subsets at
+  think 0 1.03 (0.97-1.12), at think 2 us 1.62 (1.00-3.17; hits 0.03-0.97); KV with key
+  affinity 1.14 (0.96-1.45), other keys 0.92 (0.79-0.98).
+- Against the best variant per cell (KV): plain reactive 0.98 (0.89-1.00) where nothing is
+  kept, reactive + keep 0.96 (0.93-1.00) with affinity (plain reactive 0.84 there).
+- Keep costs fairness in some subsets (16x3 far4 at 2 us: node min/max 0.84 -> 0.23; 32x2
+  near4 at think 0: 0.55 -> 0.12) and open-loop tails (KV 16x3 Zipf L=1024 at 4M ops/s: op p99
+  41 ms against 0.29 ms; microbenchmark L=256: p99 +5-130%).
+
+**One KV check failure, not reproduced.** reactive + keep, 32x2, workload A, Zipf 0.99, L=1024:
+`errors = 1` in 3.8M operations (the sweep's CSV row in `errors.log`; which kind of error is not
+in the CSV). Not reproduced: 20 runs each (3 s) with keep, without keep and with keep on the old
+rule; 30 runs of 10 s with keep; `ncl_stress` reactive + keep, 32x2, L = 1 / 16 / 1024, 3 x 12.8M
+acquisitions each (no mutual-exclusion, counter or checksum error); on emu (dev box) 6 KV runs
+at 32x2 and 8 stress runs. Rate below ~1 in 400 runs of this length; cause unknown (lock, data
+layer, or an outside write to the device). The 22:06 sweep's unexplained exit (Lamport map, no
+keep) may have been a second such failure, so keep is not established as the cause. `ncl_kv`
+now prints every failed check on stderr (`BAD read|final`: key, stripe, node, stored key and
+version, first bad word, and whether the value is an older version, i.e. stale, or none, i.e.
+torn or foreign; and the version-sum difference for lost updates), which the sweep keeps in
+`errors.log`. Keep is not model-checked.

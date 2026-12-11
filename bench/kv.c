@@ -206,6 +206,36 @@ static int pick_op(uint64_t *rng)
     }
 }
 
+/* A failed check, on stderr (at most 8 per process; the sweep keeps stderr in errors.log):
+ * which key, stripe and node, the stored key and version, the first bad word, and which
+ * nearby version (if any) the value belongs to: stale (an older version), or torn / foreign
+ * (none). where: "read" (under the lock) or "final" (node 0, after the run). */
+static _Atomic int n_bad_reports;
+static void report_bad(const char *where, long k, const struct record *p, const uint64_t *val)
+{
+    if (atomic_fetch_add_explicit(&n_bad_reports, 1, memory_order_relaxed) >= 8)
+        return;
+    size_t bad = 0;
+    while (bad < vwords && val[bad] == vword((uint64_t)k, p->version, bad))
+        bad++;
+    long match = -1;
+    for (uint64_t d = 1; d <= 64 && d <= p->version && match < 0; d++) {
+        size_t i = 0;
+        while (i < vwords && val[i] == vword((uint64_t)k, p->version - d, i))
+            i++;
+        if (i == vwords)
+            match = (long)(p->version - d);
+    }
+    fprintf(stderr, "ncl_kv: BAD %s: node %d key %ld stripe %d (lock alg %s): stored key %llu version %llu, "
+            "first bad word %zu of %zu, value %s",
+            where, harness.node, k, key_stripe[k], ncl_alg_name(ncl_lock_alg(key_stripe[k])),
+            (unsigned long long)p->key, (unsigned long long)p->version, bad, vwords,
+            p->key != (uint64_t)k ? "of another key?" : match >= 0 ? "of version " : "matches no version in the last 64");
+    if (p->key == (uint64_t)k && match >= 0)
+        fprintf(stderr, "%ld (stale)", match);
+    fputc('\n', stderr);
+}
+
 /* Values are a function of (key, version), so each read can be checked. */
 static void do_op(struct ncl_thread *t, struct result *r, int op, long k, uint64_t *tacq)
 {
@@ -221,14 +251,13 @@ static void do_op(struct ncl_thread *t, struct result *r, int op, long k, uint64
     int wrote = 0;
     if (op == OP_READ || op == OP_RMW) {
         memcpy(buf, p->value, vwords * sizeof(uint64_t));
-        if (p->key != (uint64_t)k)
+        int bad = p->key != (uint64_t)k;
+        for (size_t i = 0; i < vwords && !bad; i++)
+            bad = buf[i] != vword((uint64_t)k, p->version, i);
+        if (bad) {
             r->errors++;
-        else
-            for (size_t i = 0; i < vwords; i++)
-                if (buf[i] != vword((uint64_t)k, p->version, i)) {
-                    r->errors++;
-                    break;
-                }
+            report_bad("read", k, p, buf);
+        }
     }
     if (op == OP_UPDATE || op == OP_RMW) {
         uint64_t v = p->version + 1;
@@ -427,7 +456,7 @@ static void usage(const char *a0)
             "  --react U:D[:W] -a reactive: to the tournament when >= U of the last 16 global\n"
             "                acquisitions met another node, back when <= D of the last 64, after >= W\n"
             "                acquisitions on the tournament (default\n"
-            "                12:4:64+t128:75+b16+k16+l110+f8);\n"
+            "                12:4:64+t128:75+b16+k32+l110+f16);\n"
             "                off: never switch\n"
             "                +tA:F (suffix): also up when, over A Lamport acquisitions, the mean\n"
             "                slow time (first retry or slow path to success) >= F%% of the lock's\n"
@@ -791,9 +820,16 @@ int main(int argc, char **argv)
     uint64_t vsum = 0, final_bad = 0;
     for (long k = 0; k < nkeys; k++) {
         struct record *p = rec(k);
-        final_bad += check_record(p, k);
+        if (check_record(p, k)) {
+            final_bad++;
+            report_bad("final", k, p, p->value);
+        }
         vsum += p->version;
     }
+    if (vsum != tot->updates)
+        fprintf(stderr, "ncl_kv: BAD final: version sum %llu, updates %llu (%+lld: lost or extra updates)\n",
+                (unsigned long long)vsum, (unsigned long long)tot->updates,
+                (long long)(vsum - tot->updates));
     uint64_t errors = tot->errors + final_bad + (vsum != tot->updates);
 
     double window = secs - warmup;

@@ -1241,7 +1241,9 @@ int ncl_react_off = 0;
 
 int ncl_react_backoff = 16;
 unsigned ncl_react_lat_win = 128, ncl_react_lat_pct = 75;
-int ncl_react_bak = 16;
+/* Default +k32+f16 (pooled multi-host device, 2026-12-10 poolreact / kvpoolreact: no cell below
+ * 0.90 of the best fixed lock, against 0.29 for +k16+f8, the single-host expander's tuning). */
+int ncl_react_bak = 32;
 unsigned ncl_react_bak_lat = 110;
 unsigned ncl_react_reprobe = 0;
 unsigned ncl_react_probe_pct = 0;
@@ -1254,7 +1256,7 @@ static unsigned rx_gap(uint64_t e)
     uint64_t g = (uint64_t)ncl_react_reprobe << (e > 10 ? 10 : e);
     return g > RX_GAP_MAX ? RX_GAP_MAX : (unsigned)g;
 }
-int ncl_react_bak_floor = 8;
+int ncl_react_bak_floor = 16;
 static uint64_t rx_lg(uint64_t ns)
 {
     if (ns < 2)

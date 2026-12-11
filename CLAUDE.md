@@ -235,11 +235,13 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   `react_l_reprobes`, `react_l_lost`, also in `ncl_kv`); ctests `stress_reactive_bak*`, sweep phases
   `react3`, `kvreact3` (base `REACT3_BASE`, without the bakery mode), CSV columns
   `react_tour_frac`, `react_bak_frac`, KV `bakery_acq_frac`; sweep phases `reactup`,
-  `kvreactup`; default `12:4:64+t128:75+b16+k16+l110+f8` in the library and in sweeps
-  (`REACT_BEST`): measured 2026-12-03 (with the trimmed timing: TSC, sampled node-wide EWMAs), at
-  4-16 nodes no cell below 0.91 (microbench) / 0.93 (KV) of the best of Lamport, the tournament and the flat bakery; at 32 nodes the bakery
-  mode is off (`12:4:64+t128:75+b16`, measured 2026-12-02: no microbench cell below 0.94 of
-  the better of Lamport and the tournament). Lamport's `y`
+  `kvreactup`; default `12:4:64+t128:75+b16+k32+l110+f16` in the library and in sweeps
+  (`REACT_BEST`, since 2026-12-10): on the pooled four-host device (sweep phases `poolreact`,
+  `kvpoolreact`, `POOL_RX`) no cell below 0.90 (microbench) / 0.93 (KV) of the best of Lamport,
+  the tournament and the flat bakery (Lamport / 16-hottest map / bakery in KV), against 0.29 /
+  0.50 for the earlier `+k16+l110+f8`; the bakery mode up to 32 participants and the bakery
+  as the bottom mode up to 16. Not run on the single-host expander, where `+k16+l110+f8` was
+  tuned (2026-12-03; the flat bakery hit that device's read bandwidth at 32 nodes). Lamport's `y`
   holds INVALID while the tournament is active, so a Lamport fast-path acquisition needs no
   `mode` read; a slow-path success re-reads `mode`, and a tournament acquisition reads it
   in the root's entry check, ordered after the root's flag and turn (`ncl_fence_ll`;

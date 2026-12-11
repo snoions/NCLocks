@@ -600,7 +600,7 @@ static void usage(const char *argv0)
             "  --react U:D[:W] -a reactive: to the tournament when >= U of the last 16 global\n"
             "                acquisitions met another node, back when <= D of the last 64, after >= W\n"
             "                acquisitions on the tournament (default\n"
-            "                12:4:64+t128:75+b16+k16+l110+f8)\n"
+            "                12:4:64+t128:75+b16+k32+l110+f16)\n"
             "                +tA:F (suffix): also up when, over A Lamport acquisitions, the mean\n"
             "                slow time (first retry or slow path to success) >= F%% of the lock's\n"
             "                tournament acquisition time (EWMA, measured in tournament mode)\n"
