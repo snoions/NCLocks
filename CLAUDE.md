@@ -139,11 +139,16 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   design.md §4d/§4e. Implementation notes and measurements: `docs/hybrid.md`.
 - Waits that depend on another thread (submutex handoff, server grants) spin and then
   `sched_yield()`, so oversubscribed runs make progress. The global algorithms' waits
-  (`ncl_backoff`) yield on every 8th poll after 16 at the backoff cap (`--backoff-yield N`,
-  0 = never; `ncl_bench`, `ncl_kv`, interposer): without it, four ferret copies (35 threads
-  pinned on 10 CPUs each) stalled for minutes on g1, a tournament waiter keeping the CPU of
-  the threads that had been handed the locks it waited for (2026-12-11); every 128th poll
-  still stalls, every poll costs one-lock 32x2 cells 21-30% (`results/cxl_20261211_0734_yieldn`).
+  (`ncl_backoff`) yield on every 8th poll after 16 at the backoff cap, and on every poll once
+  a yield took >= 10 us (another thread ran: the CPU is shared) (`--backoff-yield N`, 0 =
+  never; `ncl_bench`, `ncl_kv`, `ncl_stress`, interposer): without yields, four ferret copies
+  (35 threads pinned on 10 CPUs each) stalled for minutes on g1, a tournament waiter keeping
+  the CPU of the threads that had been handed the locks it waited for (2026-12-11); every
+  128th poll still stalls, every poll costs one-lock 32x2 cells 21-30% on g1
+  (`results/cxl_20261211_0734_yieldn`), and a fixed every 8th made six concurrent emulated
+  bakery stress runs (96 threads, 20 CPUs) > 6x slower (FCFS: every handoff waits for one
+  descheduled thread), hence the switch on a shared CPU (on g1 the same as the fixed
+  rule, `results/cxl_20261211_0908_yielda`).
 - `include/ncl/lock.h`, `src/lock.c`: two-level lock. Modes: Phase 1, Phase 2a local handoff,
   and Phase 2b `NCL_MODE_HANDOFF` (`-M handoff`): gate + owner field per design §3.3 for
   (a)/(b)/(d). Defaults: announce before the gate (`-G before`; §3.5 alternative `inside`, the

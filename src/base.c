@@ -8,6 +8,20 @@
 
 unsigned ncl_backoff_cap = 1024;
 unsigned ncl_backoff_yield_every = 8;
+
+void ncl_backoff_yield(struct ncl_backoff *bo)
+{
+    if (bo->shared) {
+        sched_yield();
+        return;
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    sched_yield();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if ((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec) >= NCL_BACKOFF_SHARED_NS)
+        bo->shared = 1; /* another thread ran: yield on every poll from now on */
+}
 int ncl_fast_release = NCL_FASTREL_SCAN; /* hint/always are UNSAFE, see base.h */
 uint64_t ncl_debug_reset_delay = 0;
 

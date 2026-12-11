@@ -3283,8 +3283,16 @@ throughput relative to never yielding, node fairness):
 | other cells (16x3, bakery 2a) | 0.96-1.01 | 0.98-1.03 | 0.98-1.03 | 0.98-1.03 |
 | four ferret copies, 8x4 | 4.5-4.8 s | 4.5-4.8 s | 4.8-4.9 s | stalled (120 s) |
 
-Every 8th is the default. Every poll was the bakery's rule before 2026-12-11 (only the
-bakery yielded): its Phase 1 numbers at 16-32 busy nodes from before then are 13-18% low.
+Every 8th is the default, switching to every poll for the rest of a wait once a yield took
+>= 10 us (another thread ran, so the CPU is shared): with a fixed every 8th, six concurrent
+emulated bakery stress runs on the dev box (96 threads on 20 CPUs) took > 300 s against 50 s
+yielding on every poll, since a FCFS lock waits for one particular, descheduled thread at
+every handoff; the switch brings it back to 50 s (ferret copies on the dev box 6.1-6.5 s,
+the same as every poll). On g1 the adaptive rule matches the fixed one
+(`results/cxl_20261211_0908_yielda`: one lock, 32x2 Phase 1 tournament / reactive 1.00, 2a
+tournament 0.99 with fairness 0.98, bakery 0.95-0.98; reactive 2a 32x2 0.87 from one rep that
+stayed in bakery mode, the other 0.99; ferret copies 4.4-4.8 s). Every poll was the bakery's rule before 2026-12-11 (only the bakery
+yielded): its Phase 1 numbers at 16-32 busy nodes from before then are 13-18% low.
 - **Crossing hosts,** where the control is valid: bodytrack 1.00 / 1.07 and streamcluster 6.53 /
   6.60 (4x8) the same; fluidanimate 17.9 against 14.1 (1.27x, 1.35x at 8x4), the most of all 15
   programs (barnes 1.21x was the most in SPLASH-2x). fluidanimate's per-cell locks are each taken
