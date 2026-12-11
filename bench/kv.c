@@ -447,6 +447,8 @@ static void usage(const char *a0)
             "  --keep-pin sibling|none|cpus:LIST  sweeper on an SMT sibling of a worker CPU (sibling),\n"
             "                    unpinned, or node n's on LIST[n mod len]\n"
             "  --keep-wait sleep|pause  sweeper between polls: nanosleep or pause spin (sleep)\n"
+            "  --backoff-yield N  global waits: after 16 polls at the backoff cap, every N-th\n"
+            "                     poll yields the CPU (8; 0 = never)\n"
             "  --keep-min-hits K  a run ended by a request with < K hits doubles the lock's\n"
             "                     keep backoff (8; 0 = never back off)\n"
             "  --hot K [--hot-window US --hot-lease US --hot-admit cap|always]  with --retain:\n"
@@ -534,6 +536,7 @@ int main(int argc, char **argv)
         {"keep-pin", required_argument, 0, 1105},
         {"keep-wait", required_argument, 0, 1106},
         {"keep-min-hits", required_argument, 0, 1107},
+        {"backoff-yield", required_argument, 0, 1108},
                                  HARNESS_LONGOPTS,
                                  {0, 0, 0, 0}};
     int c;
@@ -618,6 +621,7 @@ int main(int argc, char **argv)
         case 1105: if (ncl_keep_opt("pin", optarg) < 0) return 2; break;
         case 1106: if (ncl_keep_opt("wait", optarg) < 0) return 2; break;
         case 1107: if (ncl_keep_opt("min-hits", optarg) < 0) return 2; break;
+        case 1108: ncl_backoff_yield_every = (unsigned)atoi(optarg); break;
         case 1007:
             if (ncl_react_parse(optarg) < 0) { usage(argv[0]); return 2; }
             break;

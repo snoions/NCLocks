@@ -61,7 +61,7 @@
  * PATH, e.g. a devdax device, instead of an anonymous memfd), --map-dump FILE (measurement:
  * write "address lock" per locked mutex at exit; compare runs under setarch -R), --hot K, --hot-window|lease|admit ARG
  * (as in ncl_bench), --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
- * --nopin, --pin all|workers, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
+ * --nopin, --pin all|workers, --backoff-yield N, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
  * --stats FILE (append the report there instead of stderr), --real
  * (baseline: every mutex stays a real pthread mutex, threads are mapped and
  * pinned as above; no shared region), --check (debug: abort on a mutual-exclusion
@@ -215,6 +215,7 @@ static int parse_opts(const char *s)
         else if (!strcmp(o, "-t")) { ARG(); map_T = atoi(a); }
         else if (!strcmp(o, "-l")) { ARG(); pool = atoi(a); }
         else if (!strcmp(o, "-B")) { ARG(); ncl_backoff_cap = (unsigned)atoi(a); }
+        else if (!strcmp(o, "--backoff-yield")) { ARG(); ncl_backoff_yield_every = (unsigned)atoi(a); }
         else if (!strcmp(o, "-L")) { ARG(); cfg.dev_lat_ns = (uint32_t)atoi(a); }
         else if (!strcmp(o, "-U")) {
             ARG();

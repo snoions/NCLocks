@@ -592,13 +592,18 @@ void ncl_tour_kept_lines(const struct ncl_base *b, int i, int kept, ncl_line_t *
 void ncl_tour_drop(struct ncl_base *b, int i, int lowest, int waiter, struct ncl_base_stats *st);
 
 /* Exponential backoff for spin loops (pause iterations, capped). After
- * NCL_BACKOFF_YIELD_AFTER polls at the cap, every further one also yields the CPU:
- * the thread we wait for may need it. Oversubscribed runs need it: four ferret copies
- * on g1 (35 threads pinned round-robin on 10 CPUs each) stalled for minutes while a
- * tournament waiter spun on the CPU of the threads that had been handed the locks it
- * waited for; with it they take 4.3-4.8 s (2026-12-11, kernel 6.15). sched_yield
- * returns at once when nothing else is runnable. */
+ * NCL_BACKOFF_YIELD_AFTER polls at the cap, every ncl_backoff_yield_every-th further poll
+ * also yields the CPU: the thread we wait for may need it. Oversubscribed runs need it:
+ * four ferret copies on g1 (35 threads pinned round-robin on 10 CPUs each) stalled for
+ * minutes while a tournament waiter spun on the CPU of the threads that had been handed
+ * the locks it waited for. g1 (kernel 6.15, -B 16, 2026-12-11, results/cxl_20261211_0734_yieldn):
+ * ferret copies 4.5-4.9 s yielding every 1st, 8th or 32nd poll, stalled (120 s timeout)
+ * every 128th or never; one lock at 32x2 every poll cost the tournament and reactive
+ * 21-30% (fairness 0.1 in 2a) and the bakery 13-18% in Phase 1, every 8th 0.96-1.03 of
+ * never. sched_yield returns at once when nothing else is runnable. */
 extern unsigned ncl_backoff_cap;
+/* --backoff-yield N (8; 0 = never yield). */
+extern unsigned ncl_backoff_yield_every;
 #ifndef NCL_BACKOFF_YIELD_AFTER
 #define NCL_BACKOFF_YIELD_AFTER 16
 #endif
@@ -611,7 +616,8 @@ static inline void ncl_backoff_capped(struct ncl_backoff *bo, unsigned cap)
         ncl_cpu_relax();
     if (bo->cur < cap)
         bo->cur <<= 1;
-    else if (++bo->capped > NCL_BACKOFF_YIELD_AFTER)
+    else if (++bo->capped > NCL_BACKOFF_YIELD_AFTER && ncl_backoff_yield_every &&
+             (bo->capped - NCL_BACKOFF_YIELD_AFTER) % ncl_backoff_yield_every == 0)
         sched_yield();
 }
 static inline void ncl_backoff(struct ncl_backoff *bo) { ncl_backoff_capped(bo, ncl_backoff_cap); }

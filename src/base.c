@@ -7,6 +7,7 @@
 #include <time.h>
 
 unsigned ncl_backoff_cap = 1024;
+unsigned ncl_backoff_yield_every = 8;
 int ncl_fast_release = NCL_FASTREL_SCAN; /* hint/always are UNSAFE, see base.h */
 uint64_t ncl_debug_reset_delay = 0;
 

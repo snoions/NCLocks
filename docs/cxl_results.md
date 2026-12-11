@@ -3267,9 +3267,24 @@ bodytrack, vips, ferret; 8 threads per copy.
   waited in lock 1's tournament, whose waits never yielded, while threads 7 and 27, each
   handed a lock (1 and 3) by their node's submutex, never ran: every other thread of the four
   copies waited behind those two locks. Since 2026-12-11 every global wait yields once fully
-  backed off (`ncl_backoff`), and the same case (ferret 8x4, react) takes 4.3-4.8 s on g1
-  (kernel 6.15; 8.0-8.2 s with the interposer's `--pin workers`: only the first N*T threads
-  pinned). The g1copies numbers above predate it; rerun before using them.
+  backed off (`ncl_backoff`: every 8th poll after 16 at the cap, `--backoff-yield N`), and the
+  same case (ferret 8x4, react) takes 4.5-4.8 s on g1 (kernel 6.15; 8.0-8.2 s with the
+  interposer's `--pin workers`: only the first N*T threads pinned). The g1copies numbers above
+  predate it; rerun before using them.
+
+**Yield interval** (`results/cxl_20261211_0734_yieldn`, g1, one lock, `-B 16`, 2 reps;
+throughput relative to never yielding, node fairness):
+
+| | every poll | every 8th | every 32nd | every 128th |
+|---|---|---|---|---|
+| tournament / reactive, 32x2, Phase 1 | 0.78-0.79 | 1.00 | 1.00 | 1.00 |
+| tournament / reactive, 32x2, 2a | 0.70-0.73, fairness 0.10-0.12 | 0.98-1.01, 0.95-0.99 | 0.99 (reactive: one rep stayed in bakery mode) | 1.00-1.02 |
+| bakery, Phase 1 (16x3 / 32x2) | 0.82 / 0.87 | 0.96 / 0.97 | 0.99 | 1.00 |
+| other cells (16x3, bakery 2a) | 0.96-1.01 | 0.98-1.03 | 0.98-1.03 | 0.98-1.03 |
+| four ferret copies, 8x4 | 4.5-4.8 s | 4.5-4.8 s | 4.8-4.9 s | stalled (120 s) |
+
+Every 8th is the default. Every poll was the bakery's rule before 2026-12-11 (only the
+bakery yielded): its Phase 1 numbers at 16-32 busy nodes from before then are 13-18% low.
 - **Crossing hosts,** where the control is valid: bodytrack 1.00 / 1.07 and streamcluster 6.53 /
   6.60 (4x8) the same; fluidanimate 17.9 against 14.1 (1.27x, 1.35x at 8x4), the most of all 15
   programs (barnes 1.21x was the most in SPLASH-2x). fluidanimate's per-cell locks are each taken
