@@ -3260,8 +3260,16 @@ bodytrack, vips, ferret; 8 threads per copy.
   T + 1 CPUs (`NCL_COPY_CPUS`, sized for the program's worker threads), but these pipeline
   programs start more threads than their thread argument (8: dedup 27, ferret 35, vips 11), so
   each copy runs 11-35 threads on 9-10 CPUs; real mutexes are 1.4-1.5x slower there than on
-  four hosts (dedup, ferret), and our spinning locks collapse (4-14x, three 600 s timeouts).
+  four hosts (dedup, ferret), and our spinning locks collapse (4-14x, five 600 s timeouts).
   Four copies of ferret (140 threads) do not fit on g1's 60 socket-0 cores in any case.
+  The timeouts were starvation, not lost locks (lock-state dumps, SIGUSR1): the interposer
+  pins thread k to CPU k mod 10, so threads 7, 17 and 27 of a copy shared one CPU; thread 17
+  waited in lock 1's tournament, whose waits never yielded, while threads 7 and 27, each
+  handed a lock (1 and 3) by their node's submutex, never ran: every other thread of the four
+  copies waited behind those two locks. Since 2026-12-11 every global wait yields once fully
+  backed off (`ncl_backoff`), and the same case (ferret 8x4, react) takes 4.3-4.8 s on g1
+  (kernel 6.15; 8.0-8.2 s with the interposer's `--pin workers`: only the first N*T threads
+  pinned). The g1copies numbers above predate it; rerun before using them.
 - **Crossing hosts,** where the control is valid: bodytrack 1.00 / 1.07 and streamcluster 6.53 /
   6.60 (4x8) the same; fluidanimate 17.9 against 14.1 (1.27x, 1.35x at 8x4), the most of all 15
   programs (barnes 1.21x was the most in SPLASH-2x). fluidanimate's per-cell locks are each taken

@@ -53,6 +53,7 @@
 #include "ncl/mem.h"
 
 #include <pthread.h>
+#include <sched.h>
 
 typedef enum {
     NCL_ALG_LAMPORT = 0,
@@ -298,6 +299,10 @@ static inline void ncl_base_set_node(struct ncl_base *b, struct ncl_rx_node *rxn
  * initial state that is not all-zero (PTHREAD: pthread_mutex_init with
  * PTHREAD_PROCESS_SHARED). Returns 0 or -1. */
 int ncl_base_init_shared(ncl_alg_t alg, ncl_line_t *lines);
+/* Debugging (the interposer's SIGUSR1 dump): the lock's shared state as text into
+ * buf[len] (non-zero words only: reactive mode, Lamport x / y / b[], bakery slots,
+ * tournament flags and turns). Reads with the backend's loads; not async-signal-safe. */
+int ncl_base_debug(struct ncl_base *b, char *buf, int len);
 /* REACTIVE, creator only, before any node attaches: start the lock in mode
  * (0 = Lamport, 1 = tournament: mode word 1 and Lamport's y = INVALID, the
  * state a switch leaves). */
@@ -586,17 +591,28 @@ void ncl_tour_kept_lines(const struct ncl_base *b, int i, int kept, ncl_line_t *
  * waiter: the level a waiter was seen on (lowers the learned cap), 0 = none. */
 void ncl_tour_drop(struct ncl_base *b, int i, int lowest, int waiter, struct ncl_base_stats *st);
 
-/* Exponential backoff for spin loops (pause iterations, capped). */
+/* Exponential backoff for spin loops (pause iterations, capped). After
+ * NCL_BACKOFF_YIELD_AFTER polls at the cap, every further one also yields the CPU:
+ * the thread we wait for may need it. Oversubscribed runs need it: four ferret copies
+ * on g1 (35 threads pinned round-robin on 10 CPUs each) stalled for minutes while a
+ * tournament waiter spun on the CPU of the threads that had been handed the locks it
+ * waited for; with it they take 4.3-4.8 s (2026-12-11, kernel 6.15). sched_yield
+ * returns at once when nothing else is runnable. */
 extern unsigned ncl_backoff_cap;
+#ifndef NCL_BACKOFF_YIELD_AFTER
+#define NCL_BACKOFF_YIELD_AFTER 16
+#endif
 
-struct ncl_backoff { unsigned cur; };
-static inline void ncl_backoff_init(struct ncl_backoff *bo) { bo->cur = 1; }
+struct ncl_backoff { unsigned cur, capped; };
+static inline void ncl_backoff_init(struct ncl_backoff *bo) { bo->cur = 1; bo->capped = 0; }
 static inline void ncl_backoff_capped(struct ncl_backoff *bo, unsigned cap)
 {
     for (unsigned k = 0; k < bo->cur; k++)
         ncl_cpu_relax();
     if (bo->cur < cap)
         bo->cur <<= 1;
+    else if (++bo->capped > NCL_BACKOFF_YIELD_AFTER)
+        sched_yield();
 }
 static inline void ncl_backoff(struct ncl_backoff *bo) { ncl_backoff_capped(bo, ncl_backoff_cap); }
 

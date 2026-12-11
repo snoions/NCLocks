@@ -95,6 +95,16 @@ void ncl_pin_self(int cpu)
     pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
 }
 
+void ncl_pin_self_list(void)
+{
+    ncl_cpus_init();
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    for (int i = 0; i < ncpus; i++)
+        CPU_SET(cpus[i], &cs);
+    pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+}
+
 int ncl_cpu_node(int cpu)
 {
     char path[96];

@@ -1644,6 +1644,31 @@ void ncl_acquire(struct ncl_thread *t, int lock)
     acquire(t, lock, NULL, 0, &t->q, 0);
 }
 
+int ncl_lock_debug(int lock, char *buf, int len)
+{
+    int n = 0;
+    struct ncl_local_lock *any = NULL;
+    if (len > 0)
+        buf[0] = 0;
+    if (!hdr || lock < 0 || lock >= cfg.nlocks)
+        return 0;
+    for (int c = 0; c < NCL_MAX_NODES; c++) {
+        struct ncl_node_ctx *C = ctxs[c];
+        struct ncl_local_lock *L = C ? local_used(C, lock) : NULL;
+        if (!L)
+            continue;
+        any = any ? any : L;
+        n += snprintf(buf + n, n < len ? (size_t)(len - n) : 0,
+                      " [node %d: sub %s tail=%p global_held=%d rx_held=%d rx_guess=%d kept=%d handoffs=%d]",
+                      C->node, atomic_load(&L->sub.tail) ? "busy" : "free",
+                      (void *)atomic_load(&L->sub.tail), L->global_held, L->base.rx_held,
+                      L->base.rx_guess, atomic_load(&L->kept), L->handoffs);
+    }
+    if (any && n < len)
+        n += ncl_base_debug(&any->base, buf + n, len - n);
+    return n;
+}
+
 void ncl_acquire_q(struct ncl_thread *t, int lock, struct ncl_qnode *q)
 {
     if (cfg.precise_data) {
@@ -1680,17 +1705,22 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
     struct ncl_local_lock *L = local_get(C, lock);
     cur_ctx = C; /* for ncl_release */
     int part;
+    t->dbg_q = q;
+    t->dbg_phase = 1;
     if (cfg.no_submutex) {
         part = t->participant;
     } else {
         if (try_sub) {
-            if (!ncl_sub_trylock(&L->sub, q))
+            if (!ncl_sub_trylock(&L->sub, q)) {
+                t->dbg_phase = 0;
                 return 0;
+            }
         } else {
             ncl_sub_lock(&L->sub, q);
         }
         part = C->node;
     }
+    t->dbg_phase = 2;
 
     /* Only meaningful under the submutex: in the ablation a thread gets here
      * holding nothing and could see another thread's global_held. */
@@ -1711,6 +1741,7 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
             NCL_STAT(L->st.base.keep_hits++);
         }
         ncl_data_acquired(&L->dc, 0, r, n);
+        t->dbg_phase = 0;
         return 1;
     }
 
@@ -1758,6 +1789,7 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
 
     /* Global lock arrived at this node: the data layer drops stale data. */
     ncl_data_acquired(&L->dc, 1, r, n);
+    t->dbg_phase = 0;
     return 1;
 }
 

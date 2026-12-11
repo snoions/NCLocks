@@ -138,7 +138,10 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   widens the window and `--debug-unsafe-reopen` shows the race); the (e) server yields the SLOW side to a waiting fast winner. See
   design.md §4d/§4e. Implementation notes and measurements: `docs/hybrid.md`.
 - Waits that depend on another thread (submutex handoff, server grants) spin and then
-  `sched_yield()`, so oversubscribed runs make progress.
+  `sched_yield()`, so oversubscribed runs make progress. The global algorithms' waits
+  (`ncl_backoff`) yield after 16 polls at the backoff cap: without it, four ferret copies
+  (35 threads pinned on 10 CPUs each) stalled for minutes on g1, a tournament waiter keeping
+  the CPU of the threads that had been handed the locks it waited for (2026-12-11).
 - `include/ncl/lock.h`, `src/lock.c`: two-level lock. Modes: Phase 1, Phase 2a local handoff,
   and Phase 2b `NCL_MODE_HANDOFF` (`-M handoff`): gate + owner field per design §3.3 for
   (a)/(b)/(d). Defaults: announce before the gate (`-G before`; §3.5 alternative `inside`, the
@@ -297,7 +300,11 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   `NCL_OPTS="-a ALG -b cached-flush|uc -M phase1|local -n N -t T ..."` (g1/g2 tuning `--retain-*`, `--hot-*` as in `ncl_bench`); all N nodes live
   in the one process (`ncl_node_attach` once per node, `ncl_thread_init_node`; not emu, not
   the servers), threads mapped to nodes in creation order, block (`-t T` per node) or
-  `--map rr`, pinned unless `--nopin`. Normal/adaptive mutexes map by address to locks
+  `--map rr`, pinned round-robin on `--cpus` unless `--nopin` (`--pin workers`: only the
+  first N*T threads, the rest float on the list; slower on g1, 8.0 vs 4.5 s for ferret copies;
+  report `floating`). SIGUSR1 prints every thread's state (lock awaited, queued or acquiring
+  globally, its submutex queue node) and each awaited lock's node-local and shared state
+  (`ncl_lock_debug`, `ncl_base_debug`). Normal/adaptive mutexes map by address to locks
   (pool `-l`); recursive/errorcheck/robust/pshared stay real. Each held lock needs its own
   submutex queue node (`ncl_acquire_q`). trylock fails only on the node's submutex
   (`ncl_try_acquire_q`; then waits for other nodes). Cond vars: ours (`--cond ncl`, default,

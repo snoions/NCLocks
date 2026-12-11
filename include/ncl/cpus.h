@@ -22,6 +22,8 @@ int ncl_cpus_count(void);
 int ncl_cpu_slot(int k);
 /* Pin the calling thread to one CPU. */
 void ncl_pin_self(int cpu);
+/* Let the calling thread run on any CPU of the list (unpinned within it). */
+void ncl_pin_self_list(void);
 /* NUMA node of a CPU (sysfs), -1 if unknown. */
 int ncl_cpu_node(int cpu);
 /* First SMT sibling of `cpu` other than itself (sysfs), or -1. */

@@ -1874,7 +1874,6 @@ static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats 
     if (!m)
         return 0;
     st->contended++;
-    unsigned capped = 0; /* polls made at the backoff cap, over the whole wait */
     struct ncl_backoff bo_all; /* --bakery-poll all: one backoff over the whole wait */
     ncl_backoff_init(&bo_all);
     while (m) {
@@ -1891,20 +1890,14 @@ static int bak_node_lock(ncl_line_t *slots, int w, int i, struct ncl_base_stats 
         }
         struct ncl_backoff bo;
         ncl_backoff_init(&bo);
-        if (ncl_bakery_poll_all) { /* ablation: every poll re-reads all blockers */
-            if (bo_all.cur >= ncl_backoff_cap && ++capped > 16)
-                sched_yield();
+        if (ncl_bakery_poll_all) /* ablation: every poll re-reads all blockers */
             ncl_backoff(&bo_all);
-        }
         for (int polls = 0; !ncl_bakery_poll_all && polls < BAK_REREAD_POLLS; polls++) {
             NCL_STAT(st->bak_pred_polls++);
             if (ncl_uc_load(ls[p]) != v[p])
                 break;
-            /* FCFS: a descheduled predecessor stalls everyone behind it, so
-             * once fully backed off, yield (oversubscribed runs; returns at
-             * once when nothing else is runnable). */
-            if (bo.cur >= ncl_backoff_cap && ++capped > 16)
-                sched_yield();
+            /* FCFS: a descheduled predecessor stalls everyone behind it; once
+             * fully backed off, ncl_backoff yields. */
             ncl_backoff(&bo);
         }
         NCL_STAT(st->bak_rescans++);
@@ -2510,3 +2503,48 @@ int ncl_alg_parse(const char *s, ncl_alg_t *out)
     else return -1;
     return 0;
 }
+
+/* ---- debugging: the lock's shared state as text (ncl_base_debug, base.h) */
+#define DBG(...) (n += snprintf(buf + n, n < len ? (size_t)(len - n) : 0, __VA_ARGS__))
+int ncl_base_debug(struct ncl_base *b, char *buf, int len)
+{
+    int n = 0;
+    if (len > 0)
+        buf[0] = 0;
+    if (b->mode)
+        DBG(" mode=%llu/%llx", (unsigned long long)ncl_uc_load(b->mode),
+            (unsigned long long)ncl_uc_load_w(b->mode, 1));
+    if (b->lam) {
+        DBG(" x=%llx y=%llx", (unsigned long long)ncl_uc_load(LAM_X(b)),
+            (unsigned long long)ncl_uc_load(LAM_Y(b)));
+        for (int i = 0; i < b->P; i++) {
+            uint64_t v = ncl_uc_load(LAM_B(b, i));
+            if (v)
+                DBG(" b[%d]=%llx", i, (unsigned long long)v);
+        }
+    }
+    if (b->bak) {
+        int seats = 0;
+        for (int l = 0; l < b->bak_levels; l++)
+            seats += b->bak_cnt[l];
+        if (!b->bak_levels)
+            seats = b->P;
+        for (int i = 0; i < seats; i++) {
+            uint64_t v = ncl_uc_load(&b->bak[i]);
+            if (v)
+                DBG(" bak[%d]=%s%llu", i, (v & BAK_CHOOSING) ? "C+" : "",
+                    (unsigned long long)(v & ~BAK_CHOOSING));
+        }
+    }
+    if (b->tree && (b->alg == NCL_ALG_TOURNAMENT || b->alg == NCL_ALG_REACTIVE ||
+                    b->alg == NCL_ALG_HYBRID || b->alg == NCL_ALG_AK)) {
+        for (int k = 1; k < b->leaves; k++) {
+            uint64_t f0 = ncl_uc_load(T_FLAG(b, k, 0)), f1 = ncl_uc_load(T_FLAG(b, k, 1));
+            if (f0 || f1)
+                DBG(" t%d=%llx,%llx,turn%llu", k, (unsigned long long)f0, (unsigned long long)f1,
+                    (unsigned long long)ncl_uc_load(T_TURN(b, k)));
+        }
+    }
+    return n;
+}
+#undef DBG

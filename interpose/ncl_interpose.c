@@ -9,7 +9,12 @@
  * once per node): its threads are mapped to nodes in creation order (main thread
  * first), block by default (threads 0..T-1 on node 0, T..2T-1 on node 1, ...,
  * wrapping after N*T) or round-robin (--map rr), and pinned to CPU slot k of the
- * --cpus list (--nopin: not pinned). Every normal (and adaptive) pthread mutex
+ * --cpus list, wrapping (--nopin: not pinned; --pin workers: only the first N*T
+ * threads, the rest run anywhere on the list; report `floating`). Programs with more
+ * threads than CPUs share CPUs; that is safe because waits yield once backed off
+ * (ncl_backoff): four ferret copies, 35 threads on 10 CPUs each, stalled for minutes
+ * without it (a tournament waiter kept the CPU of the threads it waited for); with it,
+ * g1 (6.15) 4.3-4.8 s pinning all, 8.0-8.2 s with --pin workers (2026-12-11). Every normal (and adaptive) pthread mutex
  * becomes one of our locks, by address in a lock-free table. It is mapped at
  * pthread_mutex_init (--map-at init, default: lock numbers follow the init order,
  * usually the main thread's, so copies of a program on several hosts agree), or at
@@ -56,7 +61,7 @@
  * PATH, e.g. a devdax device, instead of an anonymous memfd), --map-dump FILE (measurement:
  * write "address lock" per locked mutex at exit; compare runs under setarch -R), --hot K, --hot-window|lease|admit ARG
  * (as in ncl_bench), --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
- * --nopin, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
+ * --nopin, --pin all|workers, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
  * --stats FILE (append the report there instead of stderr), --real
  * (baseline: every mutex stays a real pthread mutex, threads are mapped and
  * pinned as above; no shared region), --check (debug: abort on a mutual-exclusion
@@ -152,6 +157,7 @@ static void fatal(const char *msg)
 
 static struct ncl_sys_cfg cfg;
 static int pool = 16384, map_T = 1, map_rr = 0, pin = 1, real_mode = 0, check = 0;
+static int pin_all = 1; /* 0: --pin workers (only the first N*T threads pinned) */
 enum { MAP_AT_LOCK, MAP_AT_INIT, MAP_AT_WRAP };
 static int map_at = MAP_AT_INIT; /* --map-at lock|init|wrap */
 static const char *const map_at_names[] = {"lock", "init", "wrap"};
@@ -252,6 +258,12 @@ static int parse_opts(const char *s)
         else if (!strcmp(o, "--create")) create_only = 1;
         else if (!strcmp(o, "--map-dump")) { ARG(); map_dump = strdup(a); }
         else if (!strcmp(o, "--nopin")) pin = 0;
+        else if (!strcmp(o, "--pin")) {
+            ARG();
+            if (!strcmp(a, "all")) pin_all = 1;
+            else if (!strcmp(a, "workers")) pin_all = 0;
+            else fatal("--pin all|workers");
+        }
         else if (!strcmp(o, "--real")) real_mode = 1;
         else if (!strcmp(o, "--check")) check = 1;
         else if (!strcmp(o, "--reuse-stats")) reuse = 1;
@@ -488,7 +500,9 @@ struct tstate {
 };
 static TLS struct tstate ts;
 #define MAX_THREADS 4096
-static struct tstate *ttab[MAX_THREADS]; /* by creation index k: the SIGUSR1 dump */
+/* By creation index k, for the SIGUSR1 dump; cleared when the thread exits (its TLS is
+ * freed then, and pthread_kill on it would be undefined). */
+static struct tstate *_Atomic ttab[MAX_THREADS];
 
 /* --check: a mutual-exclusion check across all nodes (they share this process):
  * occupancy per lock, and its holder (thread k + 1, 0 = none) for the dump. */
@@ -581,6 +595,7 @@ static void check_leave(int x, int k)
 }
 static _Atomic int next_k, node_threads[NCL_MAX_NODES];
 static _Atomic uint64_t n_try_busy, n_try_ok, n_timedlock, n_cond_waits, n_foreign_unlock;
+static _Atomic int n_floating; /* --pin workers: threads beyond the N*T workers (run anywhere on --cpus) */
 
 static void thread_register(int k)
 {
@@ -593,15 +608,21 @@ static void thread_register(int k)
         fatal("ncl_thread_init_node failed");
     for (int i = 0; i < MAX_HELD; i++)
         ts.held_lock[i] = -1;
-    if (pin)
-        ncl_pin_self(ncl_cpu_slot(k));
+    if (pin) {
+        if (k < N * map_T || pin_all) {
+            ncl_pin_self(ncl_cpu_slot(k));
+        } else {
+            ncl_pin_self_list();
+            atomic_fetch_add_explicit(&n_floating, 1, memory_order_relaxed);
+        }
+    }
     ts.k = k;
     ts.node = node;
     ts.wait_lock = -1;
     ts.cond_lock = -1;
     ts.self = pthread_self();
     if (k < MAX_THREADS)
-        ttab[k] = &ts;
+        atomic_store(&ttab[k], &ts);
     ts.inited = 1;
 }
 
@@ -647,12 +668,23 @@ struct tramp {
     int k;
 };
 
+static void thread_unregister(void *p)
+{
+    const int k = (int)(intptr_t)p;
+    if (k < MAX_THREADS)
+        atomic_store(&ttab[k], NULL);
+}
+
 static void *tramp_main(void *p)
 {
     struct tramp tp = *(struct tramp *)p;
     free(p);
     thread_register(tp.k);
-    return tp.fn(tp.arg);
+    void *r;
+    pthread_cleanup_push(thread_unregister, (void *)(intptr_t)tp.k); /* also pthread_exit */
+    r = tp.fn(tp.arg);
+    pthread_cleanup_pop(1);
+    return r;
 }
 
 EXPORT int pthread_create(pthread_t *th, const pthread_attr_t *a, void *(*fn)(void *), void *arg)
@@ -1010,14 +1042,20 @@ static void dump_threads(int sig)
     if (write(2, b, (size_t)len) < 0)
         return;
     for (int k = 0; k < n && k < MAX_THREADS; k++) {
-        const struct tstate *t = ttab[k];
+        const struct tstate *t = atomic_load(&ttab[k]);
         if (!t)
             continue;
         len = snprintf(b, sizeof b, "  thread %d node %d: ", k, t->node);
         const int w = t->wait_lock, c = t->cond_lock;
-        if (w >= 0)
+        if (w >= 0) {
+            const struct ncl_qnode *q = t->t.dbg_q;
             len += snprintf(b + len, sizeof b - len, "ACQUIRING lock %d (holder thread %d) ", w,
                             check ? atomic_load(&holder[w]) - 1 : -2);
+            len += snprintf(b + len, sizeof b - len, "[%s q=%p locked=%d next=%p] ",
+                            t->t.dbg_phase == 1 ? "queued" : t->t.dbg_phase == 2 ? "global" : "-",
+                            (const void *)q, q ? atomic_load(&q->locked) : -1,
+                            q ? (void *)atomic_load(&q->next) : NULL);
+        }
         else if (c >= 0)
             len += snprintf(b + len, sizeof b - len, "in cond wait (lock %d) ", c);
         else
@@ -1036,6 +1074,31 @@ static void dump_threads(int sig)
             if (pthread_kill(t->self, SIGUSR2) == 0)
                 for (int i = 0; i < 1000000 && !atomic_load(&bt_done); i++)
                     ncl_cpu_relax();
+        }
+    }
+    /* The state of every lock a thread waits for (or waits on in a cond wait): node-local
+     * per node of this process, then shared (held, free or lost: see ncl_lock_debug). */
+    int seen[64], ns = 0;
+    for (int k = 0; k < n && k < MAX_THREADS; k++) {
+        const struct tstate *t = atomic_load(&ttab[k]);
+        if (!t)
+            continue;
+        for (int pass = 0; pass < 2; pass++) {
+            const int l = pass ? t->cond_lock : t->wait_lock;
+            int dup = l < 0;
+            for (int j = 0; j < ns && !dup; j++)
+                dup = seen[j] == l;
+            if (dup || ns == 64)
+                continue;
+            seen[ns++] = l;
+            char lb[2048];
+            int ll = snprintf(lb, sizeof lb, "  lock %d:", l);
+            ll += ncl_lock_debug(l, lb + ll, (int)sizeof lb - ll - 1);
+            if (ll > (int)sizeof lb - 2)
+                ll = (int)sizeof lb - 2;
+            lb[ll++] = '\n';
+            if (write(2, lb, (size_t)ll) < 0)
+                return;
         }
     }
 }
@@ -1316,6 +1379,7 @@ __attribute__((destructor)) static void ncl_ip_fini(void)
     if (host_id >= 0)
         fprintf(f, " static_locks=%d static_collisions=%d nondet_locks=%d", atomic_load(&n_static),
                 atomic_load(&n_static_coll), atomic_load(&n_nondet));
+    fprintf(f, " floating=%d", atomic_load(&n_floating));
     fprintf(f, " threads_per_node=");
     for (int n = 0; n < cfg.nnodes; n++)
         fprintf(f, "%s%d", n ? ";" : "", atomic_load(&node_threads[n]));

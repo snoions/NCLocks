@@ -244,6 +244,11 @@ struct ncl_thread {
     int participant;    /* global participant index (ablation only) */
     uint32_t reqid;     /* SERVER/FASTSRV request id counter (grant slot = local_idx) */
     struct ncl_qnode q;
+    /* Debugging (the interposer's SIGUSR1 dump), written by the thread only: where its
+     * current acquisition is (0 none, 1 queued on the submutex, 2 holds the submutex and
+     * acquires the global lock), and the queue node it uses. */
+    volatile int dbg_phase;
+    struct ncl_qnode *volatile dbg_q;
 };
 
 /* This node's server thread (SERVER/FASTSRV). */
@@ -386,6 +391,11 @@ int ncl_thread_init_node(struct ncl_thread *t, int node, int local_idx);
  * have no try path). 1 = held. */
 void ncl_acquire_q(struct ncl_thread *t, int lock, struct ncl_qnode *q);
 int ncl_try_acquire_q(struct ncl_thread *t, int lock, struct ncl_qnode *q);
+/* Debugging (the interposer's SIGUSR1 dump): lock's state as text into buf[len]: per
+ * node attached in this process that used it, its node-local state (submutex busy = held or
+ * queued, global_held, reactive rx_held, kept), then the shared state (ncl_base_debug).
+ * Not async-signal-safe. */
+int ncl_lock_debug(int lock, char *buf, int len);
 
 void ncl_acquire(struct ncl_thread *t, int lock);
 /* cfg.precise_data: acquire, promising to read or write only inside the given

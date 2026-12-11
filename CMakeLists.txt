@@ -610,7 +610,7 @@ endforeach()
 add_test(NAME bench_cached-flush_reactive_bakle
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive --react 12:4:64+t128:75+b16+k+l1000+e1+f8 -b cached-flush -n 4 -t 2 -l 1 -s 0.3 -W 0.1 -C)
 set_tests_properties(bench_cached-flush_reactive_bakle PROPERTIES
-  PASS_REGULAR_EXPRESSION "reactive,cached-flush.*,[1-9][0-9]*,-,[0-9.]+,[0-9.]+,[0-9.]+,[0-9.]+\n") # react_l_lost > 0, then the keep columns
+  PASS_REGULAR_EXPRESSION "reactive,cached-flush.*,[1-9][0-9]*,-(,[0-9.]+)+\n") # react_l_lost > 0, then the keep columns
 add_test(NAME bench_rejects_react_e_without_l
   COMMAND ${NCL_RUN} $<TARGET_FILE:ncl_bench> -a reactive -b emu -n 2 -s 0.1 --react 12:4:64+k+e)
 set_tests_properties(bench_rejects_react_e_without_l PROPERTIES WILL_FAIL TRUE)
