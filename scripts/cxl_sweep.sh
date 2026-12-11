@@ -176,6 +176,16 @@
 #              the p99 near saturation): KV_NT, Zipf 0.99, L=1024, 2a, KV_RATES, reactive
 #              (REACT_BEST) and with each REPROBE_EXT (+eG[:M]: M = the probe's margin). CSV
 #              columns react_l_reprobes, react_l_lost, react_l_to_bak, react_l_to_tour
+#   appshosts  the programs (APPS) across hosts (NCL_HOSTS, NCL_DEVICE): one copy per host
+#              sharing their locks (scripts/ncl_app_hosts.sh, interposer --host), at APPSH_NT
+#              (nodes x threads per node over ALL copies; N a multiple of the copies), with
+#              real mutexes (--real) and APPSH_ALGS in APPSH_MODES. Each case runs three ways
+#              (APPSH_WHERE): hosts (the copies on their hosts), g1copies (the same copies on
+#              this host, each on CPUs of its own: the control for crossing hosts) and g1 (one
+#              program with all N*T threads on this host, region on the device). Column
+#              where; one row per copy (column copy). The copies do the whole problem each, so
+#              they put several times one program's lock traffic on the shared locks: compare
+#              hosts with g1copies for the cost of crossing hosts.
 #   apps       SPLASH-2x programs (APPS, input APPS_SIZE) through the pthread interposition
 #              library (scripts/ncl_app.sh; all nodes in one process, block thread map),
 #              at APPS_NT: real pthread mutexes unpinned (plain) and with our thread
@@ -351,6 +361,10 @@ APPS_SIZE=${APPS_SIZE:-simlarge}                 # phase apps: PARSEC input size
 APPS_NT=${APPS_NT:-"4x4 8x4 16x2"}               # phase apps: nodes x threads per node
 APPS_ALGS=${APPS_ALGS:-"lamport tour bakery react tour+g2 react+g2"} # phase apps: lock variants
 APPS_MODES=${APPS_MODES:-"phase1 local"}         # phase apps: -M modes for our locks
+APPSH_NT=${APPSH_NT:-"4x8 8x4"}                  # phase appshosts: nodes x threads/node, all copies
+APPSH_ALGS=${APPSH_ALGS:-"react react+keep"}     # phase appshosts: lock variants (as APPS_ALGS)
+APPSH_MODES=${APPSH_MODES:-local}                # phase appshosts: -M modes
+APPSH_WHERE=${APPSH_WHERE:-"hosts g1copies g1"}  # phase appshosts: where each case runs
 APPS_OPTS=${APPS_OPTS:-}                         # phase apps: extra library options for our locks
                                                  # (e.g. --check: abort on a mutual-exclusion violation)
 APPS_POOL=${APPS_POOL:-262144}                   # phase apps: max mutexes (library -l; mapped
@@ -1414,6 +1428,72 @@ apps() {
   done; done
 }
 
+# One case of appshosts, where = hosts | g1copies | g1; rows "rep,config,where,copy,...".
+appsh_run() {
+  local csv=$1 rep=$2 cfg=$3 where=$4 app=$5 N=$6 T=$7; shift 7
+  local o e nh pt
+  nh=$(($(wc -w <<<"$NCL_HOSTS") + 1)) pt=$((N * T / nh))
+  e=$(mktemp)
+  case $where in
+    hosts)
+      o=$(NUMA="${NUMA[*]}" "$ROOT/scripts/ncl_app_hosts.sh" "$app" "$APPS_SIZE" "$pt" "$OUT/apps_work" "$@" 2>"$e") ;;
+    g1copies)
+      # Copy k: its workers' CPUs, then one per node for keep's sweepers.
+      local all=() lists="" k per=$((pt + N / nh)) c
+      for c in $(tr ',' ' ' </sys/devices/system/node/node"$CPUNODE"/cpulist); do
+        if [[ $c == *-* ]]; then all+=($(seq "${c%-*}" "${c#*-}")); else all+=("$c"); fi
+      done
+      [ ${#all[@]} -ge $((nh * per)) ] || die "appshosts g1copies: $((nh * per)) CPUs needed, node $CPUNODE has ${#all[@]}"
+      for ((k = 0; k < nh; k++)); do lists="$lists $(IFS=,; echo "${all[*]:k * per:per}")"; done
+      local fake=() h
+      for ((h = 1; h < nh; h++)); do fake+=("copy$h"); done
+      o=$(NUMA="${NUMA[*]}" NCL_SSH="$ROOT/scripts/fake_ssh.sh" NCL_HOSTS="${fake[*]}" NCL_COPY_CPUS="$lists" \
+          NCL_COPY_WORK=1 "$ROOT/scripts/ncl_app_hosts.sh" "$app" "$APPS_SIZE" "$pt" "$OUT/apps_work_g1c" "$@" 2>"$e") ;;
+    g1)
+      local dev=(--dev "$NCL_DEVICE")
+      [[ " $* " == *" --real "* ]] && dev=()
+      o=$(NUMA="${NUMA[*]}" "$ROOT/scripts/ncl_app.sh" "$app" "$APPS_SIZE" $((N * T)) "$OUT/apps_work" "$@" "${dev[@]}" 2>"$e")
+      [ -n "$o" ] && o="0,$o" ;;
+  esac
+  if [ -z "$o" ] || grep -q "exited\|not built\|WARNING\|no row\|failed" "$e"; then
+    { echo "FAILED: $where $app $N x $T $*"; cat "$e"; } >>"$ERR"
+  fi
+  [ -n "$o" ] && sed "s/^/$rep,$cfg,$where,/" <<<"$o" >>"$csv"
+  rm -f "$e"
+}
+
+appshosts() {
+  [ -n "${NCL_HOSTS:-}" ] && [ -n "${NCL_DEVICE:-}" ] || die "appshosts: set NCL_HOSTS and NCL_DEVICE"
+  local csv=$OUT/appshosts.csv
+  [ -s "$csv" ] || echo "rep,config,where,$("$ROOT/scripts/ncl_app_hosts.sh" -H)" >"$csv"
+  mkdir -p "$OUT/apps_work" "$OUT/apps_work_g1c"
+  local nh=$(($(wc -w <<<"$NCL_HOSTS") + 1)) A=() v app m a w mapat nt
+  for v in $APPSH_ALGS; do case $v in
+    lamport|bakery) A+=("-a $v") ;;
+    tour) A+=("-a tournament") ;;
+    react) A+=("-a reactive --react $REACT_BEST") ;;
+    react+keep) A+=("-a reactive --react $REACT_BEST --keep") ;;
+    bakery+keep) A+=("-a bakery --keep") ;;
+    *) die "APPSH_ALGS: unknown variant $v" ;;
+  esac; done
+  for rep in $(seq "$REPS"); do for c in $MAIN_CFGS; do
+    for nt in $APPSH_NT; do nt_split "$nt"
+      [ $((N % nh)) -eq 0 ] || die "appshosts: $N nodes do not split over $nh copies"
+      for app in $APPS; do
+        mapat=
+        for w in $APPS_WRAP; do [ "$w" = "$app" ] && mapat="--map-at wrap"; done
+        for w in $APPSH_WHERE; do
+          appsh_run "$csv" "$rep" "$c:$nt" "$w" "$app" "$N" "$T" --real -n "$N" -t "$T"
+          for m in $APPSH_MODES; do for a in "${A[@]}"; do
+            [ "$m" = phase1 ] && [[ "$a" == *--keep* ]] && continue
+            appsh_run "$csv" "$rep" "$c:$nt" "$w" "$app" "$N" "$T" $a -M "$m" -n "$N" -t "$T" -l "$APPS_POOL" $mapat ${CFG[$c]} $APPS_OPTS
+          done; done
+        done
+      done
+    done
+  done; done
+}
+
 regress() {
   [ -x "${BENCH_REF:-}" ] || die "regress: set BENCH_REF to the reference ncl_bench"
   [ -x "${KV_REF:-}" ] || die "regress: set KV_REF to the reference ncl_kv"
@@ -1639,6 +1719,7 @@ for ph in $PHASES; do
     kvkeep) kvkeep ;;
     skew) skew ;;
     apps) apps ;;
+    appshosts) appshosts ;;
     regress) regress ;;
     domp1) domp1 ;;
     kvprobe) kvprobe ;;

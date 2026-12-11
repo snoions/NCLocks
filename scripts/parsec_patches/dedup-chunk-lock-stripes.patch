@@ -1,0 +1,105 @@
+--- a/pkgs/kernels/dedup/src/dedupdef.h
++++ b/pkgs/kernels/dedup/src/dedupdef.h
+@@ -154,7 +154,7 @@
+ #ifdef ENABLE_PTHREADS
+     //once a chunk has been added to the global database accesses
+     //to the state require synchronization b/c the chunk is globally viewable
+-    pthread_mutex_t lock;
++    //(lock: chunk_lock(chunk), one of CHUNK_LOCKS mutexes initialised at startup)
+     pthread_cond_t update;
+ #endif //ENABLE_PTHREADS
+   } header;
+@@ -176,6 +176,21 @@
+ #endif //ENABLE_PTHREADS
+ } chunk_t;
+ 
++#ifdef ENABLE_PTHREADS
++/* NCLocks: a chunk's state is guarded by one of CHUNK_LOCKS mutexes chosen by its SHA1,
++ * initialised in Encode() before the pipeline starts, instead of a mutex per chunk
++ * initialised by whichever thread found the chunk first. Mutexes are then initialised in
++ * a fixed order and a chunk maps to the same one in every run, so copies of the program
++ * (one per host) agree on mutex numbers (NCLocks interposer, --map-at init). No thread
++ * holds two chunk locks at once, so sharing a mutex cannot deadlock. */
++#define CHUNK_LOCKS 1021
++extern pthread_mutex_t chunk_locks[CHUNK_LOCKS];
++static inline pthread_mutex_t *chunk_lock(const chunk_t *c) {
++  return &chunk_locks[c->sha1[0] % CHUNK_LOCKS];
++}
++#endif //ENABLE_PTHREADS
++
++
+ 
+ #define LEN_FILENAME 256
+ 
+--- a/pkgs/kernels/dedup/src/encoder.c
++++ b/pkgs/kernels/dedup/src/encoder.c
+@@ -57,6 +57,10 @@
+ #include <hooks.h>
+ #endif //ENABLE_PARSEC_HOOKS
+ 
++#ifdef ENABLE_PTHREADS
++pthread_mutex_t chunk_locks[CHUNK_LOCKS]; //see dedupdef.h
++#endif //ENABLE_PTHREADS
++
+ 
+ #define INITIAL_SEARCH_TREE_SIZE 4096
+ 
+@@ -264,9 +268,9 @@
+   //Find original chunk
+   if(chunk->header.isDuplicate) chunk = chunk->compressed_data_ref;
+ 
+-  pthread_mutex_lock(&chunk->header.lock);
++  pthread_mutex_lock(chunk_lock(chunk));
+   while(chunk->header.state == CHUNK_STATE_UNCOMPRESSED) {
+-    pthread_cond_wait(&chunk->header.update, &chunk->header.lock);
++    pthread_cond_wait(&chunk->header.update, chunk_lock(chunk));
+   }
+ 
+   //state is now guaranteed to be either COMPRESSED or FLUSHED
+@@ -279,7 +283,7 @@
+     //Chunk data has been written to file before, just write SHA1
+     write_file(fd, TYPE_FINGERPRINT, SHA1_LEN, (unsigned char *)(chunk->sha1));
+   }
+-  pthread_mutex_unlock(&chunk->header.lock);
++  pthread_mutex_unlock(chunk_lock(chunk));
+ }
+ #else
+ //NOTE: The serial version relies on the fact that chunks are processed in-order,
+@@ -314,7 +318,7 @@
+     assert(chunk!=NULL);
+     //compress the item and add it to the database
+ #ifdef ENABLE_PTHREADS
+-    pthread_mutex_lock(&chunk->header.lock);
++    pthread_mutex_lock(chunk_lock(chunk));
+     assert(chunk->header.state == CHUNK_STATE_UNCOMPRESSED);
+ #endif //ENABLE_PTHREADS
+     switch (conf->compress_type) {
+@@ -379,7 +383,7 @@
+ #ifdef ENABLE_PTHREADS
+     chunk->header.state = CHUNK_STATE_COMPRESSED;
+     pthread_cond_broadcast(&chunk->header.update);
+-    pthread_mutex_unlock(&chunk->header.lock);
++    pthread_mutex_unlock(chunk_lock(chunk));
+ #endif //ENABLE_PTHREADS
+ 
+      return;
+@@ -491,7 +495,6 @@
+   if (!isDuplicate) {
+     // Cache miss: Create entry in hash table and forward data to compression stage
+ #ifdef ENABLE_PTHREADS
+-    pthread_mutex_init(&chunk->header.lock, NULL);
+     pthread_cond_init(&chunk->header.update, NULL);
+ #endif
+     //NOTE: chunk->compressed_data.buffer will be computed in compression stage
+@@ -1357,6 +1360,11 @@
+   init_stats(&stats);
+ #endif
+ 
++#ifdef ENABLE_PTHREADS
++  for (int i = 0; i < CHUNK_LOCKS; i++)
++    pthread_mutex_init(&chunk_locks[i], NULL);
++#endif
++
+   //Create chunk cache
+   cache = hashtable_create(65536, hash_from_key_fn, keys_equal_fn, FALSE);
+   if(cache == NULL) {

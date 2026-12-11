@@ -77,6 +77,10 @@ set(NCL_DETECT ${CMAKE_SOURCE_DIR}/scripts/ncl_detect.sh 5)
 # the report must show its mutexes mapped and a block thread map.
 set(IP_RUN ${CMAKE_COMMAND} -E env LD_PRELOAD=$<TARGET_FILE:ncl_interpose>)
 add_test(NAME ip_test_plain COMMAND $<TARGET_FILE:ncl_ip_test> 8 20000 16 20000)
+# --host: two copies of the program share one region (one per host on the real system).
+add_test(NAME ip_copies COMMAND sh ${CMAKE_SOURCE_DIR}/tests/ip_copies.sh
+         $<TARGET_FILE:ncl_interpose> $<TARGET_FILE:ncl_ip_test>)
+set_tests_properties(ip_copies PROPERTIES PASS_REGULAR_EXPRESSION "ip_copies: PASS" TIMEOUT 120)
 foreach(alg lamport tournament bakery reactive)
   foreach(m phase1 local)
     add_test(NAME ip_cached-flush_${alg}_${m}

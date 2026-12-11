@@ -50,6 +50,8 @@
  * 16384), -B BACKOFF, -L DEV_LAT_NS, -U uniform|split, --react S, --retain,
  * --retain-check|poll|lease|max|probe ARG, --keep [--keep-poll|lease US, --keep-holder on|off,
  * --keep-pin sibling|none|cpus:LIST, --keep-min-hits K], --cond ncl|litl, --conds C, --cond-poll US,
+ * --host H/NH and --create (one copy of the program per host, sharing the locks in --dev:
+ * see host_id below; scripts/ncl_app_hosts.sh),
  * --barrier ncl|real, --barriers B, --map-at init|lock|wrap, --dev PATH (the shared region in
  * PATH, e.g. a devdax device, instead of an anonymous memfd), --map-dump FILE (measurement:
  * write "address lock" per locked mutex at exit; compare runs under setarch -R), --hot K, --hot-window|lease|admit ARG
@@ -156,6 +158,14 @@ static const char *const map_at_names[] = {"lock", "init", "wrap"};
 static const char *map_dump; /* --map-dump FILE: "address lock" of every locked mutex at exit */
 static const char *dev_path;  /* --dev PATH: the shared region in this file (devdax), else a memfd */
 static int reuse; /* --reuse-stats */
+/* --host H/NH: this process is copy H of NH copies of the program, one per host, sharing
+ * the region in --dev (created beforehand by one process with --create). It attaches only
+ * nodes node_lo..node_hi-1 (blocks as scripts/ncl_run.sh: H*N/NH ...); mutexes map to the
+ * same locks in every copy (--map-at init); each copy has pthread barriers of its own
+ * (bar_pool per copy); the copies meet at a start barrier (index NH * bar_pool) and at exit
+ * (ncl_node_detach). */
+static int host_id = -1, nhosts = 1, create_only = 0, node_lo = 0, node_hi = 0;
+static uint64_t opts_tag; /* FNV-1a of NCL_OPTS minus per-copy options, and NCL_RUN_ID */
 static int cond_litl = 0, cond_pool = 1024; /* --cond ncl|litl, --conds C */
 static int bar_real = 0, bar_pool = 256;    /* --barrier ncl|real, --barriers B */
 static const char *stats_path;
@@ -232,6 +242,14 @@ static int parse_opts(const char *s)
             else return -1;
         }
         else if (!strcmp(o, "--dev")) { ARG(); dev_path = strdup(a); }
+        else if (!strcmp(o, "--host")) {
+            ARG();
+            if (sscanf(a, "%d/%d", &host_id, &nhosts) != 2 || nhosts < 1 || host_id < 0 || host_id >= nhosts) {
+                fprintf(stderr, "ncl_interpose: --host H/NH, 0 <= H < NH\n");
+                return -1;
+            }
+        }
+        else if (!strcmp(o, "--create")) create_only = 1;
         else if (!strcmp(o, "--map-dump")) { ARG(); map_dump = strdup(a); }
         else if (!strcmp(o, "--nopin")) pin = 0;
         else if (!strcmp(o, "--real")) real_mode = 1;
@@ -260,7 +278,6 @@ static int parse_opts(const char *s)
         }
 #undef ARG
     }
-    free(buf);
     if (cfg.nnodes < 1 || cfg.nnodes > NCL_MAX_NODES || map_T < 1 || pool < 1 || cond_pool < 1 ||
         bar_pool < 1) {
         fprintf(stderr, "ncl_interpose: -n 1..%d, -t >= 1, -l >= 1, --conds >= 1, --barriers >= 1\n",
@@ -279,6 +296,47 @@ static int parse_opts(const char *s)
         fprintf(stderr, "ncl_interpose: not with emu (several nodes in one process)\n");
         return -1;
     }
+    node_lo = 0;
+    node_hi = cfg.nnodes;
+    if (host_id >= 0) {
+        if (cfg.nnodes < nhosts) {
+            fprintf(stderr, "ncl_interpose: --host: -n %d is fewer nodes than %d hosts\n", cfg.nnodes, nhosts);
+            return -1;
+        }
+        node_lo = host_id * cfg.nnodes / nhosts;
+        node_hi = (host_id + 1) * cfg.nnodes / nhosts;
+        if (!real_mode && !dev_path) {
+            fprintf(stderr, "ncl_interpose: --host needs --dev (the shared device)\n");
+            return -1;
+        }
+        const char *rid = getenv("NCL_RUN_ID");
+        if (!real_mode && (!rid || !*rid)) {
+            fprintf(stderr, "ncl_interpose: --host needs NCL_RUN_ID (the same, fresh, in every copy)\n");
+            return -1;
+        }
+        /* Every copy must run with the same options: hash them, without the ones that
+         * differ per copy, and the run ID (a region from another run is refused). */
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (int i = 0; i < n; i++) {
+            if (!strcmp(tok[i], "--host") || !strcmp(tok[i], "--stats") || !strcmp(tok[i], "--map-dump") ||
+                !strcmp(tok[i], "--cpus")) {
+                i++;
+                continue;
+            }
+            if (!strcmp(tok[i], "--create"))
+                continue;
+            for (const char *q = tok[i]; *q; q++)
+                h = (h ^ (unsigned char)*q) * 0x100000001b3ull;
+            h = (h ^ ' ') * 0x100000001b3ull;
+        }
+        for (const char *q = rid ? rid : ""; *q; q++)
+            h = (h ^ (unsigned char)*q) * 0x100000001b3ull;
+        opts_tag = h;
+    } else if (create_only) {
+        fprintf(stderr, "ncl_interpose: --create only with --host\n");
+        return -1;
+    }
+    free(buf); /* tok[] points into it */
     return 0;
 }
 
@@ -302,7 +360,41 @@ static unsigned hash(uintptr_t k) { return (unsigned)(((k >> 3) * 0x9e3779b97f4a
  * robust 16, priority inherit 32, protect 64, process-shared 128. */
 static int kind_is_real(int kind) { return (kind & 3) == 1 || (kind & 3) == 2 || (kind & (16 | 32 | 64 | 128)); }
 
-static int decide(const pthread_mutex_t *m, int force_real)
+/* --host: a mutex first seen at its lock (a static PTHREAD_MUTEX_INITIALIZER one, or one
+ * locked before init) gets lock pool - STATIC_SLOTS + slot, slot = hash(module name, offset
+ * in the module) mod STATIC_SLOTS, probing past slots other mutexes took: the same lock in
+ * every copy whatever the load address (first-lock order differs between copies, and
+ * different lock numbers in different copies can deadlock across copies). A mutex outside
+ * any module (heap, never initialised) is numbered in first-lock order (nondet_locks). */
+#define STATIC_SLOTS 4096
+static _Atomic uintptr_t static_owner[STATIC_SLOTS];
+static _Atomic int n_static, n_static_coll, n_nondet, n_seq;
+static int decide_static(const pthread_mutex_t *m)
+{
+    Dl_info di;
+    if (!dladdr(m, &di) || !di.dli_fname || !di.dli_fbase)
+        return -1;
+    const char *b = strrchr(di.dli_fname, '/');
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const char *q = b ? b + 1 : di.dli_fname; *q; q++)
+        h = (h ^ (unsigned char)*q) * 0x100000001b3ull;
+    h ^= (uint64_t)((uintptr_t)m - (uintptr_t)di.dli_fbase);
+    h *= 0x9e3779b97f4a7c15ull;
+    for (unsigned i = 0; i < STATIC_SLOTS; i++) {
+        const unsigned slot = (unsigned)((h >> 32) + i) % STATIC_SLOTS;
+        uintptr_t z = 0;
+        if (atomic_compare_exchange_strong(&static_owner[slot], &z, (uintptr_t)m) || z == (uintptr_t)m) {
+            atomic_fetch_add(&n_static, 1);
+            if (i)
+                atomic_fetch_add(&n_static_coll, 1);
+            return pool - STATIC_SLOTS + (int)slot;
+        }
+    }
+    fatal("more than 4096 static mutexes");
+    return -1;
+}
+
+static int decide(const pthread_mutex_t *m, int force_real, int at_init)
 {
     if (!atomic_load_explicit(&ready, memory_order_acquire)) {
         atomic_fetch_add(&nreal_early, 1);
@@ -312,10 +404,18 @@ static int decide(const pthread_mutex_t *m, int force_real)
         atomic_fetch_add(&nreal, 1);
         return 1;
     }
-    int i = atomic_fetch_add(&nmapped, 1);
+    const int seq = host_id >= 0 ? pool - STATIC_SLOTS : pool; /* --host: the rest for statics */
+    atomic_fetch_add(&nmapped, 1);
+    if (host_id >= 0 && !at_init) {
+        int x = decide_static(m);
+        if (x >= 0)
+            return x + 2;
+        atomic_fetch_add(&n_nondet, 1);
+    }
+    int i = atomic_fetch_add(&n_seq, 1); /* init order (or first-lock order) */
     if (map_at == MAP_AT_WRAP)
-        return i % pool + 2;
-    if (i >= pool) {
+        return i % seq + 2;
+    if (i >= seq) {
         fprintf(stderr, "ncl_interpose: more than %d mutexes: raise -l%s\n", pool,
                 map_at == MAP_AT_INIT ? " (or --map-at lock|wrap)" : "");
         abort();
@@ -323,8 +423,9 @@ static int decide(const pthread_mutex_t *m, int force_real)
     return i + 2;
 }
 
-/* The entry of m, inserted (decide) on first sight. Returns the slot. */
-static struct ment *map_find(const pthread_mutex_t *m, int force_real)
+/* The entry of m, inserted (decide) on first sight. Returns the slot. at_init: from
+ * pthread_mutex_init (else its first lock). */
+static struct ment *map_find(const pthread_mutex_t *m, int force_real, int at_init)
 {
     const uintptr_t k = (uintptr_t)m;
     for (unsigned i = 0, h = hash(k);; i++) {
@@ -333,7 +434,7 @@ static struct ment *map_find(const pthread_mutex_t *m, int force_real)
         if (!cur) {
             uintptr_t z = 0;
             if (atomic_compare_exchange_strong(&e->key, &z, k)) {
-                atomic_store_explicit(&e->idx, decide(m, force_real), memory_order_release);
+                atomic_store_explicit(&e->idx, decide(m, force_real, at_init), memory_order_release);
                 return e;
             }
             cur = z;
@@ -363,7 +464,7 @@ static struct ment *map_lookup(const pthread_mutex_t *m)
 /* Our lock index of m, or -1 for a real pthread mutex. */
 static inline int lock_of(const pthread_mutex_t *m)
 {
-    struct ment *e = map_find(m, 0);
+    struct ment *e = map_find(m, 0, 0);
     int x;
     while (!(x = atomic_load_explicit(&e->idx, memory_order_acquire)))
         ncl_cpu_relax();
@@ -483,8 +584,8 @@ static _Atomic uint64_t n_try_busy, n_try_ok, n_timedlock, n_cond_waits, n_forei
 
 static void thread_register(int k)
 {
-    const int N = cfg.nnodes;
-    const int node = map_rr ? k % N : (k / map_T) % N;
+    const int N = node_hi - node_lo; /* this process's nodes (all, without --host) */
+    const int node = node_lo + (map_rr ? k % N : (k / map_T) % N);
     const int li = atomic_fetch_add(&node_threads[node], 1);
     if (li >= MAX_SLOTS)
         fatal("more than 64 threads on one node");
@@ -587,14 +688,14 @@ EXPORT int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *att
     struct ment *e = map_lookup(m);
     if (!e) {
         if (map_at != MAP_AT_LOCK && !real_mode && atomic_load_explicit(&ready, memory_order_acquire))
-            map_find(m, 0);
+            map_find(m, 0, 1);
         return 0;
     }
     int x;
     while (!(x = atomic_load_explicit(&e->idx, memory_order_acquire)))
         ncl_cpu_relax();
     if (atomic_load(&ready) && !real_mode && (x == 1) != !!kind_is_real(m->__data.__kind))
-        atomic_store(&e->idx, decide(m, kind_is_real(m->__data.__kind)));
+        atomic_store(&e->idx, decide(m, kind_is_real(m->__data.__kind), 1));
     return 0;
 }
 
@@ -880,7 +981,10 @@ EXPORT int pthread_barrier_wait(pthread_barrier_t *b)
     }
     atomic_fetch_add_explicit(&n_bar_waits, 1, memory_order_relaxed);
     struct tstate *s = me();
-    return ncl_barrier_wait(&s->t, bi - 1, atomic_load_explicit(&e->count, memory_order_relaxed))
+    /* --host: each copy has barriers of its own (bar_pool per copy): a shared one would
+     * give one serial thread for all copies, and programs use it (bodytrack's AckCmd). */
+    return ncl_barrier_wait(&s->t, bi - 1 + (host_id > 0 ? host_id * bar_pool : 0),
+                            atomic_load_explicit(&e->count, memory_order_relaxed))
                ? PTHREAD_BARRIER_SERIAL_THREAD
                : 0;
 }
@@ -1010,11 +1114,30 @@ __attribute__((constructor)) static void ncl_ip_init(void)
     cfg.nlocks = pool;
     cfg.nconds = cond_litl ? 0 : cond_pool;
     cfg.nbarriers = bar_real ? 0 : bar_pool;
+    if (host_id >= 0 && pool <= 2 * STATIC_SLOTS)
+        fatal("--host needs -l > 8192 (4096 locks are kept for static mutexes)");
+    if (host_id >= 0) {
+        cfg.nbarriers = nhosts * bar_pool + 1; /* the copies' barriers, then the start barrier */
+        cfg.app_tag = opts_tag;
+        ncl_keep_pin_lo = node_lo;
+        ncl_keep_pin_hi = node_hi;
+    }
     cfg.data_size = NCL_CACHELINE; /* no protected data: lock cost only */
-    if (ncl_sys_create(&cfg, dev_path) < 0)
-        fatal("cannot create the shared region");
-    ncl_sys_publish();
-    for (int n = 0; n < cfg.nnodes; n++)
+    if (create_only) {
+        /* One process (the launcher's, e.g. running /bin/true) creates the region; every
+         * copy then attaches. The mutex wrappers stay real here (ready is never set). */
+        if (ncl_sys_create(&cfg, dev_path) < 0)
+            fatal("cannot create the shared region");
+        ncl_sys_publish();
+        fprintf(stderr, "ncl_interpose: created the region for %d copies in %s\n", nhosts, dev_path);
+        return;
+    }
+    if (host_id >= 0 ? ncl_sys_attach(&cfg, dev_path) < 0 : ncl_sys_create(&cfg, dev_path) < 0)
+        fatal(host_id >= 0 ? "cannot attach to the shared region (created with --create, same options and NCL_RUN_ID?)"
+                           : "cannot create the shared region");
+    if (host_id < 0)
+        ncl_sys_publish();
+    for (int n = node_lo; n < node_hi; n++)
         if (ncl_node_attach(n) < 0)
             fatal("cannot attach a node");
     aux = calloc((size_t)pool, sizeof *aux); /* zeroed = PTHREAD_MUTEX_INITIALIZER */
@@ -1070,6 +1193,12 @@ __attribute__((constructor)) static void ncl_ip_init(void)
             atomic_fetch_add_explicit(&map[i].used, 0, memory_order_relaxed);
     }
     thread_register(atomic_fetch_add(&next_k, 1)); /* the main thread: k = 0 */
+    if (host_id >= 0) {
+        /* Start together: the copies' main threads meet at the last barrier. */
+        ncl_barrier_wait(&ts.t, cfg.nbarriers - 1, (unsigned)nhosts);
+        fprintf(stderr, "ncl_interpose: copy %d of %d (nodes %d-%d) started\n", host_id, nhosts,
+                node_lo, node_hi - 1);
+    }
     t_ready = mono_s();
     atomic_store_explicit(&ready, 1, memory_order_release);
 }
@@ -1079,6 +1208,10 @@ __attribute__((destructor)) static void ncl_ip_fini(void)
     if (!atomic_load(&ready))
         return;
     const double t_end = mono_s();
+    /* --host: stay until every copy is done: another copy may wait for a lock this one's
+     * sweeper keeps (detach releases kept locks, then waits for every node). */
+    if (host_id >= 0 && !real_mode)
+        ncl_node_detach();
     struct ncl_node_stats st;
     memset(&st, 0, sizeof st);
     if (!real_mode)
@@ -1178,7 +1311,11 @@ __attribute__((destructor)) static void ncl_ip_fini(void)
             fprintf(f, "%s%.4f", b ? ";" : "", n_reuse_same[b] / d);
         fprintf(f, " reuse_run=%.1f", n_reuse_runs ? (double)tot / (double)n_reuse_runs : 0.0);
     }
-    fprintf(f, " setup_s=%.3f run_s=%.3f", t_ready - t_start, t_end - t_ready);
+    fprintf(f, " setup_s=%.3f run_s=%.3f host=%d/%d", t_ready - t_start, t_end - t_ready,
+            host_id < 0 ? 0 : host_id, nhosts);
+    if (host_id >= 0)
+        fprintf(f, " static_locks=%d static_collisions=%d nondet_locks=%d", atomic_load(&n_static),
+                atomic_load(&n_static_coll), atomic_load(&n_nondet));
     fprintf(f, " threads_per_node=");
     for (int n = 0; n < cfg.nnodes; n++)
         fprintf(f, "%s%d", n ? ";" : "", atomic_load(&node_threads[n]));

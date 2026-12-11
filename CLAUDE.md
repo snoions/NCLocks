@@ -272,6 +272,26 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   or `--full`. g1/g2 via `--retain`, `--hot K`; shared stripes `--share G[:adj|far|rand]`
   (affinity to the partition of a group of G nodes). Every read and the final state are verified; `--debug ...` knobs must FAIL
   on emu (ctests `kv_*`). Sweep phase `kv`.
+- Applications over several hosts (not run on the hosts yet): `scripts/ncl_app_hosts.sh APP SIZE
+  THREADS WORKDIR OPTS` runs one copy of the program per host (`NCL_HOSTS`), all sharing their
+  locks in `NCL_DEVICE`: host 0 runs `--create` under `/bin/true`, then every copy runs with
+  `--host k/NH` (nodes k*N/NH..., `-n` = nodes over all copies) and attaches (fingerprint:
+  options without per-copy ones, plus `NCL_RUN_ID`), meets the others at a start barrier and
+  waits for them at exit (`ncl_node_detach`: kept locks released). Mutexes map in init order
+  (the same lock for the same mutex in every copy; mismatched numbers could deadlock across
+  copies); static ones (first seen at their lock) by hash of module name and offset into the
+  last 4096 locks (`static_locks`, `static_collisions`), other first-lock mutexes in timing
+  order (`nondet_locks`, should be 0); pthread barriers per copy (a shared one would give one
+  serial thread for all copies: bodytrack's `AckCmd` relies on it). Lock cost only, as on one
+  host. One CSV row per copy (column `copy`); the run's time is the slowest copy's. dedup needs
+  `dedup-chunk-lock-stripes` (below). ctest `ip_copies`. Copies on one host (a control):
+  `NCL_SSH=scripts/fake_ssh.sh`, `NCL_COPY_CPUS` (copy k's `--cpus`, else all copies pin
+  from the same CPUs), `NCL_COPY_WORK=1` (a work directory per copy). Sweep phase `appshosts`
+  (`APPSH_NT` nodes x threads over all copies, `APPSH_ALGS`, `APPSH_MODES`, `APPSH_WHERE` =
+  hosts / g1copies / g1: the copies across hosts, the same copies on this host, one program
+  on this host; CSV columns `where`, `copy`). The copies each do the whole problem, so the
+  shared locks see several times one program's lock traffic: crossing hosts = hosts vs
+  g1copies. Inputs per copy in g1copies: ~1.4 GB at simlarge (dedup 193 MB each).
 - `interpose/ncl_interpose.c` -> `build/libncl_interpose.so` (design §6.1): LD_PRELOAD
   pthread interposition, LiTL-style, for unmodified programs (SPLASH-2x / PARSEC).
   `NCL_OPTS="-a ALG -b cached-flush|uc -M phase1|local -n N -t T ..."` (g1/g2 tuning `--retain-*`, `--hot-*` as in `ncl_bench`); all N nodes live
@@ -313,7 +333,12 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   glibc: fmm `gets`, fmm's tree-merge race (`fmm-remove-race`: `RemoveBoxFromGrid` removed a
   box another thread had turned into a parent, orphaning its children: rare hangs in
   `SetColleagues`, more frequent with slower locks), ferret `HUGE`, canneal's missing return, bodytrack/facesim C++98, x264
-  `-no-pie`, OpenSSL docs), then `bin/parsecmgmt -a build -p splash2x.APP|parsec.APP -c
+  `-no-pie`, OpenSSL docs; and for runs over several hosts, `dedup-chunk-lock-stripes`: a
+  chunk's state is guarded by one of 1021 mutexes chosen by its SHA1 and initialised at
+  startup, instead of a mutex per chunk initialised by whichever thread found it first, so
+  mutexes map to the same locks in every run (two runs: 100% of 37.9k locked mutexes, against
+  44% unpatched; output byte-identical), changing the program: rerun dedup's single-host
+  numbers with it), then `bin/parsecmgmt -a build -p splash2x.APP|parsec.APP -c
   gcc-pthreads`. facesim and x264 still crash without the library; PARSEC's raytrace needs
   the X11 headers for Mesa. `scripts/parsec_pack.sh SIZE OUT.tar.gz splash|parsec|APP...`
   packs only the binaries, inputs and runconfs (simlarge: splash 7 MB, parsec 147 MB) for

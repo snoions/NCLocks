@@ -793,6 +793,7 @@ int ncl_keep_min_hits = 8;
  * batches (dev box 8x1: 7.4M acq/s, fairness 0.98 without it; 1.7M, as without keep,
  * with it). */
 int ncl_keep_holder = 0, ncl_keep_pin = 1, ncl_keep_pin_tpn = 0, ncl_keep_spin = 0;
+int ncl_keep_pin_lo = 0, ncl_keep_pin_hi = 0; /* hi > lo: only nodes lo..hi-1 here, slots from 0 */
 static int keep_cpus[NCL_MAX_NODES], keep_ncpus; /* ncl_keep_pin 2: --keep-pin cpus:LIST */
 
 int ncl_keep_opt(const char *opt, const char *arg)
@@ -919,7 +920,14 @@ static int keep_is_worker_cpu(int c, int nworkers)
 static int keep_sweeper_cpu(int node)
 {
     const int T = ncl_keep_pin_tpn > 0 ? ncl_keep_pin_tpn : (cfg.threads_per_node > 0 ? cfg.threads_per_node : 1);
-    const int N = cfg.nnodes, nworkers = N * T, ncpu = ncl_cpus_count();
+    /* ncl_keep_pin_hi > lo (interposer, one process per host): this process holds nodes
+     * lo..hi-1 only and their workers use slots from 0; plan for those nodes alone. */
+    const int lo = ncl_keep_pin_hi > ncl_keep_pin_lo ? ncl_keep_pin_lo : 0;
+    const int N = ncl_keep_pin_hi > ncl_keep_pin_lo ? ncl_keep_pin_hi - lo : cfg.nnodes;
+    const int nworkers = N * T, ncpu = ncl_cpus_count();
+    node -= lo;
+    if (node < 0 || node >= N)
+        return -1;
     int cpu[NCL_MAX_NODES];
     /* Pass 1: every node's first worker CPU whose sibling no worker uses. Siblings of
      * different nodes' workers differ, so these never collide. */
