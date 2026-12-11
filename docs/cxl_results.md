@@ -3206,3 +3206,77 @@ now prints every failed check on stderr (`BAD read|final`: key, stripe, node, st
 version, first bad word, and whether the value is an older version, i.e. stale, or none, i.e.
 torn or foreign; and the version-sum difference for lost updates), which the sweep keeps in
 `errors.log`. Keep is not model-checked.
+
+## SPLASH-2x as copies across four hosts (`appshosts`, 2026-12-11 02:27)
+
+`results/cxl_20261211_0227_apps4h`: build 7eba89a, simlarge, 2a, cf + clwb, region in `dax0.0`,
+2 reps, medians of the slowest copy's `run_s`. `4x8` / `8x4` = nodes x threads per node over all
+copies (one / two nodes per host; 8 threads per copy). hosts = one copy per host (g1-g4);
+g1copies = the same four copies on g1, each on CPUs of its own; g1 = one 32-thread program on g1.
+All SPLASH-2x runs exit 0, `nondet_locks` 0, copies within 3% of each other (median). PARSEC:
+next section.
+
+**Lock cost (ours / real mutexes in the same placement), geomean over the 9 programs:**
+
+| | hosts | g1copies | g1 (one program) |
+|---|---|---|---|
+| reactive, 4x8 | 1.95 (0.99-5.35) | 1.92 (0.95-6.08) | 1.28 (0.92-1.74) |
+| reactive + keep, 4x8 | 1.77 | 1.78 | 1.22 |
+| reactive, 8x4 | 2.02 (0.98-5.87) | 2.00 (1.00-6.36) | 1.43 (1.01-2.40) |
+| reactive + keep, 8x4 | 1.92 | 1.94 | 1.40 |
+
+- **Crossing hosts adds almost nothing to the lock cost:** hosts against g1copies 1.95 / 1.92
+  and 2.02 / 2.00. Per program the most is barnes (2.68 / 2.21 at 4x8) and fmm (1.92 / 1.70);
+  raytrace and volrend are lower across hosts.
+- **The copies overstate the cost of programs with hot locks:** radiosity 5.2-6.0x and raytrace
+  5.3-6.4x as copies against 1.5-2.4x as one program: four copies each doing the whole problem
+  put four times the traffic on the same few locks (radiosity's task queues, raytrace's ray
+  counter). Programs whose locks are cold (ocean, water) cost ~1.0x everywhere.
+- Real mutexes alone run 0.58-0.65x as long on four hosts as four copies on g1 for ocean_cp /
+  ocean_ncp (memory bandwidth shared on one host), ~1.0x otherwise.
+- One program on g1 with the pool: 1.28x (4x8) / 1.43x (8x4); keep 1.22x / 1.40x (barnes 1.50 /
+  1.60, radiosity 1.26 / 1.63 with keep).
+
+## PARSEC as copies across four hosts (`appshosts`, 2026-12-11 03:13)
+
+`results/cxl_20261211_0313_apps4h`: same setup as the SPLASH-2x run above (build 7eba89a,
+simlarge, 2a, cf + clwb, `dax0.0`, 2 reps, medians of the slowest copy's `run_s`), PARSEC
+`fluidanimate` (`--map-at wrap`), streamcluster, dedup (with `dedup-chunk-lock-stripes`),
+bodytrack, vips, ferret; 8 threads per copy.
+
+**Lock cost (ours / real mutexes in the same placement):**
+
+| | hosts R / +keep | g1copies R / +keep | g1 R / +keep |
+|---|---|---|---|
+| bodytrack 4x8 / 8x4 | 1.00 / 2.97, 1.06 / 5.28 | 1.07 / 3.01, 1.06 / 6.09 | 0.95 / 1.98, 0.97 / 3.20 |
+| dedup | 1.64 / 1.77, 1.65 / 1.88 | (3.90 / 5.54, 13.9 / timeout) | 1.15 / 1.06, 1.28 / 1.49 |
+| ferret | 0.99 / 1.07, 0.99 / 2.51 | (11.8 / 11.9, timeout / timeout) | 1.42 / 2.13, 1.78 / 3.72 |
+| fluidanimate | 17.9 / 27.3, 18.6 / 29.5 | 14.1 / 27.9, 13.8 / 29.6 | 6.33 / 4.51, 6.25 / 3.80 |
+| streamcluster | 6.53 / 9.96, 4.64 / 61.6 | 6.60 / 9.83, 5.23 / 67.0 | 2.46 / 3.41, 2.15 / 3.15 |
+| vips | 1.07 / 16.7, 1.05 / 20.3 | (5.56 / 31.3, 4.89 / 40.8) | 1.11 / 4.90, 1.02 / 5.95 |
+| **geomean, 6 programs** | 2.42 / 5.42, 2.32 / 9.85 | not comparable | 1.73 / 2.64, 1.77 / 3.29 |
+
+- **g1copies is not a valid control for dedup, ferret and vips:** the copies' CPU lists hold
+  T + 1 CPUs (`NCL_COPY_CPUS`, sized for the program's worker threads), but these pipeline
+  programs start more threads than their thread argument (8: dedup 27, ferret 35, vips 11), so
+  each copy runs 11-35 threads on 9-10 CPUs; real mutexes are 1.4-1.5x slower there than on
+  four hosts (dedup, ferret), and our spinning locks collapse (4-14x, three 600 s timeouts).
+  Four copies of ferret (140 threads) do not fit on g1's 60 socket-0 cores in any case.
+- **Crossing hosts,** where the control is valid: bodytrack 1.00 / 1.07 and streamcluster 6.53 /
+  6.60 (4x8) the same; fluidanimate 17.9 against 14.1 (1.27x, 1.35x at 8x4), the most of all 15
+  programs (barnes 1.21x was the most in SPLASH-2x). fluidanimate's per-cell locks are each taken
+  by every copy (one node per copy), so nearly every acquisition is a cross-node one.
+- **The copies inflate fluidanimate and streamcluster** (17.9x / 6.5x against 6.3x / 2.5x as one
+  program on g1), as they inflated radiosity and raytrace: four copies put four times the
+  traffic on the same locks and barriers.
+- **Keep across copies is harmful:** vips 16.7-20.3x, streamcluster 61.6x at 8x4, bodytrack
+  3.0-5.3x, against 1.0-6.5x without keep; on g1 keep also costs vips (4.9-6.0x) and bodytrack
+  (2.0-3.2x). Keep stays off for applications.
+- The programs that hold few hot locks (bodytrack, ferret, vips) cost 0.99-1.07x across four
+  hosts without keep; dedup 1.64x (1.15-1.28x as one program).
+
+**All 15 programs** (9 SPLASH-2x + 6 PARSEC, geomean of the medians above), reactive:
+four hosts 2.13x (4x8) / 2.14x (8x4), one program on g1 1.44x / 1.56x; with keep 2.77x / 3.69x
+and 1.66x / 1.97x. Without the oversubscribed three, hosts against g1copies is 2.44 / 2.39 (4x8)
+and 2.46 / 2.40 (8x4): crossing hosts costs ~2% overall, and the copies' shared traffic, not the
+hosts, makes most of the difference to one program.
