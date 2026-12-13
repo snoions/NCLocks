@@ -598,6 +598,35 @@ static _Atomic int next_k, node_threads[NCL_MAX_NODES];
 static _Atomic uint64_t n_try_busy, n_try_ok, n_timedlock, n_cond_waits, n_foreign_unlock;
 static _Atomic int n_floating; /* --pin workers: threads beyond the N*T workers (run anywhere on --cpus) */
 
+/* CPUs for threads beyond the N*T workers (--pin all): the slots after the workers in
+ * list order, as before, but without the keep sweepers' CPUs: in list order the sweepers
+ * took exactly the CPUs these threads land on (vips 3, streamcluster 33 extra threads at
+ * 32 workers; g1 2026-12-12: the waits there found their CPU shared). */
+static int *extra_cpus, n_extra_cpus;
+static pthread_once_t extra_once = PTHREAD_ONCE_INIT;
+
+static void extra_cpus_init(void)
+{
+    const int N = node_hi - node_lo, W = N * map_T, ncpu = ncl_cpus_count();
+    extra_cpus = malloc(sizeof(int) * (size_t)(ncpu > 0 ? ncpu : 1));
+    if (!extra_cpus || ncpu <= 0)
+        return;
+    for (int j = 0; j < ncpu; j++) {
+        int c = ncl_cpu_slot(W + j), skip = 0;
+        for (int n = node_lo; n < node_hi && !real_mode && !skip; n++)
+            skip = ncl_keep_sweeper_cpu_plan(n) == c;
+        if (!skip)
+            extra_cpus[n_extra_cpus++] = c;
+    }
+}
+
+static int extra_cpu(int k)
+{
+    pthread_once(&extra_once, extra_cpus_init);
+    const int W = (node_hi - node_lo) * map_T;
+    return n_extra_cpus ? extra_cpus[(k - W) % n_extra_cpus] : ncl_cpu_slot(k);
+}
+
 static void thread_register(int k)
 {
     const int N = node_hi - node_lo; /* this process's nodes (all, without --host) */
@@ -610,8 +639,10 @@ static void thread_register(int k)
     for (int i = 0; i < MAX_HELD; i++)
         ts.held_lock[i] = -1;
     if (pin) {
-        if (k < N * map_T || pin_all) {
+        if (k < N * map_T) {
             ncl_pin_self(ncl_cpu_slot(k));
+        } else if (pin_all) {
+            ncl_pin_self(extra_cpu(k));
         } else {
             ncl_pin_self_list();
             atomic_fetch_add_explicit(&n_floating, 1, memory_order_relaxed);
@@ -1381,6 +1412,23 @@ __attribute__((destructor)) static void ncl_ip_fini(void)
         fprintf(f, " static_locks=%d static_collisions=%d nondet_locks=%d", atomic_load(&n_static),
                 atomic_load(&n_static_coll), atomic_load(&n_nondet));
     fprintf(f, " floating=%d", atomic_load(&n_floating));
+    fprintf(f, " yields=%llu yield_shared_waits=%llu yield_shared_cpus=", atomic_load(&ncl_yield_count),
+            atomic_load(&ncl_yield_shared_waits));
+    {
+        int first = 1;
+        for (int c = 0; c < 64 * NCL_YIELD_CPU_WORDS; c++)
+            if (atomic_load(&ncl_yield_shared_cpus[c / 64]) >> (c % 64) & 1) {
+                fprintf(f, "%s%d", first ? "" : ";", c);
+                first = 0;
+            }
+        if (first)
+            fprintf(f, "-");
+    }
+    if (cfg.keep) {
+        fprintf(f, " keep_sweeper_cpus=");
+        for (int n = node_lo; n < node_hi; n++)
+            fprintf(f, "%s%d", n > node_lo ? ";" : "", ncl_keep_sweeper_cpu[n]);
+    }
     fprintf(f, " threads_per_node=");
     for (int n = 0; n < cfg.nnodes; n++)
         fprintf(f, "%s%d", n ? ";" : "", atomic_load(&node_threads[n]));

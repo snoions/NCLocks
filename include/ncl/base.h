@@ -609,6 +609,11 @@ void ncl_tour_drop(struct ncl_base *b, int i, int lowest, int waiter, struct ncl
  * --backoff-yield N (8; 0 = never yield). */
 extern unsigned ncl_backoff_cap;
 extern unsigned ncl_backoff_yield_every;
+/* Diagnostics (interposer report): yields, waits that found their CPU shared (a yield took
+ * >= NCL_BACKOFF_SHARED_NS), and the CPUs where that happened (bitmap). */
+#define NCL_YIELD_CPU_WORDS 8
+extern _Atomic unsigned long long ncl_yield_count, ncl_yield_shared_waits;
+extern _Atomic uint64_t ncl_yield_shared_cpus[NCL_YIELD_CPU_WORDS];
 #ifndef NCL_BACKOFF_YIELD_AFTER
 #define NCL_BACKOFF_YIELD_AFTER 16
 #endif

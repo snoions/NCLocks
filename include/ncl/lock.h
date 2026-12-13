@@ -326,6 +326,11 @@ extern int ncl_keep_poll_us, ncl_keep_lease_us, ncl_debug_keep, ncl_keep_min_hit
 /* ncl_keep_spin (`--keep-wait pause`, default 0 = sleep): the sweeper waits between polls
  * by spinning on pause instead of nanosleep. */
 extern int ncl_keep_holder, ncl_keep_pin, ncl_keep_pin_tpn, ncl_keep_spin;
+/* Diagnostics: node n's sweeper CPU once pinned, else -1 (interposer report). */
+extern int ncl_keep_sweeper_cpu[NCL_MAX_NODES];
+/* The CPU node `node`'s keep sweeper pins itself to (-1: no keep, unpinned or none free).
+ * The interposer pins a program's threads beyond the workers on other CPUs. */
+int ncl_keep_sweeper_cpu_plan(int node);
 /* ncl_keep_pin_hi > ncl_keep_pin_lo: this process holds only nodes lo..hi-1, whose worker
  * slots start at 0 ((node - lo) * T + i; the interposer with --host). */
 extern int ncl_keep_pin_lo, ncl_keep_pin_hi;

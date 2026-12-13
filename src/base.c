@@ -1,6 +1,9 @@
+#define _GNU_SOURCE /* sched_getcpu */
 #include "ncl/base.h"
 
 #include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,8 +12,12 @@
 unsigned ncl_backoff_cap = 1024;
 unsigned ncl_backoff_yield_every = 8;
 
+_Atomic unsigned long long ncl_yield_count, ncl_yield_shared_waits;
+_Atomic uint64_t ncl_yield_shared_cpus[NCL_YIELD_CPU_WORDS];
+
 void ncl_backoff_yield(struct ncl_backoff *bo)
 {
+    atomic_fetch_add_explicit(&ncl_yield_count, 1, memory_order_relaxed);
     if (bo->shared) {
         sched_yield();
         return;
@@ -19,8 +26,13 @@ void ncl_backoff_yield(struct ncl_backoff *bo)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     sched_yield();
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    if ((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec) >= NCL_BACKOFF_SHARED_NS)
+    if ((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec) >= NCL_BACKOFF_SHARED_NS) {
         bo->shared = 1; /* another thread ran: yield on every poll from now on */
+        atomic_fetch_add_explicit(&ncl_yield_shared_waits, 1, memory_order_relaxed);
+        int c = sched_getcpu(); /* diagnostics: where waits found their CPU shared */
+        if (c >= 0 && c < 64 * NCL_YIELD_CPU_WORDS)
+            atomic_fetch_or_explicit(&ncl_yield_shared_cpus[c / 64], 1ull << (c % 64), memory_order_relaxed);
+    }
 }
 int ncl_fast_release = NCL_FASTREL_SCAN; /* hint/always are UNSAFE, see base.h */
 uint64_t ncl_debug_reset_delay = 0;

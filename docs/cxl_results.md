@@ -3270,7 +3270,7 @@ bodytrack, vips, ferret; 8 threads per copy.
   backed off (`ncl_backoff`: every 8th poll after 16 at the cap, `--backoff-yield N`), and the
   same case (ferret 8x4, react) takes 4.5-4.8 s on g1 (kernel 6.15; 8.0-8.2 s with the
   interposer's `--pin workers`: only the first N*T threads pinned). The g1copies numbers above
-  predate it; rerun before using them.
+  predate it; the rerun with the yield (09:19, next section) has no timeouts.
 
 **Yield interval** (`results/cxl_20261211_0734_yieldn`, g1, one lock, `-B 16`, 2 reps;
 throughput relative to never yielding, node fairness):
@@ -3302,7 +3302,7 @@ yielded): its Phase 1 numbers at 16-32 busy nodes from before then are 13-18% lo
   traffic on the same locks and barriers.
 - **Keep across copies is harmful:** vips 16.7-20.3x, streamcluster 61.6x at 8x4, bodytrack
   3.0-5.3x, against 1.0-6.5x without keep; on g1 keep also costs vips (4.9-6.0x) and bodytrack
-  (2.0-3.2x). Keep stays off for applications.
+  (2.0-3.2x). Keep stays off for applications (measured with keep's sweepers on the programs' extra threads' CPUs; with that fixed keep wins across hosts: "Keep with the fix" below).
 - The programs that hold few hot locks (bodytrack, ferret, vips) cost 0.99-1.07x across four
   hosts without keep; dedup 1.64x (1.15-1.28x as one program).
 
@@ -3311,3 +3311,86 @@ four hosts 2.13x (4x8) / 2.14x (8x4), one program on g1 1.44x / 1.56x; with keep
 and 1.66x / 1.97x. Without the oversubscribed three, hosts against g1copies is 2.44 / 2.39 (4x8)
 and 2.46 / 2.40 (8x4): crossing hosts costs ~2% overall, and the copies' shared traffic, not the
 hosts, makes most of the difference to one program.
+
+## All 15 programs again, with the adaptive yield (`appshosts`, 2026-12-11 09:19)
+
+`results/cxl_20261211_0919_apps4h`: build e1075ae (global waits yield, above), otherwise as the
+02:27 / 03:13 runs (simlarge, 2a, cf + clwb, `dax0.0`, 2 reps, medians of the slowest copy's
+`run_s`). All 15 programs in one run; all 1620 rows exit 0, no timeouts (five at 03:13);
+`nondet_locks` 0 except vips (1, as at 03:13); copies within 3.5% of each other (median).
+
+**Lock cost (ours / real mutexes in the same placement), geomean:**
+
+| | hosts R / +keep | g1copies R / +keep | g1 R / +keep |
+|---|---|---|---|
+| 9 SPLASH-2x, 4x8 | 1.94 / 1.78 | 1.91 / 1.79 | 1.31 / 1.25 |
+| 9 SPLASH-2x, 8x4 | 2.04 / 1.93 | 2.01 / 1.97 | 1.39 / 1.35 |
+| 6 PARSEC, 4x8 | 2.41 / 3.87 | (4.35 / 6.40) | 1.75 / 2.27 |
+| 6 PARSEC, 8x4 | 2.33 / 6.48 | (4.26 / 9.85) | 1.64 / 2.59 |
+| all 15, 4x8 | **2.12** / 2.43 | (2.66 / 2.98) | **1.47** / 1.59 |
+| all 15, 8x4 | **2.15** / 3.13 | (2.71 / 3.75) | **1.48** / 1.75 |
+| 12 (without dedup, ferret, vips), 4x8 | 2.44 / 2.56 | 2.36 / 2.60 | 1.53 / 1.55 |
+| 12, 8x4 | 2.49 / 3.30 | 2.42 / 3.41 | 1.56 / 1.69 |
+
+- **The yield costs the applications nothing:** without keep every program is within the
+  run-to-run noise of 02:27 / 03:13 (all 15: hosts 2.12 / 2.15 against 2.13 / 2.14; g1 1.47 /
+  1.48 against 1.44 / 1.56, raytrace 8x4 1.67 against 2.40 the largest change).
+- **Keep got much cheaper, but still loses:** vips 4.45x / 8.38x on four hosts (16.7 / 20.3 at
+  03:13, with far less spread between reps), streamcluster 8x4 35.6x (61.6), ferret 8x4 1.12x
+  (2.51), bodytrack 2.6-4.4x (3.0-5.3), g1 vips 2.4-3.2x (4.9-6.0); keep's counters (hit
+  fraction, revokes) are unchanged, so the waits, not keep's decisions, cost the time. Keep
+  stays off for applications: all 15 with keep 2.43 / 3.13 against 2.12 / 2.15 without. The
+  cause was CPU placement (next paragraph).
+
+**Why the yield helped keep: sweepers on the programs' extra threads' CPUs**
+(`results/cxl_20261211_1018_keepy`, `results/cxl_20261212_0415_keepcpu`). On g1, one program,
+2 reps: never yielding against the default (every 8th poll) costs vips with keep 7.4x / 29.6x
+against 2.5x / 2.8x, ferret 4.2x / 17.7x against 1.8x / 1.7x; an 8x longer backoff cap without
+yields (`-B 8192`) does not recover it (vips 10.3x / 27.9x, a ferret timeout), so the yields
+help by giving up a shared CPU, not by polling less. The interposer's new report fields
+(`yields`, `yield_shared_waits`, `yield_shared_cpus`, `keep_sweeper_cpus`) show where: the
+keep sweepers found no SMT sibling (g1-g4 as configured: sweepers on CPUs 32-35 at 4x8, 32-39
+at 8x4; on the hosts' copies CPU 8, 8-9), so they took the first CPUs after the workers in
+list order, which are exactly where the interposer pins a program's threads beyond the N*T
+workers (vips 3, bodytrack 2, streamcluster 33 at 32 workers). With keep the waits found their
+CPU shared 28-91 times in vips and bodytrack (2-10 without keep), and 2215-4224 times in
+streamcluster (19-25 without); streamcluster's four copies with keep at 8x4 took 48 s against
+5.6 s without. Fixed: those threads are now pinned to CPUs no sweeper uses (interposer), and
+sweepers without a free sibling take CPUs from the end of the list. Keep's application numbers
+above (and at 03:13) are measured with this collision.
+
+**Keep with the fix** (`results/cxl_20261213_{2322,2326,2331,2339}_keepfix`: the six PARSEC
+programs, hosts and g1, 2 reps, sweepers on the list's last CPUs; all 360 rows exit 0). Lock
+cost (ours / real), react / react + keep:
+
+| | hosts 4x8 | hosts 8x4 | g1 4x8 | g1 8x4 |
+|---|---|---|---|---|
+| bodytrack | 1.01 / 1.11 | 1.05 / 1.18 | 0.89 / 2.38 | 1.00 / 5.22 |
+| dedup | 1.63 / 1.75 | 1.65 / 2.16 | 1.17 / 1.12 | 1.15 / 1.46 |
+| ferret | 0.97 / 0.98 | 0.96 / 1.00 | 1.55 / 1.92 | 1.51 / 2.65 |
+| fluidanimate | 16.6 / **6.98** | 17.4 / **5.82** | 6.27 / **3.51** | 6.34 / **3.15** |
+| streamcluster | 6.13 / 6.22 | 4.45 / 4.51 | 1.87 / 2.02 | 1.43 / 1.58 |
+| vips | 1.06 / 1.08 | 1.03 / 1.07 | 1.01 / 1.89 | 0.96 / 3.87 |
+| geomean, 6 | 2.36 / **2.11** | 2.26 / **2.04** | 1.64 / 2.02 | 1.57 / 2.70 |
+
+- **Across four hosts keep no longer costs anything, and it wins on fluidanimate:** keep / no
+  keep 0.90 (geomean) against 1.61 / 2.78 before the fix; vips 1.01-1.04 (4.2-8.0 before),
+  bodytrack 1.10-1.13 (2.6-4.1), streamcluster 8x4 1.01 (7.6); fluidanimate 0.34-0.42 (hit
+  fraction 0.74-0.84: each copy's cells come back to it). With the 09:19 SPLASH-2x numbers,
+  all 15 programs on four hosts: 2.10 / 2.12 without keep, **1.91 / 1.97 with keep**.
+- **One program on g1 keep still loses** on bodytrack (2.7x / 5.2x of no keep), vips (1.9x /
+  4.0x) and ferret (1.2x / 1.8x), and wins on fluidanimate (0.50-0.56); all 15: 1.43 / 1.46
+  without, 1.52 / 1.78 with. Not CPU sharing any more (5-45 waits found their CPU shared, as
+  without keep; ferret 700-1750 in both, its 131 threads oversubscribe the CPUs): bodytrack's
+  and streamcluster's keeps rarely hit (0.001-0.03), so a keep mostly delays the next node.
+- Without keep nothing changed (hosts 2.36 / 2.26 against 2.41 / 2.33 at 09:19): the fix only
+  moves CPUs that keep's sweepers would use.
+- **g1copies completes now** (dedup 8x4 2.08x, was 13.9x; ferret 7.2x, was 11.8x or a
+  timeout), but is still not a control for dedup, ferret and vips: real mutexes there are
+  1.1-1.4x slower than on four hosts (ferret 0.55 against 0.39 s), the CPUs are oversubscribed.
+- **Crossing hosts** (hosts / g1copies, per program, without keep): 1.00 +- 0.02 for ocean,
+  water and bodytrack; fluidanimate 1.38-1.40, barnes 1.23-1.37, fmm 1.14 cost more across
+  hosts; raytrace 0.81-0.90, volrend 0.89-0.94, streamcluster 0.91-0.96, radiosity 0.96-0.97 cost
+  less (not examined; one guess: on g1 all four copies' traffic shares one host's link to the
+  device).
+  Over the 12: 2.44 / 2.36 (4x8) and 2.49 / 2.42 (8x4), i.e. crossing hosts costs ~3%.

@@ -908,7 +908,10 @@ static int keep_requested(struct ncl_node_ctx *C, struct ncl_local_lock *L)
 }
 
 /* CPU for node `node`'s sweeper (ncl_keep_pin): the SMT sibling of one of its worker CPUs
- * that no worker uses, else a CPU used by no worker and no other sweeper, else -1. */
+ * that no worker uses, else a CPU used by no worker and no other sweeper (the last such in
+ * the list), else -1. */
+int ncl_keep_sweeper_cpu[NCL_MAX_NODES] = {[0 ... NCL_MAX_NODES - 1] = -1};
+
 static int keep_is_worker_cpu(int c, int nworkers)
 {
     for (int k = 0; k < nworkers; k++)
@@ -939,11 +942,15 @@ static int keep_sweeper_cpu(int node)
                 cpu[n] = s;
         }
     }
-    /* Pass 2: the rest get CPUs no worker and no pass-1 sweeper uses, in list order. */
-    for (int n = 0, j = 0; n < N; n++) {
+    /* Pass 2: the rest get CPUs no worker and no pass-1 sweeper uses, from the END of the
+     * list: a program's threads beyond the N*T workers are pinned to the slots after them
+     * (the interposer: vips, ferret, streamcluster's extra threads), and in list order
+     * the sweepers took exactly those CPUs (g1, no SMT siblings: CPUs 32-35 at 4x8, where
+     * vips pins threads 32-34; the waits there found their CPU shared, 2026-12-12). */
+    for (int n = 0, j = ncpu - 1; n < N; n++) {
         if (cpu[n] >= 0)
             continue;
-        for (; j < ncpu && cpu[n] < 0; j++) {
+        for (; j >= 0 && cpu[n] < 0; j--) {
             int c = ncl_cpu_slot(j), used = keep_is_worker_cpu(c, nworkers);
             for (int m = 0; m < N && !used; m++)
                 used = cpu[m] == c;
@@ -952,6 +959,13 @@ static int keep_sweeper_cpu(int node)
         }
     }
     return cpu[node];
+}
+
+int ncl_keep_sweeper_cpu_plan(int node)
+{
+    if (!cfg.keep || !ncl_keep_pin)
+        return -1;
+    return ncl_keep_pin == 2 ? keep_cpus[node % keep_ncpus] : keep_sweeper_cpu(node);
 }
 
 /* Holder (under the submutex): put this run in the node's kept set; 0 if it is full. */
@@ -1049,9 +1063,10 @@ static void *keep_sweeper_main(void *arg)
     prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0); /* nanosleep's default 50 us slack: 1 us */
 #endif
     if (ncl_keep_pin) {
-        int cpu = ncl_keep_pin == 2 ? keep_cpus[C->node % keep_ncpus] : keep_sweeper_cpu(C->node);
+        int cpu = ncl_keep_sweeper_cpu_plan(C->node);
         if (cpu >= 0) {
             ncl_pin_self(cpu);
+            ncl_keep_sweeper_cpu[C->node] = cpu;
         } else {
             fprintf(stderr, "ncl: keep sweeper of node %d: no CPU free of workers; unpinned\n", C->node);
         }
