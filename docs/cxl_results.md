@@ -3376,15 +3376,40 @@ cost (ours / real), react / react + keep:
 - **Across four hosts keep no longer costs anything, and it wins on fluidanimate:** keep / no
   keep 0.90 (geomean) against 1.61 / 2.78 before the fix; vips 1.01-1.04 (4.2-8.0 before),
   bodytrack 1.10-1.13 (2.6-4.1), streamcluster 8x4 1.01 (7.6); fluidanimate 0.34-0.42 (hit
-  fraction 0.74-0.84: each copy's cells come back to it). With the 09:19 SPLASH-2x numbers,
-  all 15 programs on four hosts: 2.10 / 2.12 without keep, **1.91 / 1.97 with keep**.
+  fraction 0.74-0.84: each copy's cells come back to it).
+- **SPLASH-2x rerun with the fix** (`results/cxl_20261213_2353_splashkeep`, 9 programs, hosts
+  and g1, 2 reps, all 540 rows exit 0): unchanged, as expected (their threads are exactly the
+  workers, so nothing shared a sweeper's CPU: 0-12 waits found their CPU shared). Keep / no keep
+  0.93 / 0.95 on four hosts (barnes 0.65-0.71, volrend 0.76-0.90; raytrace 8x4 1.17 the only
+  loss), 0.94 / 0.95 on g1. **All 15 programs, this build:** four hosts 2.06 / 2.10 without
+  keep, **1.88 / 1.96 with keep**; one program on g1 1.45 / 1.45 without, 1.52 / 1.76 with
+  (bodytrack, vips, ferret).
 - **One program on g1 keep still loses** on bodytrack (2.7x / 5.2x of no keep), vips (1.9x /
   4.0x) and ferret (1.2x / 1.8x), and wins on fluidanimate (0.50-0.56); all 15: 1.43 / 1.46
-  without, 1.52 / 1.78 with. Not CPU sharing any more (5-45 waits found their CPU shared, as
+  without, 1.52 / 1.78 with (with the SPLASH-2x rerun: 1.45 / 1.45 and 1.52 / 1.76). Not CPU sharing any more (5-45 waits found their CPU shared, as
   without keep; ferret 700-1750 in both, its 131 threads oversubscribe the CPUs): bodytrack's
   and streamcluster's keeps rarely hit (0.001-0.03), so a keep mostly delays the next node.
 - Without keep nothing changed (hosts 2.36 / 2.26 against 2.41 / 2.33 at 09:19): the fix only
   moves CPUs that keep's sweepers would use.
+
+**Keep for one program on g1: what does not help** (react + keep / react, 2 reps each):
+- `--keep-min-hits` 0 / 8 / 32 / 128 (`results/cxl_20261214_0013_minhits`): bodytrack 2.6-3.2x
+  (4x8) / 5.2-6.7x (8x4), vips 1.7x / 3.4-3.6x, ferret 1.4-1.6x / 1.7-1.8x at every value;
+  higher values take the winners' gain away (barnes 0.86-0.91 at 8, 0.97-0.99 at 128; radiosity
+  0.76-0.77 at 8, 0.92 at 128), 0 (no backoff) is worse everywhere. 8 stays.
+- `--keep-poll` 1 / 4 / 16 us (`results/cxl_20261214_0038_keeppoll`): the same (vips 8x4 2.69
+  at 16 us, barnes 0.96 there). On the dev box a 10 us poll cut bodytrack's keep cost from 25%
+  to 9% (sweepers on the workers' SMT siblings); g1 has no SMT.
+- The losers' cost is not in kept runs: bodytrack keeps ~240 runs in ~34k acquisitions, and
+  with no backoff ~3800 at about the same cost.
+- `--wait-stats` (`results/cxl_20261214_0158_waitstats`): with keep, bodytrack's and vips'
+  global lock waits are unchanged (bodytrack 4x8 0.094 / 0.105 s summed over threads, longest
+  208 / 189 us), barrier time too, but time blocked in cond waits grows 2.9 -> 12.5 s (4x8) /
+  29.3 s (8x4), vips 8x4 0.43 -> 2.19 s: the work the waiters wait for arrives later, from a
+  cause not yet measured (cond signals are published at once). The cost grows with the nodes
+  per host (bodytrack 2.6x with 4 nodes, 5.3x with 8; across hosts, 1-2 nodes per host,
+  1.1-1.2x). In the winners keep cuts the global waits (fluidanimate 66 -> 16-23 s, radiosity
+  29 -> 17 s). Open; per-thread busy times (`w_busy_ms`) next.
 - **g1copies completes now** (dedup 8x4 2.08x, was 13.9x; ferret 7.2x, was 11.8x or a
   timeout), but is still not a control for dedup, ferret and vips: real mutexes there are
   1.1-1.4x slower than on four hosts (ferret 0.55 against 0.39 s), the CPUs are oversubscribed.

@@ -106,6 +106,7 @@ struct ncl_node_ctx {
 #define KEEP_WAIT 64
     _Atomic int kset[KEEP_SET];   /* locks + 1 whose current run keeps (0 = free) */
     _Atomic int kwait[KEEP_WAIT]; /* locks + 1 a local thread is acquiring globally */
+    _Atomic int kwait_req[KEEP_WAIT]; /* the sweeper requested that wait's lock from a keeper */
     _Atomic uint64_t want_seq;    /* this node's want values */
     /* g2 lease scan */
     _Atomic uint64_t hot_scan_at;
@@ -1056,7 +1057,7 @@ static void *keep_sweeper_main(void *arg)
     enum { CHUNK = 64 };
     ncl_line_t *ls[CHUNK];
     uint64_t v[CHUNK];
-    int lk[CHUNK];
+    int lk[CHUNK], ks[CHUNK];
     const uint64_t lease_ns = (uint64_t)ncl_keep_lease_us * 1000u;
     const uint64_t poll_cycles = ncl_ns_to_cycles((uint64_t)(ncl_keep_poll_us > 0 ? ncl_keep_poll_us : 0) * 1000u);
 #ifdef PR_SET_TIMERSLACK
@@ -1082,13 +1083,16 @@ static void *keep_sweeper_main(void *arg)
                 int l = i < KEEP_WAIT ? atomic_load_explicit(&C->kwait[i], memory_order_relaxed) - 1 : -1;
                 if (l >= 0) {
                     ls[n] = C->local[l].keeper;
+                    ks[n] = i;
                     lk[n++] = l;
                 }
                 if (n && (n == CHUNK || i == KEEP_WAIT)) {
                     ncl_uc_load_many(ls, n, v);
                     for (int x = 0; x < n; x++)
-                        if (v[x] != 0 && v[x] != (uint64_t)(C->node + 1))
+                        if (v[x] != 0 && v[x] != (uint64_t)(C->node + 1)) {
                             keep_announce(C, &C->local[lk[x]], &C->sweep_st);
+                            atomic_store_explicit(&C->kwait_req[ks[x]], 1, memory_order_relaxed);
+                        }
                     n = 0;
                 }
             }
@@ -1722,6 +1726,9 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
     int part;
     t->dbg_q = q;
     t->dbg_phase = 1;
+    const uint64_t c0 = t->wait_stats ? ncl_cycles() : 0;
+    t->w_sub = t->w_glob = 0;
+    t->w_kept = 0;
     if (cfg.no_submutex) {
         part = t->participant;
     } else {
@@ -1736,6 +1743,8 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
         part = C->node;
     }
     t->dbg_phase = 2;
+    const uint64_t c1 = t->wait_stats ? ncl_cycles() : 0;
+    t->w_sub = c1 - c0;
 
     /* Only meaningful under the submutex: in the ablation a thread gets here
      * holding nothing and could see another thread's global_held. */
@@ -1767,10 +1776,13 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
     int kw = -1;
     if (cfg.keep) {
         int z = 0, i = t->local_idx % KEEP_WAIT;
-        if (atomic_compare_exchange_strong(&C->kwait[i], &z, lock + 1))
-            kw = i;
-        else
+        if (atomic_compare_exchange_strong(&C->kwait[i], &z, lock + 1)) {
+            kw = i; /* our slot: drop a request flag left from its previous wait */
+            atomic_store_explicit(&C->kwait_req[i], 0, memory_order_relaxed);
+        } else {
             keep_announce(C, L, &tmp);
+            t->w_kept = -1; /* no wait slot: requested at once, not tracked */
+        }
     }
     if (cfg.alg == NCL_ALG_SERVER) {
         uint64_t g = ncl_srv_acquire(t, lock);
@@ -1789,8 +1801,13 @@ static int acquire(struct ncl_thread *t, int lock, const struct ncl_range *r, in
     } else {
         path = ncl_base_lock(&L->base, part, &tmp);
     }
-    if (kw >= 0)
+    if (kw >= 0) {
         atomic_store_explicit(&C->kwait[kw], 0, memory_order_relaxed);
+        if (atomic_load_explicit(&C->kwait_req[kw], memory_order_relaxed))
+            t->w_kept = 1;
+    }
+    if (t->wait_stats)
+        t->w_glob = ncl_cycles() - c1;
 
     /* Global lock held: holder-only fields below (they stay with the lock,
      * not the thread, so any local thread can do the global release). */

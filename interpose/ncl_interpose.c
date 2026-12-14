@@ -62,6 +62,7 @@
  * write "address lock" per locked mutex at exit; compare runs under setarch -R), --hot K, --hot-window|lease|admit ARG
  * (as in ncl_bench), --mem-node N, --cpus LIST, --wb clwb|clflushopt, --map block|rr,
  * --nopin, --pin all|workers, --backoff-yield N, --reuse-stats (measurement: who held each lock last; report fields reuse_*),
+ * --wait-stats (measurement: time spent waiting for locks, cond vars, barriers; report fields w_*),
  * --stats FILE (append the report there instead of stderr), --real
  * (baseline: every mutex stays a real pthread mutex, threads are mapped and
  * pinned as above; no shared region), --check (debug: abort on a mutual-exclusion
@@ -158,6 +159,7 @@ static void fatal(const char *msg)
 static struct ncl_sys_cfg cfg;
 static int pool = 16384, map_T = 1, map_rr = 0, pin = 1, real_mode = 0, check = 0;
 static int pin_all = 1; /* 0: --pin workers (only the first N*T threads pinned) */
+static int wait_stats = 0; /* --wait-stats */
 enum { MAP_AT_LOCK, MAP_AT_INIT, MAP_AT_WRAP };
 static int map_at = MAP_AT_INIT; /* --map-at lock|init|wrap */
 static const char *const map_at_names[] = {"lock", "init", "wrap"};
@@ -216,6 +218,7 @@ static int parse_opts(const char *s)
         else if (!strcmp(o, "-l")) { ARG(); pool = atoi(a); }
         else if (!strcmp(o, "-B")) { ARG(); ncl_backoff_cap = (unsigned)atoi(a); }
         else if (!strcmp(o, "--backoff-yield")) { ARG(); ncl_backoff_yield_every = (unsigned)atoi(a); }
+        else if (!strcmp(o, "--wait-stats")) wait_stats = 1;
         else if (!strcmp(o, "-L")) { ARG(); cfg.dev_lat_ns = (uint32_t)atoi(a); }
         else if (!strcmp(o, "-U")) {
             ARG();
@@ -490,6 +493,33 @@ static inline int lock_of(const pthread_mutex_t *m)
 /* ---- threads --------------------------------------------------------------- */
 
 #define MAX_HELD 32
+/* --wait-stats (measurement only), in ncl_cycles(): acquisitions; waits for the node's
+ * submutex; global waits (the node acquiring the lock from other nodes) in total, those
+ * during which the node's keep sweeper requested the lock from a node keeping it, and
+ * those without a keep wait slot; global waits over 100 us / 1 ms and the longest; time
+ * blocked in cond waits (ours) and barriers (ours). */
+struct wstat {
+    uint64_t acq, sub, glob_n, glob, kept_n, kept, noslot_n, n100, n1ms, max, cond, bar;
+    uint64_t rel, hold, sig; /* in ncl_release; lock held (acquired to release); in signal/broadcast */
+};
+static struct wstat wtot;
+/* --wait-stats, per thread k (< MAX_WTHREADS): lifetime and time blocked (submutex, global
+ * lock, cond waits, barriers), in ncl_cycles(), filled when the thread exits or at the
+ * report: the thread blocked least is the one the others wait for. */
+#define MAX_WTHREADS 1024
+static uint64_t wlife[MAX_WTHREADS], wblock[MAX_WTHREADS];
+static pthread_mutex_t wtot_mu = PTHREAD_MUTEX_INITIALIZER; /* taken with real_mutex_lock only */
+
+static void wstat_add(struct wstat *a, const struct wstat *b)
+{
+    a->acq += b->acq; a->sub += b->sub; a->glob_n += b->glob_n; a->glob += b->glob;
+    a->kept_n += b->kept_n; a->kept += b->kept; a->noslot_n += b->noslot_n;
+    a->n100 += b->n100; a->n1ms += b->n1ms; a->cond += b->cond; a->bar += b->bar;
+    a->rel += b->rel; a->hold += b->hold; a->sig += b->sig;
+    if (b->max > a->max)
+        a->max = b->max;
+}
+
 struct tstate {
     int inited, k, node;
     pthread_t self; /* for the dump's per-thread backtrace */
@@ -498,8 +528,46 @@ struct tstate {
     struct ncl_thread t;
     int held_lock[MAX_HELD]; /* lock held with qn[i], or -1 */
     struct ncl_qnode qn[MAX_HELD];
+    struct wstat w; /* --wait-stats: this thread's, added to wtot when it exits */
+    uint64_t held_at[MAX_HELD]; /* --wait-stats: ncl_cycles() when held_lock[i] was acquired */
+    uint64_t born; /* --wait-stats: ncl_cycles() at registration */
 };
 static TLS struct tstate ts;
+
+/* --wait-stats: after an acquisition through the library. */
+static inline void wait_account(struct tstate *s, int x)
+{
+    if (!wait_stats)
+        return;
+    for (int i = 0; i < MAX_HELD; i++)
+        if (s->held_lock[i] == x) {
+            s->held_at[i] = ncl_cycles();
+            break;
+        }
+    struct wstat *w = &s->w;
+    const struct ncl_thread *t = &s->t;
+    w->acq++;
+    w->sub += t->w_sub;
+    if (!t->w_glob)
+        return; /* local handoff or keep hit */
+    w->glob_n++;
+    w->glob += t->w_glob;
+    if (t->w_kept > 0) {
+        w->kept_n++;
+        w->kept += t->w_glob;
+    } else if (t->w_kept < 0) {
+        w->noslot_n++;
+    }
+    static uint64_t c100, c1ms;
+    if (!c100) {
+        c100 = ncl_ns_to_cycles(100000);
+        c1ms = ncl_ns_to_cycles(1000000);
+    }
+    w->n100 += t->w_glob >= c100;
+    w->n1ms += t->w_glob >= c1ms;
+    if (t->w_glob > w->max)
+        w->max = t->w_glob;
+}
 #define MAX_THREADS 4096
 /* By creation index k, for the SIGUSR1 dump; cleared when the thread exits (its TLS is
  * freed then, and pthread_kill on it would be undefined). */
@@ -650,6 +718,9 @@ static void thread_register(int k)
     }
     ts.k = k;
     ts.node = node;
+    ts.t.wait_stats = wait_stats;
+    if (wait_stats)
+        ts.born = ncl_cycles();
     ts.wait_lock = -1;
     ts.cond_lock = -1;
     ts.self = pthread_self();
@@ -703,6 +774,16 @@ struct tramp {
 static void thread_unregister(void *p)
 {
     const int k = (int)(intptr_t)p;
+    if (wait_stats) {
+        if (k < MAX_WTHREADS) {
+            wlife[k] = ncl_cycles() - ts.born;
+            wblock[k] = ts.w.sub + ts.w.glob + ts.w.cond + ts.w.bar;
+        }
+        real_mutex_lock(&wtot_mu);
+        wstat_add(&wtot, &ts.w);
+        memset(&ts.w, 0, sizeof ts.w);
+        real_mutex_unlock(&wtot_mu);
+    }
     if (k < MAX_THREADS)
         atomic_store(&ttab[k], NULL);
 }
@@ -782,6 +863,7 @@ EXPORT int pthread_mutex_lock(pthread_mutex_t *m)
     s->wait_lock = x;
     ncl_acquire_q(&s->t, x, q_take(s, x));
     s->wait_lock = -1;
+    wait_account(s, x);
     check_enter(x, s->k);
     return 0;
 }
@@ -797,6 +879,7 @@ EXPORT int pthread_mutex_trylock(pthread_mutex_t *m)
     const int got = ncl_try_acquire_q(&s->t, x, q_take(s, x));
     s->wait_lock = -1;
     if (got) {
+        wait_account(s, x);
         check_enter(x, s->k);
         atomic_fetch_add_explicit(&n_try_ok, 1, memory_order_relaxed);
         return 0;
@@ -817,6 +900,7 @@ EXPORT int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *ab
     s->wait_lock = x;
     ncl_acquire_q(&s->t, x, q_take(s, x));
     s->wait_lock = -1;
+    wait_account(s, x);
     check_enter(x, s->k);
     return 0;
 }
@@ -829,7 +913,18 @@ EXPORT int pthread_mutex_unlock(pthread_mutex_t *m)
         return real_mutex_unlock(m);
     struct tstate *s = me();
     check_leave(x, s->k);
-    ncl_release(x, NULL, 0);
+    if (wait_stats) {
+        const uint64_t c = ncl_cycles();
+        for (int i = 0; i < MAX_HELD; i++)
+            if (s->held_lock[i] == x) {
+                s->w.hold += c - s->held_at[i];
+                break;
+            }
+        ncl_release(x, NULL, 0);
+        s->w.rel += ncl_cycles() - c;
+    } else {
+        ncl_release(x, NULL, 0);
+    }
     q_put(s, x);
     return 0;
 }
@@ -911,13 +1006,17 @@ static int cond_wait_common(pthread_cond_t *c, pthread_mutex_t *m, const struct 
         ncl_release(x, NULL, 0);
         q_put(s, x);
         s->cond_lock = x;
+        const uint64_t cb = wait_stats ? ncl_cycles() : 0;
         int rc = ncl_cond_block(&s->t, ci, snap, abstime);
+        if (wait_stats)
+            s->w.cond += ncl_cycles() - cb;
         s->cond_lock = -1;
         if (rc)
             atomic_fetch_add_explicit(&n_cond_timeouts, 1, memory_order_relaxed);
         s->wait_lock = x;
         ncl_acquire_q(&s->t, x, q_take(s, x));
         s->wait_lock = -1;
+        wait_account(s, x);
         check_enter(x, s->k);
         return rc;
     }
@@ -935,6 +1034,7 @@ static int cond_wait_common(pthread_cond_t *c, pthread_mutex_t *m, const struct 
     s->wait_lock = x;
     ncl_acquire_q(&s->t, x, q_take(s, x));
     s->wait_lock = -1;
+    wait_account(s, x);
     check_enter(x, s->k);
     return rc;
 }
@@ -958,8 +1058,12 @@ static int cond_wake(pthread_cond_t *c, int all)
             return all ? real_cond_broadcast(c) : real_cond_signal(c);
         const int v = atomic_load_explicit(&e->ci, memory_order_acquire);
         int rc = 0;
-        if (v > 0 || v < 0)
+        if (v > 0 || v < 0) {
+            const uint64_t cs = wait_stats ? ncl_cycles() : 0;
             ncl_cond_signal(&me()->t, v > 0 ? v - 1 : cond_index(e));
+            if (wait_stats)
+                me()->w.sig += ncl_cycles() - cs;
+        }
         if (atomic_load_explicit(&e->real, memory_order_relaxed) || v == 0)
             rc = all ? real_cond_broadcast(c) : real_cond_signal(c);
         return rc;
@@ -1047,10 +1151,12 @@ EXPORT int pthread_barrier_wait(pthread_barrier_t *b)
     struct tstate *s = me();
     /* --host: each copy has barriers of its own (bar_pool per copy): a shared one would
      * give one serial thread for all copies, and programs use it (bodytrack's AckCmd). */
-    return ncl_barrier_wait(&s->t, bi - 1 + (host_id > 0 ? host_id * bar_pool : 0),
-                            atomic_load_explicit(&e->count, memory_order_relaxed))
-               ? PTHREAD_BARRIER_SERIAL_THREAD
-               : 0;
+    const uint64_t cb = wait_stats ? ncl_cycles() : 0;
+    const int serial = ncl_barrier_wait(&s->t, bi - 1 + (host_id > 0 ? host_id * bar_pool : 0),
+                                        atomic_load_explicit(&e->count, memory_order_relaxed));
+    if (wait_stats)
+        s->w.bar += ncl_cycles() - cb;
+    return serial ? PTHREAD_BARRIER_SERIAL_THREAD : 0;
 }
 
 EXPORT int pthread_barrier_destroy(pthread_barrier_t *b)
@@ -1423,6 +1529,56 @@ __attribute__((destructor)) static void ncl_ip_fini(void)
             }
         if (first)
             fprintf(f, "-");
+    }
+    if (wait_stats && !real_mode) {
+        /* Exited threads added theirs to wtot; add the ones still registered (main). */
+        struct wstat w;
+        real_mutex_lock(&wtot_mu);
+        w = wtot;
+        real_mutex_unlock(&wtot_mu);
+        for (int k = 0; k < MAX_THREADS; k++) {
+            struct tstate *x = atomic_load(&ttab[k]);
+            if (x)
+                wstat_add(&w, &x->w);
+        }
+#define WS(c) (ncl_cycles_to_ns(c) / 1e9)
+        fprintf(f, " w_acq=%llu w_sub_s=%.4f w_glob_n=%llu w_glob_s=%.4f w_kept_n=%llu w_kept_s=%.4f"
+                   " w_noslot_n=%llu w_glob_100us=%llu w_glob_1ms=%llu w_glob_max_us=%.1f w_cond_s=%.4f w_bar_s=%.4f"
+                   " w_rel_s=%.4f w_hold_s=%.4f w_sig_s=%.4f",
+                (unsigned long long)w.acq, WS(w.sub), (unsigned long long)w.glob_n, WS(w.glob),
+                (unsigned long long)w.kept_n, WS(w.kept), (unsigned long long)w.noslot_n,
+                (unsigned long long)w.n100, (unsigned long long)w.n1ms, ncl_cycles_to_ns(w.max) / 1e3,
+                WS(w.cond), WS(w.bar), WS(w.rel), WS(w.hold), WS(w.sig));
+        /* Per thread k: busy ms (lifetime minus blocked) / lifetime ms. */
+        {
+            const uint64_t now = ncl_cycles();
+            for (int k = 0; k < MAX_THREADS && k < MAX_WTHREADS; k++) {
+                struct tstate *x = atomic_load(&ttab[k]);
+                if (x) {
+                    wlife[k] = now - x->born;
+                    wblock[k] = x->w.sub + x->w.glob + x->w.cond + x->w.bar;
+                }
+            }
+            int nk = atomic_load(&next_k);
+            if (nk > MAX_WTHREADS)
+                nk = MAX_WTHREADS;
+            fprintf(f, " w_busy_ms=");
+            for (int k = 0; k < nk; k++)
+                fprintf(f, "%s%.1f/%.1f", k ? ";" : "",
+                        wlife[k] > wblock[k] ? ncl_cycles_to_ns(wlife[k] - wblock[k]) / 1e6 : 0.0,
+                        ncl_cycles_to_ns(wlife[k]) / 1e6);
+        }
+        /* The main thread alone (k = 0; often the producer of the others' work): its
+         * acquisitions, waits, releases and hold time. */
+        struct tstate *m0 = atomic_load(&ttab[0]);
+        if (m0) {
+            const struct wstat *z = &m0->w;
+            fprintf(f, " w0_acq=%llu w0_sub_s=%.4f w0_glob_s=%.4f w0_kept_s=%.4f w0_cond_s=%.4f w0_bar_s=%.4f"
+                       " w0_rel_s=%.4f w0_hold_s=%.4f w0_sig_s=%.4f",
+                    (unsigned long long)z->acq, WS(z->sub), WS(z->glob), WS(z->kept), WS(z->cond),
+                    WS(z->bar), WS(z->rel), WS(z->hold), WS(z->sig));
+        }
+#undef WS
     }
     if (cfg.keep) {
         fprintf(f, " keep_sweeper_cpus=");

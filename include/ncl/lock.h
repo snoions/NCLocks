@@ -249,6 +249,14 @@ struct ncl_thread {
      * acquires the global lock), and the queue node it uses. */
     volatile int dbg_phase;
     struct ncl_qnode *volatile dbg_q;
+    /* Measurement (the interposer's --wait-stats): set wait_stats to time every
+     * acquisition. The last acquisition's wait for the node's submutex and for the global
+     * lock, in ncl_cycles() (w_glob 0: local handoff or keep hit), and w_kept: 1 if the
+     * node's keep sweeper requested the lock from another node keeping it during the
+     * global wait, -1 if the wait had no slot to be tracked (requested at once), else 0. */
+    int wait_stats;
+    uint64_t w_sub, w_glob;
+    int w_kept;
 };
 
 /* This node's server thread (SERVER/FASTSRV). */

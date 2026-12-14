@@ -204,7 +204,13 @@ Implemented so far (Phase 1 scaffold, C11 + CMake):
   (g1-g4: none) a CPU no worker uses, from the end of the list, and the interposer pins a
   program's threads beyond the N*T workers to CPUs no sweeper uses (they collided before
   2026-12-12: keep's application numbers until then are inflated; report `keep_sweeper_cpus`,
-  and `yields`, `yield_shared_waits`, `yield_shared_cpus`: waits that found their CPU shared); `--keep-wait sleep|pause`: the sweeper waits between polls with nanosleep (default) or a pause spin, which costs its SMT sibling less (dev box 256 locks: keep/no keep 0.92-0.95 vs 0.95-0.98; CXL 2026-12-07 23:00: pause really polls every 1 us while nanosleep(1 us) lasts ~3 us, so pause turns keep off in small groups (runs < 8 hits) and costs KV affinity at 1024 locks 12-24%; sleep stays the default); unpinned,
+  and `yields`, `yield_shared_waits`, `yield_shared_cpus`: waits that found their CPU shared;
+  interposer `--wait-stats`, measurement only: time waiting for the submutex and the global
+  lock per acquisition (`ncl_thread.wait_stats`, `w_sub`, `w_glob`, `w_kept`: the node's
+  sweeper requested the lock from a keeper during the wait), waits over 100 us / 1 ms, the
+  longest, time blocked in our cond waits and barriers, time in releases, holding locks and
+  in signals, the main thread's own (`w0_*`), and per thread busy / lifetime (`w_busy_ms`);
+  report fields `w_*`); `--keep-wait sleep|pause`: the sweeper waits between polls with nanosleep (default) or a pause spin, which costs its SMT sibling less (dev box 256 locks: keep/no keep 0.92-0.95 vs 0.95-0.98; CXL 2026-12-07 23:00: pause really polls every 1 us while nanosleep(1 us) lasts ~3 us, so pause turns keep off in small groups (runs < 8 hits) and costs KV affinity at 1024 locks 12-24%; sleep stays the default); unpinned,
   runs ended when a node's sweeper happened to run: CXL node fairness 0.21 at 32x2; at 32x2
   the workers fill socket 0's cores, so some sweepers share other nodes' cores);
   `--keep-holder on` (off by default) also ends a run when the releasing holder sees a request
